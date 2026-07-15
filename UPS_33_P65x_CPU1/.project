@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+	<name>UPS_33_P65x_CPU1</name>
+	<comment></comment>
+	<projects>
+	</projects>
+	<buildSpec>
+		<buildCommand>
+			<name>org.eclipse.cdt.managedbuilder.core.genmakebuilder</name>
+			<arguments>
+			</arguments>
+		</buildCommand>
+	</buildSpec>
+	<natures>
+		<nature>com.ti.ccstudio.core.ccsNature</nature>
+		<nature>org.eclipse.cdt.core.cnature</nature>
+		<nature>org.eclipse.cdt.managedbuilder.core.managedBuildNature</nature>
+		<nature>org.eclipse.cdt.core.ccnature</nature>
+	</natures>
+	<linkedResources>
+	</linkedResources>
+	<variableList>
+		<variable>
+			<name>C2000WARE_ROOT</name>
+			<value>C:/ti/C2000Ware_6_00_01_00</value>
+		</variable>
+		<variable>
+			<name>PROJECT_ROOT</name>
+			<value>C:/Workspace/UPS_33_P65x/UPS_33_P65x_CPU1</value>
+		</variable>
+	</variableList>
+</projectDescription>

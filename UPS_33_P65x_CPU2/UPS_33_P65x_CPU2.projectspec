@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    UPS_33_P65x_CPU2.projectspec
+    TI Code Composer Studio project specification – CPU2 (Metering/Sequencer/HMI)
+    TMS320F28P650DK8  3-phase IGBT-IGBT UPS  –  UPS_33_P65x
+
+    Import via: File → Import → Code Composer Studio → CCS Projects → Browse to this file.
+
+    CPU2 responsibilities:
+      - All parameters metering (RMS voltages, currents, power, frequency, PF)
+      - Sequencer and protection logic (state machine)
+      - HMI communication and Modbus/USB communication
+      - Synchronising RTC time with HMI
+      - Advanced fault diagnosis: time-stamped waveform capture 20ms pre/post fault;
+        parameter logging every 10ms, 100ms before and after fault
+      - RTC communication (SPI, GPIO50 CS)
+      - FRAM parameter storage (SPI, GPIO57 CS)
+
+    Execution model:
+      CPU2 1ms task  : metering, sequencer, Modbus tick
+      CPU2 10ms task : fault diagnosis logging, FRAM backup, temperature MUX read
+      IPC receive    : telemetry from CPU1 (IPC_FLAG0), commands from sequencer
+
+    No CLA on CPU2 (CLA is on CPU1 only).
+-->
+<projectSpec>
+
+    <project
+        title="UPS_33_P65x_CPU2 – 3-Phase UPS CPU2 Metering/Sequencer/HMI"
+        name="UPS_33_P65x_CPU2"
+        device="TMS320F28P650DK8"
+        configurations="Debug,Release"
+        connection="common/targetdb/connections/TIXDS100v2_Connection.xml"
+        toolChain="TI"
+        linkerCommandFile="cmd/F28P65x_UPS33_CPU2.cmd"
+        outputFormat="ELF"
+        launchWizard="false">
+
+        <pathVariable name="C2000WARE_ROOT"
+                      path="C:/ti/C2000Ware_6_00_01_00"
+                      scope="project"/>
+
+        <!-- CPU2 Source files -->
+        <file action="link" path="${PROJECT_ROOT}/source/main_cpu2.c"           targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/gpio_setup_cpu2.c"     targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/metering.c"            targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/sequencer.c"           targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/protection_logic.c"    targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/modbus_rtu.c"          targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/hmi_comm.c"            targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/fault_diagnosis.c"     targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/rtc_comm.c"            targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/fram.c"                targetDirectory="source"/>
+
+        <!-- Linker command files -->
+        <file action="link" path="${PROJECT_ROOT}/cmd/F28P65x_UPS33_CPU2.cmd"     targetDirectory="cmd"/>
+        <file action="link" path="${PROJECT_ROOT}/cmd/F28P65x_UPS33_CPU2_RAM.cmd" targetDirectory="cmd"/>
+
+        <configuration
+            name="Debug"
+            compilerBuildOptions="--opt_level=off --c99 --float_support=fpu64 --tmu_support=tmu1 --fp_mode=relaxed -I${PROJECT_ROOT}/include -I${C2000WARE_ROOT}/driverlib/f28p65x/driverlib -I${C2000WARE_ROOT}/device_support/f28p65x/headers/include -I${C2000WARE_ROOT}/device_support/f28p65x/common/include --define=CPU2 --define=_UPS_33_P65X"/>
+
+        <configuration
+            name="Release"
+            compilerBuildOptions="--opt_level=3 --opt_for_speed=5 --c99 --float_support=fpu64 --tmu_support=tmu1 --fp_mode=relaxed -I${PROJECT_ROOT}/include -I${C2000WARE_ROOT}/driverlib/f28p65x/driverlib -I${C2000WARE_ROOT}/device_support/f28p65x/headers/include -I${C2000WARE_ROOT}/device_support/f28p65x/common/include --define=CPU2 --define=_UPS_33_P65X --define=NDEBUG"/>
+    </project>
+</projectSpec>

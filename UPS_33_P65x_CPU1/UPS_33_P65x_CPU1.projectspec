@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    UPS_33_P65x_CPU1.projectspec
+    TI Code Composer Studio project specification – CPU1 (Rectifier/Inverter Control)
+    TMS320F28P650DK8  3-phase IGBT-IGBT UPS  –  UPS_33_P65x
+
+    Import via: File → Import → Code Composer Studio → CCS Projects → Browse to this file.
+
+    Prerequisites:
+      - TI Code Composer Studio 12.x or later
+      - C2000Ware 6.x (C2000WARE_ROOT variable below)
+      - TI C2000 CGT (TI Clang) compiler
+
+    CPU1 responsibilities:
+      - 3-phase NPC Rectifier control (3-phase/3-wire input)
+      - 3-phase NPC Inverter control (3-phase/4-wire output, 100% unbalanced load)
+      - Harmonic compensation (3rd, 5th, 7th, 9th, 11th, 13th)
+      - 3-level Buck-Boost DC-DC converter (battery charging/discharging)
+      - DC midpoint balancer
+      - Static switch control
+      - Fast protections: OC, DSAT, DC OV (900V fast, 850V slow)
+      - CLA: watchdog (CPU1+CPU2), fast DC OV check
+      - DAC for diagnosis
+      - CBC current limit
+
+    Execution model:
+      CLA Task 1  (2×Fsw)   : ADC read → fast current loops → PWM duty update
+      CPU ISR_EPWM1 (Fsw)   : PWM-synchronous rectifier update
+      CPU ISR_CPUTIMER1 (10kHz fixed): measurement filters, synchronisation, output voltage loop
+      CPU ISR_CPUTIMER0 (1ms): DC bus outer loop, battery management, protection polling
+-->
+<projectSpec>
+
+    <project
+        title="UPS_33_P65x_CPU1 – 3-Phase UPS CPU1 Rectifier/Inverter Control"
+        name="UPS_33_P65x_CPU1"
+        device="TMS320F28P650DK8"
+        configurations="Debug,Release"
+        connection="common/targetdb/connections/TIXDS100v2_Connection.xml"
+        toolChain="TI"
+        linkerCommandFile="cmd/F28P65x_UPS33_CPU1.cmd"
+        outputFormat="ELF"
+        launchWizard="false">
+
+        <!-- C2000Ware path variable -->
+        <pathVariable name="C2000WARE_ROOT"
+                      path="C:/ti/C2000Ware_6_00_01_00"
+                      scope="project"/>
+
+        <!-- CPU1 Source files -->
+        <file action="link" path="${PROJECT_ROOT}/source/main_cpu1.c"         targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/cla_tasks.cla"        targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/adc_setup.c"          targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/pwm_setup.c"          targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/gpio_setup.c"         targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/rectifier_ctrl.c"     targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/inverter_ctrl.c"      targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/buckboost_ctrl.c"     targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/dcbalancer_ctrl.c"    targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/protection_cpu1.c"    targetDirectory="source"/>
+        <file action="link" path="${PROJECT_ROOT}/source/fan_ctrl.c"           targetDirectory="source"/>
+
+        <!-- Linker command files -->
+        <file action="link" path="${PROJECT_ROOT}/cmd/F28P65x_UPS33_CPU1.cmd"     targetDirectory="cmd"/>
+        <file action="link" path="${PROJECT_ROOT}/cmd/F28P65x_UPS33_CPU1_RAM.cmd" targetDirectory="cmd"/>
+
+        <configuration
+            name="Debug"
+            compilerBuildOptions="--opt_level=off --c99 --float_support=fpu64 --tmu_support=tmu1 --fp_mode=relaxed -I${PROJECT_ROOT}/include -I${C2000WARE_ROOT}/driverlib/f28p65x/driverlib -I${C2000WARE_ROOT}/device_support/f28p65x/headers/include -I${C2000WARE_ROOT}/device_support/f28p65x/common/include --define=CPU1 --define=_UPS_33_P65X --cla_support=cla0"/>
+
+        <configuration
+            name="Release"
+            compilerBuildOptions="--opt_level=3 --opt_for_speed=5 --c99 --float_support=fpu64 --tmu_support=tmu1 --fp_mode=relaxed -I${PROJECT_ROOT}/include -I${C2000WARE_ROOT}/driverlib/f28p65x/driverlib -I${C2000WARE_ROOT}/device_support/f28p65x/headers/include -I${C2000WARE_ROOT}/device_support/f28p65x/common/include --define=CPU1 --define=_UPS_33_P65X --define=NDEBUG --cla_support=cla0"/>
+    </project>
+</projectSpec>

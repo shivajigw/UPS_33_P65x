@@ -1,0 +1,331 @@
+/*******************************************************************************
+ * system_params.h
+ * TMS320F28P650DK8  –  UPS_33_P65x  CPU1
+ * System-wide constants, ratings and configuration parameters
+ * 3-phase IGBT-IGBT UPS  (3-ph/3-wire rectifier, 3-ph/4-wire inverter)
+ ******************************************************************************/
+#ifndef SYSTEM_PARAMS_H
+#define SYSTEM_PARAMS_H
+
+/*============================================================================
+ * CPU / CLOCK
+ *===========================================================================*/
+#define CPU_FREQ_MHZ            200UL
+#define CPU_FREQ_HZ             (CPU_FREQ_MHZ * 1000000UL)
+#define LSPCLK_HZ               (CPU_FREQ_HZ / 4UL)   /* 50 MHz – SCI/SPI clock */
+
+/*============================================================================
+ * SAMPLING & SWITCHING
+ *
+ * Sampling = 2× switching frequency.
+ * EPWM1 generates SOCA at CTR=0 AND CTR=PRD (ETSOCAMIX) → CLA Task 1 at 2×Fsw.
+ * CPU ISR_EPWM1 fires at CTR=PRD only (= Fsw) for PWM-synchronous rectifier update.
+ * CPU ISR_CPUTIMER1 runs at a FIXED 10 kHz regardless of Fsw (measurement filters,
+ *   synchronisation, output voltage loop — all frequency-sensitive).
+ * CPU ISR_CPUTIMER0 runs at 1 ms (DC bus outer loop, battery management,
+ *   protection polling, sequencer interface).
+ *
+ * Switching frequency is settable 5–10 kHz via Modbus (power-cycle to apply).
+ *===========================================================================*/
+#define SW_FREQ_DEFAULT_HZ      8000U           /* Default switching frequency  */
+#define SW_FREQ_MIN_HZ          5000U           /* Minimum settable Fsw         */
+#define SW_FREQ_MAX_HZ          10000U          /* Maximum settable Fsw         */
+
+#define SAMP_FREQ_DEFAULT_HZ    (2U * SW_FREQ_DEFAULT_HZ)   /* 16 kHz default  */
+#define FIXED_ISR_FREQ_HZ       10000U          /* CPUTIMER1 fixed 10 kHz ISR   */
+#define TASK_1MS_FREQ_HZ        1000U           /* CPUTIMER0 1 ms task          */
+
+/* PWM period counts (up-down count → period = CPU_FREQ / (2 × Fsw))          */
+#define PWM_PERIOD_CNT_DEFAULT  (CPU_FREQ_HZ / (2U * SW_FREQ_DEFAULT_HZ))  /* 12500 @ 8kHz */
+#define PWM_PERIOD_CNT_MIN      (CPU_FREQ_HZ / (2U * SW_FREQ_MAX_HZ))      /* 10000 @ 10kHz */
+#define PWM_PERIOD_CNT_MAX      (CPU_FREQ_HZ / (2U * SW_FREQ_MIN_HZ))      /* 20000 @ 5kHz  */
+
+/* Timer period for fixed 10 kHz ISR (CPUTIMER1): 200 MHz / 10000 = 20000 -1  */
+#define CPUTIMER1_PERIOD_CNT    (CPU_FREQ_HZ / FIXED_ISR_FREQ_HZ - 1U)     /* 19999 */
+/* Timer period for 1 ms task (CPUTIMER0): 200 MHz / 1000 = 200000 - 1        */
+#define CPUTIMER0_PERIOD_CNT    (CPU_FREQ_HZ / TASK_1MS_FREQ_HZ - 1U)      /* 199999 */
+
+/* Number of fixed 10 kHz ISR ticks per 1 ms CPUTIMER0 task                   */
+#define ISR_PER_1MS             (FIXED_ISR_FREQ_HZ / TASK_1MS_FREQ_HZ)     /* 10 */
+
+/*============================================================================
+ * SYSTEM RATINGS
+ *===========================================================================*/
+#define UPS_RATED_POWER_KVA     33.0f           /* UPS rated apparent power (kVA)  */
+#define UPS_RATED_CURRENT_A     46.0f           /* Output rated current per phase (A) – 33 kVA / (√3 × 415V) */
+#define GRID_FREQ_NOM_HZ        50.0f           /* Nominal grid frequency (Hz)     */
+#define GRID_VOLTAGE_NOM_V      415.0f          /* Line-to-line RMS (V)            */
+#define GRID_VOLTAGE_PHASE_V    239.6f          /* Phase-to-neutral RMS (415/√3)   */
+#define GRID_VOLTAGE_PEAK_V     338.8f          /* Phase peak (239.6 × √2)         */
+
+/*============================================================================
+ * DC BUS
+ * Rectifier DC bus is Modbus-selectable: 700 V to maximum, or fixed.
+ * Default nominal 800 V suits 415 V AC input with margin for 3-level NPC.
+ *===========================================================================*/
+#define DC_BUS_NOM_V            800.0f          /* Nominal DC bus (V)              */
+#define DC_BUS_MIN_V            700.0f          /* Minimum settable DC bus ref (V) */
+#define DC_BUS_MAX_V            900.0f          /* Maximum DC bus (V) – hard limit */
+#define DC_BUS_DEFAULT_REF_V    800.0f          /* Default modbus-settable ref      */
+#define DC_BUS_MIDPOINT_V       (DC_BUS_NOM_V / 2.0f)  /* NPC midpoint 400 V      */
+
+/*============================================================================
+ * BATTERY
+ *===========================================================================*/
+#define BATTERY_VOLT_NOM_V      480.0f          /* Nominal battery string voltage  */
+#define BATTERY_VOLT_MAX_V      552.0f          /* Maximum charge voltage (CV mode)*/
+#define BATTERY_VOLT_MIN_V      390.0f          /* Low battery cutoff voltage      */
+#define BATTERY_CURR_CHG_MAX_A  20.0f           /* Maximum charge current (A)      */
+#define BATTERY_CURR_DCH_MAX_A  80.0f           /* Maximum discharge current (A)   */
+#define BATTERY_DOD_DEFAULT_PCT 80.0f           /* Default depth of discharge (%)   */
+
+/*============================================================================
+ * ADC SCALING  (all sensors: 0–3.3 V → 0–4095 ADC counts)
+ * Bipolar signals (currents, AC voltages) use midscale = 2047.5 as zero.
+ *===========================================================================*/
+#define ADC_FULLSCALE_CNT       4095.0f
+#define ADC_MIDSCALE_CNT        2047.5f         /* Zero for bipolar signals        */
+#define ADC_VREF_V              3.3f
+#define ADC_CNT_TO_V            (ADC_VREF_V / ADC_FULLSCALE_CNT)
+
+/* --- Current sensors (Hall effect, bipolar ±full-scale → 0–3.3 V) --------- */
+/* Inverter filter inductor delta-current: ADCA0/B0/C0 (pins 43/46/22)        */
+#define DELTA_CURR_FULLSCALE_A  150.0f          /* ±150 A full-scale            */
+#define ADC_SCALE_DELTA_I_A     (DELTA_CURR_FULLSCALE_A / ADC_MIDSCALE_CNT)
+
+/* Output current: ADCA2/B2/C2 (pins 41/48/31)                                */
+#define OUTPUT_CURR_FULLSCALE_A 100.0f          /* ±100 A full-scale            */
+#define ADC_SCALE_OUTPUT_I_A    (OUTPUT_CURR_FULLSCALE_A / ADC_MIDSCALE_CNT)
+
+/* Input (rectifier) current: ADCA3/B3/C3 (pins 40/49/30)                     */
+#define INPUT_CURR_FULLSCALE_A  100.0f          /* ±100 A full-scale            */
+#define ADC_SCALE_INPUT_I_A     (INPUT_CURR_FULLSCALE_A / ADC_MIDSCALE_CNT)
+
+/* Inverter bridge currents: ADCA7/B7/C7 (pins 58/56/26) – CMPSS-9/7/11      */
+#define INV_BRIDGE_CURR_FULLSCALE_A  200.0f
+#define ADC_SCALE_INV_BRIDGE_A  (INV_BRIDGE_CURR_FULLSCALE_A / ADC_MIDSCALE_CNT)
+
+/* Rectifier bridge currents: ADCA8/B8/C8 (pins 59/66/25) – CMPSS-8/2/10    */
+#define RECT_BRIDGE_CURR_FULLSCALE_A 200.0f
+#define ADC_SCALE_RECT_BRIDGE_A (RECT_BRIDGE_CURR_FULLSCALE_A / ADC_MIDSCALE_CNT)
+
+/* Buck-Boost bridge current: ADCB4 (pin 64) – CMPSS-5                        */
+#define BB_BRIDGE_CURR_FULLSCALE_A   150.0f
+#define ADC_SCALE_BB_BRIDGE_A   (BB_BRIDGE_CURR_FULLSCALE_A / ADC_MIDSCALE_CNT)
+
+/* Battery current: ADCA4 (pin 39) – bipolar (charge +, discharge -)           */
+#define BATT_CURR_FULLSCALE_A   100.0f
+#define ADC_SCALE_BATT_I_A      (BATT_CURR_FULLSCALE_A / ADC_MIDSCALE_CNT)
+
+/* DC Balance bridge current: ADCA14 (pin 44) – CMPSS-4                       */
+#define DCBAL_CURR_FULLSCALE_A  50.0f
+#define ADC_SCALE_DCBAL_I_A     (DCBAL_CURR_FULLSCALE_A / ADC_MIDSCALE_CNT)
+
+/* --- Voltage sensors (attenuator: AC/DC → 0–3.3 V, unipolar or bipolar) --- */
+/* Total output voltage (post-filter): ADCA1/B1/C1 (pins 42/47/23) – bipolar  */
+#define OUTPUT_VOLT_FULLSCALE_V 500.0f          /* ±500 V peak full-scale       */
+#define ADC_SCALE_OUTPUT_V_V    (OUTPUT_VOLT_FULLSCALE_V / ADC_MIDSCALE_CNT)
+
+/* Inverter mid-point voltage: ADCA5/B5/C5 (pins 38/65/28) – bipolar           */
+#define INV_VOLT_FULLSCALE_V    500.0f
+#define ADC_SCALE_INV_V_V       (INV_VOLT_FULLSCALE_V / ADC_MIDSCALE_CNT)
+
+/* Bypass voltage: ADCA6/B6/C6 (pins 57/55/27) – bipolar                      */
+#define BYPASS_VOLT_FULLSCALE_V 500.0f
+#define ADC_SCALE_BYPASS_V_V    (BYPASS_VOLT_FULLSCALE_V / ADC_MIDSCALE_CNT)
+
+/* Input (rectifier) voltage: ADCA9/B9/C9 (pins 60/67/24) – bipolar           */
+#define INPUT_VOLT_FULLSCALE_V  500.0f
+#define ADC_SCALE_INPUT_V_V     (INPUT_VOLT_FULLSCALE_V / ADC_MIDSCALE_CNT)
+
+/* DC Bus positive voltage: ADCA10 (pin 62) – unipolar 0 to 1260 V            */
+#define DCBUS_POS_FULLSCALE_V   1260.0f
+#define ADC_SCALE_DCBUS_POS_V   (DCBUS_POS_FULLSCALE_V / ADC_FULLSCALE_CNT)
+
+/* DC Bus negative voltage: ADCB10 (pin 61) – unipolar 0 to −1260 V           */
+#define DCBUS_NEG_FULLSCALE_V   1260.0f
+#define ADC_SCALE_DCBUS_NEG_V   (DCBUS_NEG_FULLSCALE_V / ADC_FULLSCALE_CNT)
+
+/* Battery positive voltage: ADCA11 (pin 63) – unipolar 0–700 V               */
+#define BATT_VOLT_FULLSCALE_V   700.0f
+#define ADC_SCALE_BATT_V_V      (BATT_VOLT_FULLSCALE_V / ADC_FULLSCALE_CNT)
+
+/* Temperature MUX input: ADCB11 (pin 51)                                      */
+/* NTC: 5 kΩ @ 25°C, B = 3470 K; 3.0 V supply, 1 kΩ pull-up                 */
+#define ADC_SCALE_TEMP_MUX_V    (ADC_VREF_V / ADC_FULLSCALE_CNT)
+
+/*============================================================================
+ * NTC THERMISTOR PARAMETERS
+ * Circuit: 3.0 V – 1 kΩ pull-up – NTC – GND
+ *===========================================================================*/
+#define NTC_B_CONST             3470.0f         /* Beta constant (K)             */
+#define NTC_R25_OHM             5000.0f         /* Resistance at 25°C (Ω)        */
+#define NTC_T25_K               298.15f         /* 25°C in Kelvin                */
+#define NTC_PULLUP_OHM          1000.0f         /* Pull-up resistor (Ω)          */
+#define NTC_VSUPPLY_V           3.0f            /* NTC divider supply (V)        */
+#define ADC_SCALE_NTC_V         (ADC_VREF_V / ADC_FULLSCALE_CNT)
+
+/*============================================================================
+ * TEMPERATURE MUX CHANNEL DEFINITIONS
+ * 16-channel analog MUX (CD4067 or similar)
+ * Control GPIOs: GPIO92(S0), GPIO82(S1), GPIO88(S2), GPIO94(S3)
+ * ADC input: ADCB11 (pin 51)
+ *===========================================================================*/
+typedef enum
+{
+    TMUX_DCBAL_TEMP1    = 0,   /* DC Balancer Temp-1                         */
+    TMUX_DCBAL_TEMP2    = 1,   /* DC Balancer Temp-2 [Spare]                 */
+    TMUX_RECT_B_TEMP    = 2,   /* Rectifier B Phase IGBT Temp                */
+    TMUX_INV_B_TEMP     = 3,   /* Inverter B Phase IGBT Temp                 */
+    TMUX_RECT_Y_TEMP    = 4,   /* Rectifier Y Phase IGBT Temp                */
+    TMUX_INV_Y_TEMP     = 5,   /* Inverter Y Phase IGBT Temp                 */
+    TMUX_RECT_R_TEMP    = 6,   /* Rectifier R Phase IGBT Temp                */
+    TMUX_INV_R_TEMP     = 7,   /* Inverter R Phase IGBT Temp                 */
+    TMUX_BB_IGBT_TEMP1  = 8,   /* Buck-Boost IGBT Temp 1                     */
+    TMUX_BB_IGBT_TEMP2  = 9,   /* Buck-Boost IGBT Temp 2                     */
+    TMUX_BB_IGBT_TEMP3  = 10,  /* Buck-Boost IGBT Temp 3 [Spare]             */
+    TMUX_BB_IGBT_TEMP4  = 11,  /* Buck-Boost IGBT Temp 4 [Spare]             */
+    TMUX_STSW_TEMP1     = 12,  /* Static Switch Temp-1                       */
+    TMUX_STSW_TEMP2     = 13,  /* Static Switch Temp-2                       */
+    TMUX_BATT_ROOM_TEMP = 14,  /* Battery Room Temperature                   */
+    TMUX_AMBIENT_TEMP   = 15,  /* Ambient Temperature                        */
+    TMUX_NUM_CHANNELS   = 16
+} TempMuxCh_t;
+
+/*============================================================================
+ * PROTECTION THRESHOLDS
+ *===========================================================================*/
+/* --- Overcurrent (hardware CMPSS, then software confirmation) ------------- */
+#define OC_INV_BRIDGE_TRIP_A    180.0f   /* Inverter bridge instant OC (A)   */
+#define OC_RECT_BRIDGE_TRIP_A   180.0f   /* Rectifier bridge instant OC (A)  */
+#define OC_BB_BRIDGE_TRIP_A     120.0f   /* Buck-Boost bridge OC (A)         */
+#define OC_DCBAL_TRIP_A         40.0f    /* DC Balancer OC (A)               */
+#define OC_OUTPUT_TRIP_A        120.0f   /* Output current soft OC trip (A)  */
+#define OC_INPUT_TRIP_A         120.0f   /* Input current soft OC trip (A)   */
+#define OC_BATT_TRIP_A          90.0f    /* Battery current OC (A)           */
+
+/* CBC (cycle-by-cycle) current limit                                         */
+#define CBC_INV_LIMIT_A         160.0f   /* Inverter CBC limit (A)           */
+#define CBC_RECT_LIMIT_A        160.0f   /* Rectifier CBC limit (A)          */
+#define CBC_BB_LIMIT_A          110.0f   /* Buck-Boost CBC limit (A)         */
+#define CBC_TRIP_COUNT_MAX      100U     /* Excessive CBC trips → hard fault  */
+
+/* --- DC Bus Overvoltage – two-tier -------------------------------------- */
+/* Fast (900 V, 2 cycles ≈ 125–200 µs depending on Fsw) → CLA Task1 + CMPSS */
+#define OVERVOLT_DC_FAST_V      900.0f
+#define OVERVOLT_DC_FAST_CYCLES 2U
+
+/* Slow (850 V, configurable delay) → ISR_CPUTIMER1                          */
+#define OVERVOLT_DC_SLOW_V      850.0f
+#define OVERVOLT_DC_SLOW_CYCLES 10U      /* 10 × 100 µs = 1 ms default       */
+
+/* DC Bus Undervoltage                                                        */
+#define UNDERVOLT_DC_V          650.0f
+
+/* --- Temperature ------------------------------------------------------- */
+#define OT_IGBT_TRIP_C          85.0f
+#define OT_IGBT_WARN_C          75.0f
+#define OT_AMBIENT_TRIP_C       55.0f
+#define OT_AMBIENT_WARN_C       50.0f
+#define OT_BATT_ROOM_TRIP_C     40.0f
+
+/* --- Output Voltage ---------------------------------------------------- */
+#define OUTPUT_OV_TRIP_V        270.0f   /* Output phase OV trip (V peak)    */
+#define OUTPUT_UV_TRIP_V        170.0f   /* Output phase UV trip (V peak)    */
+
+/* --- Input Voltage ----------------------------------------------------- */
+#define INPUT_OV_TRIP_V         290.0f   /* Input phase OV trip (V peak)     */
+#define INPUT_UV_TRIP_V         160.0f   /* Input phase UV trip (V peak)     */
+
+/* --- Battery Voltage --------------------------------------------------- */
+#define BATT_OV_TRIP_V          560.0f
+#define BATT_UV_TRIP_V          390.0f
+
+/*============================================================================
+ * DEAD TIME (IGBT switching, in nanoseconds)
+ *===========================================================================*/
+#define DEADTIME_INVERTER_NS    1500U    /* 1.5 µs inverter dead time        */
+#define DEADTIME_RECTIFIER_NS   1500U    /* 1.5 µs rectifier dead time       */
+#define DEADTIME_BUCKBOOST_NS   1500U    /* 1.5 µs buck-boost dead time      */
+#define DEADTIME_DCBAL_NS       1500U    /* 1.5 µs DC balancer dead time     */
+
+/* Dead time in PWM clock counts (TBCLK = CPU_FREQ_HZ with /1 prescaler)     */
+#define DEADTIME_INV_CNT        (DEADTIME_INVERTER_NS  * (CPU_FREQ_MHZ / 1000U))
+#define DEADTIME_RECT_CNT       (DEADTIME_RECTIFIER_NS * (CPU_FREQ_MHZ / 1000U))
+#define DEADTIME_BB_CNT         (DEADTIME_BUCKBOOST_NS * (CPU_FREQ_MHZ / 1000U))
+#define DEADTIME_DCBAL_CNT      (DEADTIME_DCBAL_NS     * (CPU_FREQ_MHZ / 1000U))
+
+/*============================================================================
+ * CONTROL LOOP BANDWIDTHS (for PI tuning reference)
+ *===========================================================================*/
+#define INV_CURR_BW_HZ          1500.0f  /* Inverter inner current loop BW   */
+#define INV_VOLT_BW_HZ          200.0f   /* Inverter voltage loop BW         */
+#define RECT_CURR_BW_HZ         1000.0f  /* Rectifier current loop BW        */
+#define RECT_VOLT_BW_HZ         20.0f    /* Rectifier DC bus voltage loop BW */
+#define BB_CURR_BW_HZ           500.0f   /* Buck-Boost current loop BW       */
+
+/*============================================================================
+ * HARMONIC COMPENSATION ORDERS (inverter output)
+ *===========================================================================*/
+#define HARM_COMP_ORDER_3       1        /* Enable 3rd harmonic compensation  */
+#define HARM_COMP_ORDER_5       1        /* Enable 5th                        */
+#define HARM_COMP_ORDER_7       1        /* Enable 7th                        */
+#define HARM_COMP_ORDER_9       1        /* Enable 9th                        */
+#define HARM_COMP_ORDER_11      1        /* Enable 11th                       */
+#define HARM_COMP_ORDER_13      1        /* Enable 13th                       */
+#define HARM_NUM_ORDERS         6U       /* Total compensated orders          */
+
+/*============================================================================
+ * IPC WATCHDOG
+ *===========================================================================*/
+#define IPC_WATCHDOG_TIMEOUT_MS 100U     /* CPU2 must respond within 100 ms  */
+#define CLA_WDG_TIMEOUT_CYCLES  200U     /* CLA: no heartbeat → 200 CLA ticks*/
+
+/*============================================================================
+ * FAN SPEED CONTROL
+ * EPWM18A/GPIO104 (pin 147) and EPWM18B/GPIO105 (pin 106)
+ * Up-count mode, 25 kHz, Set at ZERO / Clear at CMPA.
+ * duty % = CMPA / FAN_PWM_PERIOD_CNT × 100
+ *
+ * Temperature ramp (from UPS_Inv_P65x pattern):
+ *   < FAN_TEMP_START_C  → FAN_DUTY_MIN_PCT (keep air moving, bearings lubricated)
+ *   START → FULL        → linear ramp from MIN to 100%
+ *   ≥ FAN_TEMP_FULL_C   → 100% (full speed)
+ *   load > FAN_LOAD_FULL_PCT % rated → force 100% regardless of temperature
+ *
+ * Hysteresis prevents hunting: speed only decreases after temperature falls
+ * FAN_TEMP_HYSTERESIS_C below the threshold that triggered the last increase.
+ *
+ * Fan fail: GPIO40 (Fan Fail_1, pin 87), GPIO224 (Fan Fail_2, pin 92)
+ *   Active-low inputs (0 = fan fail asserted).
+ *   Latched after FAN_FAIL_DEBOUNCE_TICKS consecutive assertions.
+ *===========================================================================*/
+
+/* Temperature thresholds (°C) */
+#define FAN_TEMP_START_C        50.0f    /* Begin speed ramp                  */
+#define FAN_TEMP_FULL_C         70.0f    /* Full speed threshold              */
+#define FAN_TEMP_HYSTERESIS_C   10.0f    /* Hysteresis for speed reduction    */
+
+/* Duty limits (%) */
+#define FAN_DUTY_MIN_PCT        25U      /* Minimum running duty (25%)        */
+#define FAN_DUTY_MAX_PCT        100U     /* Full speed (100%)                 */
+
+/* Load override: force full speed when output current exceeds this % rated   */
+#define FAN_LOAD_FULL_PCT       70U
+
+/* Fan speed update period: called every FAN_UPDATE_MS milliseconds           */
+#define FAN_UPDATE_MS           100U
+
+/* Fan fail debounce: consecutive FAN_UPDATE_MS ticks with fail asserted      */
+#define FAN_FAIL_DEBOUNCE_TICKS 20U     /* 20 × 100 ms = 2 s confirmation    */
+
+/* EPWM18 fan PWM: up-count, 25 kHz                                           */
+/* Period = 200 MHz / 25 kHz = 8000 counts                                   */
+#define FAN_PWM_FREQ_HZ         25000U
+#define FAN_PWM_PERIOD_CNT      (CPU_FREQ_HZ / FAN_PWM_FREQ_HZ)             /* 8000 */
+#define FAN_PWM_DUTY_MIN_CNT    ((FAN_PWM_PERIOD_CNT * FAN_DUTY_MIN_PCT) / 100U)  /* 2000 */
+
+/* Temperature MUX scan: set MUX then wait TMUX_SETTLE_MS before reading ADC  */
+#define TMUX_SETTLE_MS          2U       /* MUX + RC settling time (ms)       */
+
+#endif /* SYSTEM_PARAMS_H */

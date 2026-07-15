@@ -1,0 +1,179 @@
+/*******************************************************************************
+ * cla_tasks.cla
+ * TMS320F28P650DK8  –  UPS_33_P65x  CPU1
+ * CLA (Control Law Accelerator) tasks.
+ *
+ * CLA Task 1  (triggered by ADCA INT1, rate = 2×Fsw ≈ 16 kHz @ 8 kHz default)
+ *   Step 1: Fast DC OV check (ADCA10 raw count vs threshold count)
+ *   Step 2: CPU1 heartbeat monitoring
+ *   Step 3: CPU2 heartbeat monitoring
+ *   Step 4: Update CLA execution counter
+ *
+ * CLA Task 8  (init task, run once at startup via CLA_forceTasks)
+ *   Initialises all CLA-side state variables.
+ *
+ * CLA restrictions:
+ *   - No pointers (indirect addressing via __mdebugstop only within CLA)
+ *   - Access message RAM via section-placed global variables
+ *   - No function calls across CLA/CPU boundary during task execution
+ *   - All variables used by CLA must be in shared RAM (RAMLS0-LS2)
+ *
+ * Compiler: TI CLA compiler (part of C2000 CGT toolchain)
+ * Compile with: --cla_support=cla0 (already in projectspec)
+ ******************************************************************************/
+
+#include "../include/F28P65x_Device.h"
+#include "cla_shared.h"
+#include "system_params.h"
+
+/*============================================================================
+ * CLA-LOCAL STATE  (in Cla1Data section → RAMLS0LS1LS2)
+ *===========================================================================*/
+#pragma DATA_SECTION(cla_dc_ov_count,      "Cla1Data")
+#pragma DATA_SECTION(cla_cpu1_hb_prev,     "Cla1Data")
+#pragma DATA_SECTION(cla_cpu2_hb_prev,     "Cla1Data")
+#pragma DATA_SECTION(cla_cpu1_miss_count,  "Cla1Data")
+#pragma DATA_SECTION(cla_cpu2_miss_count,  "Cla1Data")
+#pragma DATA_SECTION(cla_task1_count,      "Cla1Data")
+
+uint16_t cla_dc_ov_count;
+uint16_t cla_cpu1_hb_prev;
+uint16_t cla_cpu2_hb_prev;
+uint16_t cla_cpu1_miss_count;
+uint16_t cla_cpu2_miss_count;
+uint32_t cla_task1_count;
+
+/*============================================================================
+ * CLA CONSTANT: DC OV threshold in ADC counts
+ * ADCA10 scaling: DCBUS_POS_FULLSCALE_V (1260 V) → 4095 counts
+ * Threshold count = (OVERVOLT_DC_FAST_V / DCBUS_POS_FULLSCALE_V) × 4095
+ * = (900 / 1260) × 4095 ≈ 2925 counts
+ * Stored as CLA constant (in .const_cla section → RAMLS8_9_CLA).
+ *===========================================================================*/
+#pragma DATA_SECTION(cla_dc_ov_thresh_cnt, ".const_cla")
+const uint16_t cla_dc_ov_thresh_cnt = (uint16_t)
+    ((OVERVOLT_DC_FAST_V / (float)DCBUS_POS_FULLSCALE_V) * (float)ADC_FULLSCALE_CNT);
+
+/* Heartbeat miss count threshold before declaring CPU loss                   */
+#pragma DATA_SECTION(cla_wdg_miss_thresh, ".const_cla")
+const uint16_t cla_wdg_miss_thresh = (uint16_t)CLA_WDG_TIMEOUT_CYCLES;
+
+/*============================================================================
+ * CLA Task 1  –  Fast DC OV + CPU watchdog  (rate = 2×Fsw)
+ *
+ * ADCA10 (DC Bus Positive, pin 62) raw count is read directly from the ADC
+ * result register. No floating-point needed for fast OV compare.
+ *
+ * Heartbeat scheme:
+ *   CPU1 increments CpuToClaData.cpu1_heartbeat_count in ISR_CPUTIMER0 (1 ms).
+ *   CPU2 increments CpuToClaData.cpu2_heartbeat_count via IPC (10 ms).
+ *   CLA checks every OVERVOLT_DC_FAST_CYCLES ticks that both counters changed.
+ *   If a counter stalls for CLA_WDG_TIMEOUT_CYCLES ticks → set wdg_trip_flag.
+ *   At 2×Fsw = 16 kHz, CLA_WDG_TIMEOUT_CYCLES=200 → 12.5 ms timeout.
+ *===========================================================================*/
+__interrupt void Cla1Task1(void)
+{
+    /* -------------------------------------------------------------------
+     * Step 1: Fast DC Bus Overvoltage Check
+     * Read ADCA10 result register directly (0x0007–0x0008 ADCA result base).
+     * Result register ADCARESULT0 corresponds to SOC0.
+     * ADCA10 is configured as SOC10 (see adc_setup.c).
+     * ------------------------------------------------------------------ */
+    uint16_t dc_raw = HWREGH(ADCARESULT_BASE + ADC_O_RESULT10); /* ADCA10 */
+
+    if(CpuToClaData.enable_dc_ov_check)
+    {
+        if(dc_raw >= cla_dc_ov_thresh_cnt)
+        {
+            cla_dc_ov_count++;
+            if(cla_dc_ov_count >= (uint16_t)OVERVOLT_DC_FAST_CYCLES)
+            {
+                ClaToCpuData.dc_ov_fast_flag  = 1U;
+                ClaToCpuData.dc_ov_fast_count = cla_dc_ov_count;
+                cla_dc_ov_count = 0U;   /* Reset – CPU will clear flag      */
+            }
+        }
+        else
+        {
+            cla_dc_ov_count = 0U;       /* Not over threshold – clear count  */
+        }
+    }
+
+    /* -------------------------------------------------------------------
+     * Step 2: CPU1 heartbeat monitor
+     * CPU1 increments cpu1_heartbeat_count in its 1 ms ISR.
+     * CLA checks every CLA_WDG_TIMEOUT_CYCLES ticks (≈200 @ 16 kHz = 12.5 ms).
+     * If count has not advanced in that window, CPU1 is not responding.
+     * ------------------------------------------------------------------ */
+    if(CpuToClaData.enable_cpu_watchdog)
+    {
+        /* Check CPU1 */
+        cla_cpu1_miss_count++;
+        if(cla_cpu1_miss_count >= cla_wdg_miss_thresh)
+        {
+            if(CpuToClaData.cpu1_heartbeat_count == cla_cpu1_hb_prev)
+            {
+                ClaToCpuData.cpu1_ok = 0U;
+                ClaToCpuData.wdg_trip_flag = 1U;
+                ClaToCpuData.cla_wdg_miss_count++;
+            }
+            else
+            {
+                ClaToCpuData.cpu1_ok = 1U;
+            }
+            cla_cpu1_hb_prev    = CpuToClaData.cpu1_heartbeat_count;
+            cla_cpu1_miss_count = 0U;
+        }
+
+        /* -------------------------------------------------------------------
+         * Step 3: CPU2 heartbeat monitor
+         * CPU2 updates cpu2_heartbeat_count via IPC → CPU1 copies to
+         * CpuToClaData.cpu2_heartbeat_count in ISR_CPUTIMER0.
+         * ------------------------------------------------------------------ */
+        cla_cpu2_miss_count++;
+        if(cla_cpu2_miss_count >= cla_wdg_miss_thresh)
+        {
+            if(CpuToClaData.cpu2_heartbeat_count == cla_cpu2_hb_prev)
+            {
+                ClaToCpuData.cpu2_ok = 0U;
+                /* CPU2 loss does NOT immediately trip – CPU1 will handle     */
+                ClaToCpuData.cla_wdg_miss_count++;
+            }
+            else
+            {
+                ClaToCpuData.cpu2_ok = 1U;
+            }
+            cla_cpu2_hb_prev    = CpuToClaData.cpu2_heartbeat_count;
+            cla_cpu2_miss_count = 0U;
+        }
+    }
+
+    /* -------------------------------------------------------------------
+     * Step 4: Execution counter (for CPU-side health monitoring)
+     * ------------------------------------------------------------------ */
+    cla_task1_count++;
+    ClaToCpuData.cla_task1_count = cla_task1_count;
+}
+
+/*============================================================================
+ * CLA Task 8  –  Initialisation (runs once at startup via CLA_forceTasks)
+ *===========================================================================*/
+__interrupt void Cla1Task8(void)
+{
+    /* Initialise CLA-local state */
+    cla_dc_ov_count     = 0U;
+    cla_cpu1_hb_prev    = 0U;
+    cla_cpu2_hb_prev    = 0U;
+    cla_cpu1_miss_count = 0U;
+    cla_cpu2_miss_count = 0U;
+    cla_task1_count     = 0U;
+
+    /* Initialise CLA→CPU message RAM outputs */
+    ClaToCpuData.dc_ov_fast_flag   = 0U;
+    ClaToCpuData.dc_ov_fast_count  = 0U;
+    ClaToCpuData.cpu1_ok           = 1U;   /* Assume OK at startup           */
+    ClaToCpuData.cpu2_ok           = 1U;
+    ClaToCpuData.wdg_trip_flag     = 0U;
+    ClaToCpuData.cla_task1_count   = 0UL;
+    ClaToCpuData.cla_wdg_miss_count= 0UL;
+}
