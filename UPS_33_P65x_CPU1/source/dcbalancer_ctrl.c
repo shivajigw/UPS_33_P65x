@@ -21,8 +21,7 @@
  * PWM output: EPWM17 (GPIO67 pin132 = T1, GPIO68 pin133 = T2)
  ******************************************************************************/
 
-#include "driverlib.h"
-#include "device.h"
+#include "../include/F28P65x_Device.h"
 #include "../include/system_params.h"
 #include "../include/cla_shared.h"
 #include "../include/ups_control.h"
@@ -30,8 +29,6 @@
 #include <string.h>
 
 extern CpuAdcShadow_t g_adc_shadow;
-
-#define TS_10K   (1.0f / (float)FIXED_ISR_FREQ_HZ)
 
 static inline float PI_Step_DCB(PICtrl_t *pi, float error)
 {
@@ -54,15 +51,15 @@ void DcBalancer_Init(DcBalancerCtrl_t *p)
 
     p->balance_ref_V = 0.0f;   /* Target: zero imbalance                      */
 
-    /* Balancer PI: slow BW (~5 Hz), Ts = 100 µs (10 kHz ISR)               */
+    /* Balancer PI: slow BW (~5 Hz), Ts = 62.5 µs (2×Fsw = 16 kHz default)  */
     p->balance_pi.kp     = 0.05f;
-    p->balance_pi.ki     = 0.0005f;
+    p->balance_pi.ki     = 0.0003125f;  /* ki_10k × (10000/16000) */
     p->balance_pi.out_min = 0.02f;   /* Minimum duty (avoid zero crossing)    */
     p->balance_pi.out_max = 0.48f;   /* Maximum duty (< 50% for safety)       */
 }
 
 /* ============================================================================
- * DcBalancer_Step()  –  Called in ISR_CPUTIMER1 at fixed 10 kHz
+ * DcBalancer_Step()  –  Called in ISR_EPWM1 at 2×Fsw (variable)
  * ========================================================================== */
 void DcBalancer_Step(DcBalancerCtrl_t *p)
 {

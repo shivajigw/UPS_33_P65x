@@ -17,11 +17,13 @@
 /*============================================================================
  * SAMPLING & SWITCHING
  *
- * Sampling = 2× switching frequency.
+ * Sampling = 2× switching frequency (variable with Fsw).
  * EPWM1 generates SOCA at CTR=0 AND CTR=PRD (ETSOCAMIX) → CLA Task 1 at 2×Fsw.
- * CPU ISR_EPWM1 fires at CTR=PRD only (= Fsw) for PWM-synchronous rectifier update.
- * CPU ISR_CPUTIMER1 runs at a FIXED 10 kHz regardless of Fsw (measurement filters,
- *   synchronisation, output voltage loop — all frequency-sensitive).
+ * CPU ISR_EPWM1 fires via ETINTMIX (CTR=0 AND CTR=PRD) at 2×Fsw:
+ *   – Inverter_Step + Inverter_AdaptiveStep every call (2×Fsw)
+ *   – Rectifier_Step + Rectifier_AdaptiveStep every 2nd call (Fsw)
+ *   – DcBalancer_Step every call (2×Fsw)
+ *   – Protection checks (soft OC, slow DC OV) every call
  * CPU ISR_CPUTIMER0 runs at 1 ms (DC bus outer loop, battery management,
  *   protection polling, sequencer interface).
  *
@@ -32,7 +34,6 @@
 #define SW_FREQ_MAX_HZ          10000U          /* Maximum settable Fsw         */
 
 #define SAMP_FREQ_DEFAULT_HZ    (2U * SW_FREQ_DEFAULT_HZ)   /* 16 kHz default  */
-#define FIXED_ISR_FREQ_HZ       10000U          /* CPUTIMER1 fixed 10 kHz ISR   */
 #define TASK_1MS_FREQ_HZ        1000U           /* CPUTIMER0 1 ms task          */
 
 /* PWM period counts (up-down count → period = CPU_FREQ / (2 × Fsw))          */
@@ -40,13 +41,8 @@
 #define PWM_PERIOD_CNT_MIN      (CPU_FREQ_HZ / (2U * SW_FREQ_MAX_HZ))      /* 10000 @ 10kHz */
 #define PWM_PERIOD_CNT_MAX      (CPU_FREQ_HZ / (2U * SW_FREQ_MIN_HZ))      /* 20000 @ 5kHz  */
 
-/* Timer period for fixed 10 kHz ISR (CPUTIMER1): 200 MHz / 10000 = 20000 -1  */
-#define CPUTIMER1_PERIOD_CNT    (CPU_FREQ_HZ / FIXED_ISR_FREQ_HZ - 1U)     /* 19999 */
 /* Timer period for 1 ms task (CPUTIMER0): 200 MHz / 1000 = 200000 - 1        */
 #define CPUTIMER0_PERIOD_CNT    (CPU_FREQ_HZ / TASK_1MS_FREQ_HZ - 1U)      /* 199999 */
-
-/* Number of fixed 10 kHz ISR ticks per 1 ms CPUTIMER0 task                   */
-#define ISR_PER_1MS             (FIXED_ISR_FREQ_HZ / TASK_1MS_FREQ_HZ)     /* 10 */
 
 /*============================================================================
  * SYSTEM RATINGS
@@ -210,17 +206,27 @@ typedef enum
 #define CBC_BB_LIMIT_A          110.0f   /* Buck-Boost CBC limit (A)         */
 #define CBC_TRIP_COUNT_MAX      100U     /* Excessive CBC trips → hard fault  */
 
-/* --- DC Bus Overvoltage – two-tier -------------------------------------- */
-/* Fast (900 V, 2 cycles ≈ 125–200 µs depending on Fsw) → CLA Task1 + CMPSS */
-#define OVERVOLT_DC_FAST_V      900.0f
+/* --- DC Bus Overvoltage – two-tier, PER CAPACITOR (split sensing) -------- */
+/* Each NPC capacitor (positive rail and negative rail) is sensed separately.
+ * Thresholds are per-capacitor, i.e. half the total bus OV level:
+ *   Total OV 900 V → per-cap fast threshold 450 V
+ *   Total OV 850 V → per-cap slow threshold 425 V
+ * Protection trips if EITHER capacitor exceeds its threshold (catches imbalance
+ * as well as bulk OV). */
+
+/* Fast (450 V per cap, 2 cycles ≈ 125–200 µs) → CLA Task1 (ADCA10 + ADCB10)
+ * + CMPSS-8 COMPB (positive rail only – hardware limitation, negative rail
+ * checked by CLA software path).                                              */
+#define OVERVOLT_DC_FAST_V      450.0f   /* Per-capacitor: half of 900 V total */
 #define OVERVOLT_DC_FAST_CYCLES 2U
 
-/* Slow (850 V, configurable delay) → ISR_CPUTIMER1                          */
-#define OVERVOLT_DC_SLOW_V      850.0f
-#define OVERVOLT_DC_SLOW_CYCLES 10U      /* 10 × 100 µs = 1 ms default       */
+/* Slow (425 V per cap, configurable delay) → ISR_EPWM1 (2×Fsw)
+ * Checked on both vdc_pos_V and vdc_neg_V individually.                      */
+#define OVERVOLT_DC_SLOW_V      425.0f   /* Per-capacitor: half of 850 V total */
+#define OVERVOLT_DC_SLOW_CYCLES 10U      /* 10 × 100 µs = 1 ms default        */
 
-/* DC Bus Undervoltage                                                        */
-#define UNDERVOLT_DC_V          650.0f
+/* DC Bus Undervoltage – per capacitor (half of 650 V total)                 */
+#define UNDERVOLT_DC_V          325.0f   /* Per-capacitor: half of 650 V total */
 
 /* --- Temperature ------------------------------------------------------- */
 #define OT_IGBT_TRIP_C          85.0f
@@ -263,6 +269,51 @@ typedef enum
 #define RECT_CURR_BW_HZ         1000.0f  /* Rectifier current loop BW        */
 #define RECT_VOLT_BW_HZ         20.0f    /* Rectifier DC bus voltage loop BW */
 #define BB_CURR_BW_HZ           500.0f   /* Buck-Boost current loop BW       */
+
+/* --- Rectifier active damping (LCL resonance suppression) ------------------- */
+/* ginvc: bridge current feedback gain (A⁻¹). Negative sign inverts injection. */
+/* Value absorbs the fullscale normalisation (200 A bridge → ≈0.3 pu gain).   */
+/* Typical starting point: −0.003. Increase magnitude if oscillation persists. */
+#define RECT_DAMPING_GAIN       (-0.003f)
+
+/* --- Rectifier current walk-in ramp ---------------------------------------- */
+/* Step size per Fsw tick to ramp id_walkin_limit from 0 to OC_INPUT_TRIP_A.  */
+/* Ramp time ≈ OC_INPUT_TRIP_A / RECT_WALKIN_STEP_A / Fsw.                   */
+/* At 8 kHz: 120 A / 0.075 / 8000 = 200 ms ramp to full current.             */
+#define RECT_WALKIN_STEP_A      (0.075f)
+
+/*============================================================================
+ * CONTACTOR / PROTECTION GPIO ASSIGNMENTS
+ * Active levels match hardware (opto-coupler and relay driver inversion).
+ *===========================================================================*/
+#define RECT_SS_CON_GPIO        85U      /* Soft-start contactor (active-low)  */
+#define RECT_MAIN_CON_GPIO      86U      /* Main input contactor (active-low)  */
+#define PROT_EPO_GPIO           91U      /* Emergency power-off input (act-hi) */
+#define PROT_WOUND_OT_GPIO      76U      /* Rectifier winding OT (active-low)  */
+#define FAN1_FAIL_GPIO          40U      /* Fan 1 fail sense (active-low)      */
+#define FAN2_FAIL_GPIO          224U     /* Fan 2 fail sense (active-low)      */
+
+/*============================================================================
+ * RECTIFIER SEQUENCER TIMING
+ * All values in milliseconds (ticked by the 1 ms ISR_CPUTIMER0 task).
+ *===========================================================================*/
+/* Grid qualify: PLL must stay locked for this long before precharge starts    */
+#define RECT_GRID_QUAL_MS           1000UL
+
+/* Precharge: DC bus must rise above threshold within timeout                  */
+#define RECT_PRECHARGE_THRESH_V     400.0f   /* V – DC bus "charged" threshold */
+#define RECT_PRECHARGE_TIMEOUT_MS   5000UL   /* 5 s – precharge fault if exceeded */
+#define RECT_PRECHARGE_HOLD_MS      3000UL   /* 3 s hold at threshold before close */
+
+/* Contactor switching delay: allow contacts to settle                         */
+#define RECT_MAIN_CONT_DELAY_MS     100UL
+
+/* PWM release: DC bus stabilisation after main contactor close                */
+#define RECT_PWM_DELAY_MS           2000UL
+
+/* Protection input debounce times (ms)                                        */
+#define RECT_EPO_DEBOUNCE_MS        100UL    /* EPO – immediate-ish, 100 ms   */
+#define RECT_WOUND_OT_DEBOUNCE_MS   500UL    /* Winding OT NTC slow response  */
 
 /*============================================================================
  * HARMONIC COMPENSATION ORDERS (inverter output)

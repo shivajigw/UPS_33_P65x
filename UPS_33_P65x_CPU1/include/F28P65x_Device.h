@@ -229,7 +229,12 @@ typedef enum { EPWM_AQ_LOAD_ON_CNTR_ZERO=0,
 #define EPWM_SYNC_OUT_PULSE_ON_CNTR_ZERO  0x0001U
 #define EPWM_SYNC_OUT_PULSE_ON_ALL        0x00FFU
 #define EPWM_SYNC_OUT_PULSE_DISABLED      0U
-typedef enum { EPWM_INT_TBCTR_PERIOD=2 } EPWM_IntTrigger;
+typedef enum { EPWM_INT_TBCTR_ZERO=1, EPWM_INT_TBCTR_PERIOD=2,
+               EPWM_INT_TBCTR_ETINTMIX=15 } EPWM_IntTrigger;
+/* ETINTMIX enable register offset and bits (mirrors ETSOCAMIX for interrupts) */
+#define EPWM_O_ETINTMIXEN     0x52U    /* ETINTMIXEN register offset           */
+#define EPWM_ETINTMIXEN_ZRO   0x0001U  /* Enable interrupt on CTR=0            */
+#define EPWM_ETINTMIXEN_PRD   0x0002U  /* Enable interrupt on CTR=PRD          */
 
 /* CMPSS */
 #define CMPSS_INSRC_DAC       0x0000U

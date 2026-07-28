@@ -44,10 +44,12 @@ uint16_t cla_cpu2_miss_count;
 uint32_t cla_task1_count;
 
 /*============================================================================
- * CLA CONSTANT: DC OV threshold in ADC counts
- * ADCA10 scaling: DCBUS_POS_FULLSCALE_V (1260 V) → 4095 counts
- * Threshold count = (OVERVOLT_DC_FAST_V / DCBUS_POS_FULLSCALE_V) × 4095
- * = (900 / 1260) × 4095 ≈ 2925 counts
+ * CLA CONSTANT: DC OV threshold in ADC counts (per-capacitor)
+ * ADCA10 (positive rail) and ADCB10 (negative rail) share the same full-scale:
+ *   DCBUS_POS_FULLSCALE_V = 1260 V → 4095 counts
+ * Per-cap threshold = (OVERVOLT_DC_FAST_V / DCBUS_POS_FULLSCALE_V) × 4095
+ * = (450 / 1260) × 4095 ≈ 1464 counts
+ * Same constant used for both positive and negative rail checks.
  * Stored as CLA constant (in .const_cla section → RAMLS8_9_CLA).
  *===========================================================================*/
 #pragma DATA_SECTION(cla_dc_ov_thresh_cnt, ".const_cla")
@@ -74,16 +76,18 @@ const uint16_t cla_wdg_miss_thresh = (uint16_t)CLA_WDG_TIMEOUT_CYCLES;
 __interrupt void Cla1Task1(void)
 {
     /* -------------------------------------------------------------------
-     * Step 1: Fast DC Bus Overvoltage Check
-     * Read ADCA10 result register directly (0x0007–0x0008 ADCA result base).
-     * Result register ADCARESULT0 corresponds to SOC0.
-     * ADCA10 is configured as SOC10 (see adc_setup.c).
+     * Step 1: Fast DC Bus Overvoltage Check – per capacitor (split sensing)
+     * Read both rail result registers directly (CLA has direct peripheral access).
+     *   ADCA10 (SOC10) = positive rail, ADCB10 (SOC10) = negative rail magnitude.
+     * Both use the same full-scale (1260 V → 4095 counts) and the same threshold.
+     * Trip if EITHER capacitor is over-voltage (catches imbalance as well as bulk OV).
      * ------------------------------------------------------------------ */
-    uint16_t dc_raw = HWREGH(ADCARESULT_BASE + ADC_O_RESULT10); /* ADCA10 */
+    uint16_t dc_raw_pos = HWREGH(ADCARESULT_BASE + ADC_O_RESULT10); /* ADCA10 pos */
+    uint16_t dc_raw_neg = HWREGH(ADCBRESULT_BASE + ADC_O_RESULT10); /* ADCB10 neg */
 
     if(CpuToClaData.enable_dc_ov_check)
     {
-        if(dc_raw >= cla_dc_ov_thresh_cnt)
+        if(dc_raw_pos >= cla_dc_ov_thresh_cnt || dc_raw_neg >= cla_dc_ov_thresh_cnt)
         {
             cla_dc_ov_count++;
             if(cla_dc_ov_count >= (uint16_t)OVERVOLT_DC_FAST_CYCLES)
@@ -95,7 +99,7 @@ __interrupt void Cla1Task1(void)
         }
         else
         {
-            cla_dc_ov_count = 0U;       /* Not over threshold – clear count  */
+            cla_dc_ov_count = 0U;       /* Both within limit – clear count  */
         }
     }
 

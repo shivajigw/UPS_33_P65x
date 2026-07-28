@@ -131,6 +131,11 @@ void GPIO_Setup(void)
     GPIO_setDirectionMode(53U, GPIO_DIR_MODE_OUT);
     GPIO_writePin(53U, 0U);
 
+    /* GPIO84: CPU1 fast ISR timing debug output */
+    GPIO_setPinConfig(GPIO_84_GPIO84);
+    GPIO_setDirectionMode(84U, GPIO_DIR_MODE_OUT);
+    GPIO_writePin(84U, 0U);
+
     /* =========================================================================
      * USB PINS  –  GPIO42/43 (USB0DM/DP)
      * ======================================================================= */

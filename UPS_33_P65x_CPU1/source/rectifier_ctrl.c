@@ -11,9 +11,12 @@
  *   Voltage outer loop (DC bus): vdc_error → id_ref (d-axis = active power)
  *   Current inner loop (dq): (id_ref, iq_ref=0) → voltage cmd (vd_cmd, vq_cmd)
  *   Inverse Park → αβ → inverse Clarke → 3-phase mod indices → PWM
+ *   ADALINE harmonic compensation: per-phase abc current reference adjustment
+ *     to reduce input current THD for orders 3,5,7,9,11,13.
  *
- * Called from ISR_EPWM1 at Fsw (rectifier-synchronous update).
- * DC bus outer loop is called from ISR_CPUTIMER0 at 1 ms (lower BW).
+ * Called from ISR_EPWM1 at Fsw (every 2nd 2×Fsw ISR call, via divider).
+ * DC bus outer loop (Rectifier_VdcStep) also runs at Fsw in ISR_EPWM1.
+ * Ts_sw is computed at runtime from EPWM1 period register.
  *
  * Variable DC Bus:
  *   When vdc_variable_mode = 1, vdc_ref_V tracks input voltage peak × ratio.
@@ -29,8 +32,7 @@
  * PWM outputs: EPWM1-5 (R/Y phases), EPWM14 (B phase)
  ******************************************************************************/
 
-#include "driverlib.h"
-#include "device.h"
+#include "../include/F28P65x_Device.h"
 #include "../include/system_params.h"
 #include "../include/cla_shared.h"
 #include "../include/ups_control.h"
@@ -39,6 +41,25 @@
 
 /* External ADC shadow (written by CLA Task1) */
 extern CpuAdcShadow_t g_adc_shadow;
+
+#define PI_F     3.14159265f
+#define TWO_PI_F (2.0f * PI_F)
+
+/* ============================================================================
+ * Static: ADALINE harmonic estimator — one order, one phase (same as inverter)
+ * ========================================================================== */
+static inline void Adaline_Step1(AdalineHarm_t *h, float theta_phase,
+                                 float error, float *out)
+{
+    float ang  = (float)h->order * theta_phase;
+    float s    = sinf(ang);
+    float c_   = cosf(ang);
+    float y    = h->W_sin * s + h->W_cos * c_;
+    h->W_sin  += h->mu * error * s;
+    h->W_cos  += h->mu * error * c_;
+    h->y_h    = y;
+    *out      += y;
+}
 
 /* ============================================================================
  * Static helper: PI controller step with anti-windup (back-calculation)
@@ -80,14 +101,38 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
 
     p->vdc_ref_V       = vdc_ref_V;
     p->vdc_variable_mode = 0U;    /* Fixed DC bus by default                  */
+    p->input_uv_V      = (float)INPUT_UV_TRIP_V;
+    p->input_ov_V      = (float)INPUT_OV_TRIP_V;
+    p->input_freq_min_hz = 49.0f;
+    p->input_freq_max_hz = 51.0f;
+    p->vff_gain        = 1.0f;
+    p->harm_gain       = 1.0f;
+    p->ctrl_gain       = 1.0f;
+    p->zero_seq_gain   = 0.0f;
+    p->curr_ref_limit_A = (float)OC_INPUT_TRIP_A;
+    p->peak_curr_limit_A = (float)OC_INPUT_TRIP_A;
+    p->rated_current_A = (float)UPS_RATED_CURRENT_A;
+    p->power_import_limit_kW = (float)UPS_RATED_POWER_KVA;
+    p->power_export_limit_kW = 3.3f;
+    p->rev_pwr_thresh_kW = 3.3f;
+    p->rev_pwr_trip_ms = 500U;
+    p->walkin_time_ms  = 200U;
+    p->oc_delay_ms     = 50U;
     p->vdc_vin_ratio   = 1.35f;   /* Diode bridge ratio: Vdc ≈ 1.35 × VLL    */
 
-    /* DC bus voltage outer PI: BW ~20 Hz, Fsw update (nested in 1ms task)   */
-    /* Kp = 2π × BW × C_dc / (3/2 × Vin_peak)  — TODO: tune for actual C_dc  */
+    /* DC bus voltage outer PI: BW ~20 Hz, now runs at Fsw (not 1ms).
+     * ki rescaled: ki_1ms × (Ts_sw / Ts_1ms) = 0.005 × (1/8000)/(1/1000)
+     *            = 0.005 × 0.125 = 0.000625                                 */
     p->vdc_pi.kp     = 0.5f;
-    p->vdc_pi.ki     = 0.005f;
+    p->vdc_pi.ki     = 0.000625f;
     p->vdc_pi.out_min = -OC_INPUT_TRIP_A;
     p->vdc_pi.out_max =  OC_INPUT_TRIP_A;
+
+    /* Walk-in limiter: reset to 0 on init; ramps up in Rectifier_VdcStep() */
+    p->id_walkin_limit_A = 0.0f;
+
+    /* Active damping gain: bridge current × ginvc injected into modulation   */
+    p->ginvc = RECT_DAMPING_GAIN;
 
     /* d-axis current PI (active power): BW ~1 kHz at Fsw                    */
     /* Kp = L × ωc / Vdc_nom; Ki = R × ωc / Vdc_nom  (TODO: tune per LCL)  */
@@ -105,9 +150,24 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     /* SPLL PI: tuned for ~5 Hz phase-lock bandwidth                         */
     p->spll_pi.kp     = 100.0f;
     p->spll_pi.ki     = 1000.0f;
-    p->spll_pi.out_min = 2.0f * 3.14159265f * 45.0f;   /* ω at 45 Hz        */
-    p->spll_pi.out_max = 2.0f * 3.14159265f * 55.0f;   /* ω at 55 Hz        */
-    p->spll_omega      = 2.0f * 3.14159265f * GRID_FREQ_NOM_HZ;
+    p->spll_pi.out_min = TWO_PI_F * 45.0f;   /* ω at 45 Hz                  */
+    p->spll_pi.out_max = TWO_PI_F * 55.0f;   /* ω at 55 Hz                  */
+    p->spll_omega      = TWO_PI_F * GRID_FREQ_NOM_HZ;
+
+    /* ADALINE harmonic current compensators — per-phase for unbalanced grids */
+    uint16_t orders[HARM_NUM_ORDERS] = {3U, 5U, 7U, 9U, 11U, 13U};
+    float    mu_vals[HARM_NUM_ORDERS] = {0.25f, 0.2f, 0.15f, 0.1f, 0.08f, 0.06f};
+    uint32_t i;
+    for(i = 0U; i < HARM_NUM_ORDERS; i++)
+    {
+        p->harm_r[i].order = orders[i];  p->harm_r[i].mu = mu_vals[i];
+        p->harm_r[i].W_sin = 0.0f;       p->harm_r[i].W_cos = 0.0f;
+        p->harm_y[i].order = orders[i];  p->harm_y[i].mu = mu_vals[i];
+        p->harm_y[i].W_sin = 0.0f;       p->harm_y[i].W_cos = 0.0f;
+        p->harm_b[i].order = orders[i];  p->harm_b[i].mu = mu_vals[i];
+        p->harm_b[i].W_sin = 0.0f;       p->harm_b[i].W_cos = 0.0f;
+    }
+    p->harm_enable = 0x3FU;  /* Enable all 6 orders (bits 0-5)               */
 }
 
 /* ============================================================================
@@ -151,14 +211,16 @@ void Rectifier_Step(RectifierCtrl_t *p)
     p->spll_omega   = PI_Step(&p->spll_pi, spll_error);
     p->spll_freq_hz = p->spll_omega / (2.0f * 3.14159265f);
 
-    /* Integrate angle (Euler, Ts = 1/Fsw) */
-    float ts_sw = 1.0f / (float)SW_FREQ_DEFAULT_HZ;  /* TODO: use runtime Fsw */
+    /* Integrate angle (Euler, Ts = 1/Fsw).
+     * EPWM1 period count = CPU_FREQ/(2×Fsw) → 2×period/CPU_FREQ = 1/Fsw.  */
+    float ts_sw = 2.0f * (float)EPWM_getTimeBasePeriod(EPWM1_BASE)
+                       / (float)CPU_FREQ_HZ;
     p->spll_angle += p->spll_omega * ts_sw;
     if(p->spll_angle > 2.0f * 3.14159265f) { p->spll_angle -= 2.0f * 3.14159265f; }
 
-    /* Lock detection: |spll_freq_hz - 50| < 0.5 Hz for 200 ms              */
-    float freq_err = p->spll_freq_hz - GRID_FREQ_NOM_HZ;
-    p->grid_locked = (freq_err > -0.5f && freq_err < 0.5f) ? 1U : 0U;
+    /* Lock detection is parameterised through the acceptable input window. */
+    p->grid_locked = ((p->spll_freq_hz >= p->input_freq_min_hz) &&
+                      (p->spll_freq_hz <= p->input_freq_max_hz)) ? 1U : 0U;
 
     /* -------------------------------------------------------------------
      * Step 3: Variable DC bus reference tracking
@@ -174,9 +236,16 @@ void Rectifier_Step(RectifierCtrl_t *p)
         if(vdc_variable > (float)DC_BUS_MAX_V) { vdc_variable = (float)DC_BUS_MAX_V; }
         p->vdc_ref_V = vdc_variable;
     }
+    p->input_peak_V = sqrtf(p->vin_ab_V.alpha * p->vin_ab_V.alpha +
+                            p->vin_ab_V.beta  * p->vin_ab_V.beta);
+    p->input_ok = (p->grid_locked &&
+                   (p->input_peak_V >= p->input_uv_V) &&
+                   (p->input_peak_V <= p->input_ov_V)) ? 1U : 0U;
 
     /* -------------------------------------------------------------------
-     * Step 4: Clarke + Park on input current
+     * Step 4: Clarke + Park on input current, then EMAVG filter (α=0.9)
+     * EMAVG: filtered += 0.1 × (raw − filtered)
+     * At Fsw=8kHz: BW ≈ 0.1×8000/(2π) ≈ 127 Hz — attenuates switching ripple.
      * ------------------------------------------------------------------ */
     p->iin_ab_A.alpha = (2.0f/3.0f)*(p->iin_A.a - 0.5f*p->iin_A.b - 0.5f*p->iin_A.c);
     p->iin_ab_A.beta  = (2.0f/3.0f)*(inv_sqrt3*(p->iin_A.b - p->iin_A.c))*1.7320508f;
@@ -184,21 +253,52 @@ void Rectifier_Step(RectifierCtrl_t *p)
     p->iin_dq_A.d =  p->iin_ab_A.alpha * p->spll_cos + p->iin_ab_A.beta * p->spll_sin;
     p->iin_dq_A.q = -p->iin_ab_A.alpha * p->spll_sin + p->iin_ab_A.beta * p->spll_cos;
 
+    p->iin_filt_d += 0.1f * (p->iin_dq_A.d - p->iin_filt_d);
+    p->iin_filt_q += 0.1f * (p->iin_dq_A.q - p->iin_filt_q);
+
     /* -------------------------------------------------------------------
      * Step 5: Inner current loop (dq)
-     * id_ref comes from outer DC bus loop (updated in ISR_CPUTIMER0 at 1ms)
+     * id_ref comes from outer DC bus loop (Rectifier_VdcStep, runs at Fsw)
      * iq_ref = 0 for unity power factor
+     * Use EMAVG-filtered dq currents to reject switching ripple.
      * Feed-forward: add vd/vq to decouple (cross-coupling terms ωL·iq, ωL·id)
      * ------------------------------------------------------------------ */
-    float id_err = p->id_ref_A - p->iin_dq_A.d;
-    float iq_err = p->iq_ref_A - p->iin_dq_A.q;
+    {
+        float iq_bias_limit = 0.25f * p->rated_current_A;
+        float dc_imbalance_V = g_adc_shadow.vdc_pos_V - g_adc_shadow.vdc_neg_V;
 
-    p->mod_dq.d = PI_Step(&p->id_pi, id_err) + p->ff_vd_V;
-    p->mod_dq.q = PI_Step(&p->iq_pi, iq_err) + p->ff_vq_V;
+        p->iq_ref_A = 0.0f;
+        if((p->zero_seq_gain > 0.0f) &&
+           (p->rated_current_A > 0.0f) &&
+           (p->vdc_meas_V > 50.0f))
+        {
+            p->iq_ref_A = p->zero_seq_gain *
+                          (dc_imbalance_V / p->vdc_meas_V) *
+                          p->rated_current_A;
+            if(p->iq_ref_A > iq_bias_limit)  { p->iq_ref_A = iq_bias_limit; }
+            if(p->iq_ref_A < -iq_bias_limit) { p->iq_ref_A = -iq_bias_limit; }
+        }
+    }
+
+    float id_err = p->id_ref_A - p->iin_filt_d;
+    float iq_err = p->iq_ref_A - p->iin_filt_q;
+
+    p->mod_dq.d = (p->ctrl_gain * PI_Step(&p->id_pi, id_err)) + p->ff_vd_V;
+    p->mod_dq.q = (p->ctrl_gain * PI_Step(&p->iq_pi, iq_err)) + p->ff_vq_V;
 
     /* Feed-forward voltage (grid voltage in dq, normalised to Vdc/2)        */
-    p->ff_vd_V = p->vin_dq_V.d / (p->vdc_meas_V * 0.5f);
-    p->ff_vq_V = p->vin_dq_V.q / (p->vdc_meas_V * 0.5f);
+    if(p->vdc_meas_V > 50.0f)
+    {
+        p->ff_vd_V = p->vff_gain * (p->vin_dq_V.d / (p->vdc_meas_V * 0.5f));
+        p->ff_vq_V = p->vff_gain * (p->vin_dq_V.q / (p->vdc_meas_V * 0.5f));
+    }
+    else
+    {
+        p->ff_vd_V = 0.0f;
+        p->ff_vq_V = 0.0f;
+    }
+    p->active_power_kW = 0.0015f *
+        ((p->vin_dq_V.d * p->iin_filt_d) + (p->vin_dq_V.q * p->iin_filt_q));
 
     /* -------------------------------------------------------------------
      * Step 6: Inverse Park → αβ modulation
@@ -208,10 +308,18 @@ void Rectifier_Step(RectifierCtrl_t *p)
 
     /* -------------------------------------------------------------------
      * Step 7: Inverse Clarke → 3-phase modulation indices
+     * Active damping: inject −ginvc × ibridge per phase to damp LCL resonance.
+     * ginvc is negative (RECT_DAMPING_GAIN = −0.003), so the sign effectively
+     * adds a term opposing bridge current oscillation.
+     * Applied before clamping so the clamp still guards PWM limits.
      * ------------------------------------------------------------------ */
     p->mod_r = p->mod_ab.alpha;
     p->mod_y = -0.5f * p->mod_ab.alpha + 0.8660254f * p->mod_ab.beta;
     p->mod_b = -0.5f * p->mod_ab.alpha - 0.8660254f * p->mod_ab.beta;
+
+    p->mod_r += p->ginvc * p->ibridge_A.a;
+    p->mod_y += p->ginvc * p->ibridge_A.b;
+    p->mod_b += p->ginvc * p->ibridge_A.c;
 
     /* Clamp modulation to [−1, +1] */
     if(p->mod_r >  1.0f) p->mod_r =  1.0f;
@@ -274,6 +382,132 @@ void Rectifier_Step(RectifierCtrl_t *p)
 }
 
 /* ============================================================================
+ * Rectifier_AdaptiveStep()  –  ADALINE harmonic current compensation.
+ * Called from ISR_EPWM1 at Fsw, after Rectifier_Step().
+ *
+ * Estimates per-phase harmonic content in the current tracking error and
+ * injects a compensation signal into the modulation indices, reducing input
+ * current THD.  The R phase drives weight adaptation; Y/B use phase-shifted
+ * basis with the same weights (balanced grid assumption for current harmonics).
+ * ========================================================================== */
+void Rectifier_AdaptiveStep(RectifierCtrl_t *p)
+{
+    if(!p->harm_enable) { return; }
+
+    /* Current tracking errors in abc frame (id/iq error mapped back to abc) */
+    /* Use bridge current − reference (in abc) as the harmonic error signal. */
+    float theta_r = p->spll_angle;
+    float theta_y = p->spll_angle - (2.0f * PI_F / 3.0f);
+    float theta_b = p->spll_angle + (2.0f * PI_F / 3.0f);
+
+    /* Error: measured abc current minus sinusoidal reference (id_ref mapped)  */
+    float er = p->iin_A.a - p->id_ref_A * p->spll_cos;
+    float ey = p->iin_A.b - p->id_ref_A * cosf(theta_y + PI_F / 2.0f);
+    float eb = p->iin_A.c - p->id_ref_A * cosf(theta_b + PI_F / 2.0f);
+
+    float harm_r = 0.0f, harm_y = 0.0f, harm_b = 0.0f;
+    uint32_t i;
+    for(i = 0U; i < HARM_NUM_ORDERS; i++)
+    {
+        if(p->harm_enable & (1U << i))
+        {
+            Adaline_Step1(&p->harm_r[i], theta_r, er, &harm_r);
+            Adaline_Step1(&p->harm_y[i], theta_y, ey, &harm_y);
+            Adaline_Step1(&p->harm_b[i], theta_b, eb, &harm_b);
+        }
+    }
+
+    /* Add harmonic correction and clamp modulation                         */
+    float mod_r = p->mod_r - (p->harm_gain * harm_r);
+    float mod_y = p->mod_y - (p->harm_gain * harm_y);
+    float mod_b = p->mod_b - (p->harm_gain * harm_b);
+    if(mod_r >  1.0f) mod_r =  1.0f; if(mod_r < -1.0f) mod_r = -1.0f;
+    if(mod_y >  1.0f) mod_y =  1.0f; if(mod_y < -1.0f) mod_y = -1.0f;
+    if(mod_b >  1.0f) mod_b =  1.0f; if(mod_b < -1.0f) mod_b = -1.0f;
+    p->mod_r = mod_r;
+    p->mod_y = mod_y;
+    p->mod_b = mod_b;
+}
+
+/* ============================================================================
+ * Rectifier_VdcStep()  –  Called in ISR_EPWM1 at Fsw (inside s_rect_div block)
+ * Outer DC bus voltage PI loop.
+ * Computes id_ref_A (d-axis active current demand) from the DC bus error.
+ * Runs at Fsw for tighter DC bus regulation (BW ≈ 20 Hz).
+ *
+ * Walk-in limiter: id_walkin_limit_A ramps from 0 at RECT_WALKIN_STEP_A per
+ * Fsw tick (≈200 ms to full OC_INPUT_TRIP_A at 8 kHz).  Prevents inrush from
+ * tripping CMPSS CBC on rectifier enable.
+ * ========================================================================== */
+void Rectifier_VdcStep(RectifierCtrl_t *p)
+{
+    if(!p->enabled) { p->id_ref_A = 0.0f; return; }
+
+    p->vdc_meas_V = g_adc_shadow.vdc_total_V;
+
+    float vdc_err = p->vdc_ref_V - p->vdc_meas_V;
+
+    /* PI step — output is clamped by the parameterised current limits.      */
+    p->id_ref_A = PI_Step(&p->vdc_pi, vdc_err);
+
+    {
+        float curr_limit = p->curr_ref_limit_A;
+        float import_limit_A = curr_limit;
+        float export_limit_A = curr_limit;
+        float ts_sw = 2.0f * (float)EPWM_getTimeBasePeriod(EPWM1_BASE)
+                           / (float)CPU_FREQ_HZ;
+        float walk_step = curr_limit;
+        float power_vd = fabsf(p->vin_dq_V.d);
+
+        if(curr_limit <= 0.0f) { curr_limit = (float)OC_INPUT_TRIP_A; }
+        if((p->peak_curr_limit_A > 0.0f) && (curr_limit > p->peak_curr_limit_A))
+        {
+            curr_limit = p->peak_curr_limit_A;
+        }
+
+        import_limit_A = curr_limit;
+        export_limit_A = curr_limit;
+        if(power_vd < 10.0f) { power_vd = 10.0f; }
+        if(p->power_import_limit_kW > 0.0f)
+        {
+            float limit = (p->power_import_limit_kW * 1000.0f) / (1.5f * power_vd);
+            if(limit < import_limit_A) { import_limit_A = limit; }
+        }
+        if(p->power_export_limit_kW > 0.0f)
+        {
+            float limit = (p->power_export_limit_kW * 1000.0f) / (1.5f * power_vd);
+            if(limit < export_limit_A) { export_limit_A = limit; }
+        }
+
+        p->vdc_pi.out_min = -export_limit_A;
+        p->vdc_pi.out_max =  import_limit_A;
+
+        if(p->walkin_time_ms > 0U)
+        {
+            walk_step = (import_limit_A * ts_sw * 1000.0f) / (float)p->walkin_time_ms;
+            if(walk_step < 0.001f) { walk_step = 0.001f; }
+        }
+
+        if(p->id_walkin_limit_A < import_limit_A)
+        {
+            p->id_walkin_limit_A += walk_step;
+            if(p->id_walkin_limit_A > import_limit_A)
+            {
+                p->id_walkin_limit_A = import_limit_A;
+            }
+        }
+
+        if(p->id_ref_A > import_limit_A)  { p->id_ref_A = import_limit_A; }
+        if(p->id_ref_A < -export_limit_A) { p->id_ref_A = -export_limit_A; }
+    }
+    /* Clamp id_ref to walk-in limit (positive current only on startup)        */
+    if(p->id_ref_A > p->id_walkin_limit_A)
+    {
+        p->id_ref_A = p->id_walkin_limit_A;
+    }
+}
+
+/* ============================================================================
  * Rectifier_SetVdcRef()
  * ========================================================================== */
 void Rectifier_SetVdcRef(RectifierCtrl_t *p, float vdc_ref_V)
@@ -284,11 +518,67 @@ void Rectifier_SetVdcRef(RectifierCtrl_t *p, float vdc_ref_V)
     }
 }
 
+void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
+                           const volatile Cpu2ToCpu1_t *par)
+{
+    if(par->rect_dc_voltage_ref_V >= (float)DC_BUS_MIN_V &&
+       par->rect_dc_voltage_ref_V <= (float)DC_BUS_MAX_V)
+    {
+        p->vdc_ref_V = par->rect_dc_voltage_ref_V;
+    }
+    if(par->rect_g_vff > 0.0f)             { p->vff_gain = par->rect_g_vff; }
+    if(par->rect_g_hc > 0.0f)              { p->harm_gain = par->rect_g_hc; }
+    if(par->rect_g_recc > 0.0f)            { p->ctrl_gain = par->rect_g_recc; }
+    if(par->rect_g_iz > 0.0f)              { p->zero_seq_gain = par->rect_g_iz; }
+    if(par->rect_curr_ref_limit_A > 0.0f)  { p->curr_ref_limit_A = par->rect_curr_ref_limit_A; }
+    if(par->rect_peak_curr_limit_A > 0.0f) { p->peak_curr_limit_A = par->rect_peak_curr_limit_A; }
+    if(par->rect_rated_current_A > 0.0f)   { p->rated_current_A = par->rect_rated_current_A; }
+    if(par->rect_power_import_kW > 0.0f)   { p->power_import_limit_kW = par->rect_power_import_kW; }
+    if(par->rect_power_export_kW > 0.0f)   { p->power_export_limit_kW = par->rect_power_export_kW; }
+    if(par->rect_rev_pwr_thresh_kW > 0.0f) { p->rev_pwr_thresh_kW = par->rect_rev_pwr_thresh_kW; }
+    if(par->rect_rev_pwr_trip_ms > 0U)     { p->rev_pwr_trip_ms = par->rect_rev_pwr_trip_ms; }
+    if(par->rect_walk_in_time_ms > 0U)     { p->walkin_time_ms = par->rect_walk_in_time_ms; }
+    if(par->rect_oc_delay_ms > 0U)         { p->oc_delay_ms = par->rect_oc_delay_ms; }
+    if(par->input_uv_V > 0.0f)             { p->input_uv_V = par->input_uv_V; }
+    if(par->input_ov_V > 0.0f)             { p->input_ov_V = par->input_ov_V; }
+    if(par->input_freq_min_hz > 0.0f)      { p->input_freq_min_hz = par->input_freq_min_hz; }
+    if(par->input_freq_max_hz > 0.0f)      { p->input_freq_max_hz = par->input_freq_max_hz; }
+    p->harm_enable = par->rect_harm_enable;
+
+    if(par->ip_i_pos_id_kp > 0.0f) { p->id_pi.kp = par->ip_i_pos_id_kp; }
+    if(par->ip_i_pos_id_ki > 0.0f) { p->id_pi.ki = par->ip_i_pos_id_ki; }
+    if(par->ip_i_pos_id_out_min || par->ip_i_pos_id_out_max)
+    {
+        p->id_pi.out_min = par->ip_i_pos_id_out_min;
+        p->id_pi.out_max = par->ip_i_pos_id_out_max;
+    }
+    if(par->ip_i_pos_iq_kp > 0.0f) { p->iq_pi.kp = par->ip_i_pos_iq_kp; }
+    if(par->ip_i_pos_iq_ki > 0.0f) { p->iq_pi.ki = par->ip_i_pos_iq_ki; }
+    if(par->ip_i_pos_iq_out_min || par->ip_i_pos_iq_out_max)
+    {
+        p->iq_pi.out_min = par->ip_i_pos_iq_out_min;
+        p->iq_pi.out_max = par->ip_i_pos_iq_out_max;
+    }
+    if(par->dc_v_kp > 0.0f) { p->vdc_pi.kp = par->dc_v_kp; }
+    if(par->dc_v_ki > 0.0f) { p->vdc_pi.ki = par->dc_v_ki; }
+    if(par->dc_v_out_min || par->dc_v_out_max)
+    {
+        p->vdc_pi.out_min = par->dc_v_out_min;
+        p->vdc_pi.out_max = par->dc_v_out_max;
+    }
+
+    if(par->rect_ss_con_on_v_V > 0.0f)      { s->precharge_thresh_V = par->rect_ss_con_on_v_V; }
+    if(par->rect_precharge_holdoff_ms > 0U) { s->precharge_hold_ms_cfg = par->rect_precharge_holdoff_ms; }
+}
+
 /* ============================================================================
  * Rectifier_Enable() / Rectifier_Disable()
  * ========================================================================== */
 void Rectifier_Enable(RectifierCtrl_t *p)
 {
+    p->id_walkin_limit_A = 0.0f;  /* Reset walk-in ramp on each enable        */
+    p->iin_filt_d        = 0.0f;  /* Reset EMAVG filter state                 */
+    p->iin_filt_q        = 0.0f;
     p->enabled = 1U;
     GPIO_writePin(66U, 0U);    /* Clear Rect Block output (pin112)            */
     PWM_EnableRectifier();
@@ -297,6 +587,8 @@ void Rectifier_Enable(RectifierCtrl_t *p)
 void Rectifier_Disable(RectifierCtrl_t *p)
 {
     p->enabled = 0U;
+    p->input_ok = 0U;
+    p->active_power_kW = 0.0f;
     PWM_DisableRectifier();
     GPIO_writePin(66U, 1U);    /* Assert Rect Block (pin112)                  */
     /* Reset integrators */

@@ -12,7 +12,6 @@
  *      IPC_FLAG3 (CPU1 heartbeat)  : reset CPU1 watchdog counter.
  *
  *  CPU2 1 ms task (CPUTIMER0):
- *      - Metering: running RMS accumulation, call Meter_1ms()
  *      - Sequencer: state machine step, call Seq_Step()
  *      - Modbus tick: silence timer, call MB_RxTick()
  *      - Protection logic: call Prot_Step()
@@ -31,6 +30,7 @@
 
 #include "../include/F28P65x_Device.h"
 #include "../include/ipc_shared.h"
+#include "../include/modbus_regs.h"
 #include "../include/ups_metering.h"
 #include <string.h>
 
@@ -91,7 +91,7 @@ static uint16_t s_tmux_ch = 0U;
  *===========================================================================*/
 /* metering.c */
 extern void Meter_Init(MeteringData_t *m);
-extern void Meter_1ms(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1);
+extern void Meter_Sample(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1);
 
 /* sequencer.c */
 extern void Seq_Init(void);
@@ -129,6 +129,158 @@ extern void FRAM_BackupParams(void);
 
 /* gpio_setup_cpu2.c */
 extern void GPIO_Setup_CPU2(void);
+
+/* modbus_rtu.c */
+extern MbParams_t g_mb_params;
+
+static uint16_t BuildRectHarmEnableMask(const MbRectHarm_t *harm)
+{
+    uint16_t mask = 0U;
+    if(harm->harm_3rd)  { mask |= (1U << 0); }
+    if(harm->harm_5th)  { mask |= (1U << 1); }
+    if(harm->harm_7th)  { mask |= (1U << 2); }
+    if(harm->harm_9th)  { mask |= (1U << 3); }
+    if(harm->harm_11th) { mask |= (1U << 4); }
+    if(harm->harm_13th) { mask |= (1U << 5); }
+    if(harm->harm_15th) { mask |= (1U << 6); }
+    if(harm->harm_17th) { mask |= (1U << 7); }
+    return mask;
+}
+
+static void PublishCpu2ParamsFromModbus(void)
+{
+    const MbRectUser_t   *u = &g_mb_params.f.rect_user;
+    const MbRectAlarm_t  *a = &g_mb_params.f.rect_alarm;
+    const MbRectExpert_t *e = &g_mb_params.f.rect_expert;
+    const MbRectPid_t    *p = &g_mb_params.f.rect_pid;
+    const MbRectHarm_t   *h = &g_mb_params.f.rect_harm;
+
+    Cpu2ToCpu1Data.rect_sw_freq_hz         = (float)e->sw_freq_rect;
+    Cpu2ToCpu1Data.rect_charger_sw_freq_hz = (float)e->sw_freq_charger;
+    Cpu2ToCpu1Data.rect_booster_sw_freq_hz = (float)e->sw_freq_booster;
+    Cpu2ToCpu1Data.rect_dead_band_ns       = (float)e->dead_band;
+    Cpu2ToCpu1Data.rect_g_hc               = MB_PID_TO_FLOAT(e->g_hc);
+    Cpu2ToCpu1Data.rect_g_recc             = MB_PID_TO_FLOAT(e->g_recc);
+    Cpu2ToCpu1Data.rect_g_vff              = MB_PID_TO_FLOAT(e->g_vff);
+    Cpu2ToCpu1Data.rect_g_iz               = MB_PID_TO_FLOAT(e->g_iz);
+    Cpu2ToCpu1Data.rect_peak_curr_limit_A  = (float)e->peak_curr_limit * 0.1f;
+    Cpu2ToCpu1Data.boost_peak_curr_limit_A = (float)e->boost_peak_curr_limit * 0.1f;
+    Cpu2ToCpu1Data.rect_dc_voltage_ref_V   = (float)e->dc_voltage_ref * 0.1f;
+    Cpu2ToCpu1Data.boost_voltage_ref_V     = (float)e->boost_voltage_ref * 0.1f;
+    Cpu2ToCpu1Data.buck_to_boost_v_V       = (float)e->buck_to_boost_v * 0.1f;
+    Cpu2ToCpu1Data.boost_to_buck_v_V       = (float)e->boost_to_buck_v * 0.1f;
+    Cpu2ToCpu1Data.rect_rated_current_A    = (float)e->rated_current * 0.1f;
+    Cpu2ToCpu1Data.rect_curr_ref_limit_A   = (float)e->rect_curr_ref_limit * 0.1f;
+    Cpu2ToCpu1Data.rect_rev_pwr_thresh_kW  = (float)(int16_t)e->rect_rev_pwr_threshold * 0.1f;
+    Cpu2ToCpu1Data.rect_rev_pwr_trip_ms    = e->rect_rev_pwr_trip_dly;
+    Cpu2ToCpu1Data.rect_harm_enable        = BuildRectHarmEnableMask(h);
+
+    Cpu2ToCpu1Data.batt_v_kp               = MB_PID_TO_FLOAT(p->batt_v.kp);
+    Cpu2ToCpu1Data.batt_v_ki               = MB_PID_TO_FLOAT(p->batt_v.ki);
+    Cpu2ToCpu1Data.batt_v_kd               = MB_PID_TO_FLOAT(p->batt_v.kd);
+    Cpu2ToCpu1Data.batt_v_out_min          = MB_PID_TO_FLOAT(p->batt_v.out_min);
+    Cpu2ToCpu1Data.batt_v_out_max          = MB_PID_TO_FLOAT(p->batt_v.out_max);
+    Cpu2ToCpu1Data.batt_i_kp               = MB_PID_TO_FLOAT(p->batt_i.kp);
+    Cpu2ToCpu1Data.batt_i_ki               = MB_PID_TO_FLOAT(p->batt_i.ki);
+    Cpu2ToCpu1Data.batt_i_kd               = MB_PID_TO_FLOAT(p->batt_i.kd);
+    Cpu2ToCpu1Data.batt_i_out_min          = MB_PID_TO_FLOAT(p->batt_i.out_min);
+    Cpu2ToCpu1Data.batt_i_out_max          = MB_PID_TO_FLOAT(p->batt_i.out_max);
+
+    Cpu2ToCpu1Data.rect_dc_ov_level_V      = (float)a->dc_ov_level * 0.1f;
+    Cpu2ToCpu1Data.rect_dc_ov_delay_ms     = a->dc_ov_delay;
+    Cpu2ToCpu1Data.rect_ot_trip_level_C    = (float)a->ot_trip_level * 0.1f;
+    Cpu2ToCpu1Data.rect_ot_alarm_level_C   = (float)a->ot_alarm_level * 0.1f;
+    Cpu2ToCpu1Data.boost_ot_trip_level_C   = (float)a->boost_ot_trip_level * 0.1f;
+    Cpu2ToCpu1Data.rect_overload_125_time_s = (float)a->overload_125_time * 0.1f;
+    Cpu2ToCpu1Data.rect_overload_150_time_s = (float)a->overload_150_time * 0.1f;
+    Cpu2ToCpu1Data.rect_power_import_kW    = (float)a->power_import_limit * 0.1f;
+    Cpu2ToCpu1Data.rect_power_export_kW    = (float)a->power_export_limit * 0.1f;
+    Cpu2ToCpu1Data.rect_ot_delay_ms        = a->ot_delay;
+    Cpu2ToCpu1Data.rect_oc_delay_ms        = a->oc_delay;
+    Cpu2ToCpu1Data.rect_precharge_holdoff_ms = a->precharge_holdoff_dly;
+    Cpu2ToCpu1Data.rect_dsat_disable       = (a->dsat_enable != 0U) ? 0U : 1U;
+
+    Cpu2ToCpu1Data.batt_float_v_V          = (float)u->batt_float_v * 0.1f;
+    Cpu2ToCpu1Data.batt_boost_v_V          = (float)u->batt_boost_v * 0.1f;
+    Cpu2ToCpu1Data.batt_ext_boost_v_V      = (float)u->batt_ext_boost_v * 0.1f;
+    Cpu2ToCpu1Data.batt_low_trip_v_V       = (float)u->batt_low_trip_v * 0.1f;
+    Cpu2ToCpu1Data.batt_nominal_v_V        = (float)u->batt_nominal_v * 0.1f;
+    Cpu2ToCpu1Data.batt_test_dod_pct       = (float)u->batt_test_dod_pct * 0.1f;
+    Cpu2ToCpu1Data.batt_chg_curr_ref_A     = (float)u->batt_chg_current * 0.1f;
+    Cpu2ToCpu1Data.rect_ss_con_on_v_V      = (float)u->ss_con_on_v * 0.1f;
+    Cpu2ToCpu1Data.input_uv_V              = (float)u->input_uv * 0.1f;
+    Cpu2ToCpu1Data.input_ov_V              = (float)u->input_ov * 0.1f;
+    Cpu2ToCpu1Data.input_freq_min_hz       = (float)u->input_freq_min * 0.1f;
+    Cpu2ToCpu1Data.input_freq_max_hz       = (float)u->input_freq_max * 0.1f;
+    Cpu2ToCpu1Data.rect_walk_in_time_ms    = u->walk_in_time;
+    memcpy((void *)&Cpu2ToCpu1Data.inv_off_cal, (const void *)&g_mb_params.f.inv_off_cal,
+           sizeof(Cpu2ToCpu1Data.inv_off_cal));
+    memcpy((void *)&Cpu2ToCpu1Data.rect_adc_cal, (const void *)&g_mb_params.f.rect_adc_cal,
+           sizeof(Cpu2ToCpu1Data.rect_adc_cal));
+}
+
+static void AutoOffset_Service(void)
+{
+    uint16_t changed = 0U;
+
+    if((g_mb_params.f.inv_alarm.auto_offset_cal != 0U) &&
+       (Cpu2ToCpu1Data.inv_auto_offset_req == 0U) &&
+       (Cpu2ToCpu1Data.rect_auto_offset_req == 0U))
+    {
+        Cpu2ToCpu1Data.inv_auto_offset_req = 1U;
+        changed = 1U;
+    }
+    else if((g_mb_params.f.rect_alarm.auto_offset_cal != 0U) &&
+            (Cpu2ToCpu1Data.inv_auto_offset_req == 0U) &&
+            (Cpu2ToCpu1Data.rect_auto_offset_req == 0U))
+    {
+        Cpu2ToCpu1Data.rect_auto_offset_req = 1U;
+        changed = 1U;
+    }
+
+    if((Cpu2ToCpu1Data.inv_auto_offset_req != 0U) &&
+       (Cpu1ToCpu2Data.inv_auto_offset_done != 0U))
+    {
+        memcpy((void *)&g_mb_params.f.inv_off_cal,
+               (const void *)&Cpu1ToCpu2Data.inv_auto_offset_result,
+               sizeof(g_mb_params.f.inv_off_cal));
+        Cpu2ToCpu1Data.inv_auto_offset_req = 0U;
+        g_mb_params.f.inv_alarm.auto_offset_cal = 0U;
+        PublishCpu2ParamsFromModbus();
+        FRAM_BackupParams();
+        IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
+        changed = 1U;
+    }
+
+    if((Cpu2ToCpu1Data.rect_auto_offset_req != 0U) &&
+       (Cpu1ToCpu2Data.rect_auto_offset_done != 0U))
+    {
+        memcpy((void *)&g_mb_params.f.rect_adc_cal,
+               (const void *)&Cpu1ToCpu2Data.rect_auto_offset_result,
+               sizeof(g_mb_params.f.rect_adc_cal));
+        Cpu2ToCpu1Data.rect_auto_offset_req = 0U;
+        g_mb_params.f.rect_alarm.auto_offset_cal = 0U;
+        PublishCpu2ParamsFromModbus();
+        FRAM_BackupParams();
+        IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
+        changed = 1U;
+    }
+
+    if((Cpu1ToCpu2Data.auto_offset_error != 0U) &&
+       ((Cpu2ToCpu1Data.inv_auto_offset_req != 0U) || (Cpu2ToCpu1Data.rect_auto_offset_req != 0U)))
+    {
+        Cpu2ToCpu1Data.inv_auto_offset_req = 0U;
+        Cpu2ToCpu1Data.rect_auto_offset_req = 0U;
+        g_mb_params.f.inv_alarm.auto_offset_cal = 0U;
+        g_mb_params.f.rect_alarm.auto_offset_cal = 0U;
+        changed = 1U;
+    }
+
+    if(changed != 0U)
+    {
+        g_pending_cmd = 1U;
+    }
+}
 
 /*============================================================================
  * DEFAULT ISR
@@ -171,6 +323,9 @@ __interrupt void ISR_IPC_CPU1(void)
         memcpy(&s_cpu1_shadow, (const void *)&Cpu1ToCpu2Data, sizeof(Cpu1ToCpu2_t));
         IPC_ackFlagRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU1_TELEMETRY);
 
+        /* Metering now runs directly on the high-rate telemetry samples. */
+        Meter_Sample(&g_meter, &s_cpu1_shadow);
+
         /* Feed waveform capture buffer every 10 kHz sample (1ms IPC → 1 sample here) */
         FaultDiag_WaveSample(&g_wave_cap, &s_cpu1_shadow);
 
@@ -206,19 +361,16 @@ __interrupt void ISR_CPU2_TIMER0(void)
 {
     g_task_1ms_count++;
 
-    /* Step 1: Metering */
-    Meter_1ms(&g_meter, &s_cpu1_shadow);
-
-    /* Step 2: Sequencer */
+    /* Step 1: Sequencer */
     Seq_Step(&g_seq_state, &g_meter, &s_cpu1_shadow, (Cpu2ToCpu1_t *)&Cpu2ToCpu1Data);
 
-    /* Step 3: Protection logic */
+    /* Step 2: Protection logic */
     ProtLogic_Step(&g_meter, &s_cpu1_shadow, &g_cpu2_fault_flags);
 
-    /* Step 4: Modbus tick */
+    /* Step 3: Modbus tick */
     MB_RxTick();
 
-    /* Step 5: CPU1 comms watchdog */
+    /* Step 4: CPU1 comms watchdog */
     g_cpu1_hb_watchdog++;
     if(g_cpu1_hb_watchdog > 200U)   /* 200 ms without IPC → CPU1 comms loss  */
     {
@@ -227,21 +379,21 @@ __interrupt void ISR_CPU2_TIMER0(void)
         g_seq_state        = SEQ_FAULT;
     }
 
-    /* Step 6: Send CPU2 heartbeat to CPU1 every 10 ms */
+    /* Step 5: Send CPU2 heartbeat to CPU1 every 10 ms */
     if((g_task_1ms_count % 10UL) == 0UL)
     {
         Cpu2ToCpu1Data.tx_count++;
         IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_HEARTBEAT);
     }
 
-    /* Step 7: Send pending command to CPU1 */
+    /* Step 6: Send pending command to CPU1 */
     if(g_pending_cmd)
     {
         IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_COMMAND);
         g_pending_cmd = 0U;
     }
 
-    /* Step 8: 10 ms background tasks */
+    /* Step 7: 10 ms background tasks */
     if((g_task_1ms_count % 10UL) == 0UL)
     {
         /* Fault diagnosis parameter log */
@@ -337,6 +489,7 @@ int main(void)
     Seq_Init();
     ProtLogic_Init();
     FaultDiag_Init(&g_wave_cap, &g_param_log);
+    PublishCpu2ParamsFromModbus();
 
     g_seq_state = SEQ_INIT;
 
@@ -357,6 +510,7 @@ int main(void)
     while(!IPC_isFlagBusyRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_BOOT_HANDSHAKE)) {}
     IPC_ackFlagRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_BOOT_HANDSHAKE);
     IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_BOOT_HANDSHAKE);
+    IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
 
     /* -----------------------------------------------------------------------
      * 9. Read initial RTC time
@@ -381,6 +535,7 @@ int main(void)
 
         /* Process completed Modbus frames (received via SCIB interrupt)     */
         MB_ProcessFrame();
+        AutoOffset_Service();
 
         /* TODO: USB HMI background processing                               */
     }

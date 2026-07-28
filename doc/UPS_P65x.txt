@@ -1,0 +1,39 @@
+
+
+3 phase IGBT-IGBT UPS integrated control PCB QSPB33.
+
+Task distribution bttween CPU and CLA.
+
+CPU1,
+	1. 3 phase Inverter and rectifer control. 3 phase 4 wire. For rectifier option of 3 phase/ 3wire
+	2. 100% unbalanced load handling capability.
+	3. Non-linear load handling capability. Harmonic compensation, 3rd,5th,7th,9th,11th and 13th harmonics. Adline based or any other.
+	4. ADC, PWM,synchronisation,paralleling and static switch control through CPU1
+	5. important protection such as OC,DSAT and fast and fixed 900v DC OV.
+	6. Three level DC-DC converter (buck-boost)
+	7. Battery test with programmable depth of discharge.
+	8. Battery charging for enhananced battery life.
+	9. DAC for diagnosis.
+	10. CBC current limit
+	11. Rectifier DC Bus shall change as per input voltage. (modbus selectable). if disabled, fixed set voltage. Otherwise variable from 700 to max set voltage	
+	
+CPU2,
+	1. All parameters metering 
+	2. sequencer and protection logic.
+	3. HMI communication and modbus/USB comunication.
+	4. synchronizing RTC time with HMI.
+	5. advanced fault diagnosis which includes time stamped waveform samples 20ms before and 20ms after fault. Also parameters loging every 10ms, 100ms before and 100ms after fault. 
+	Parameters shall include, input and output voltages and currents and dc voltage and output power.
+	6.RTC communication.
+CLA,
+	1. Monitoring of CPU1 and CPU2. If either CPU is not responding, stop system.
+	2. fast DC OV checking 
+	3. Any other or restructure if there is time issue.
+	
+	Other parameters,
+	1. switching frequency settable from 5 to 10khz. Power supply reset required to take effect.
+	2. Refer  AHF_P65x projects from c:\workspace for reference for all peripheral drivers, and project settings related. 
+	3. 3 level rectifier and inverter. 3 level DC-DC converter
+	4. sampling freq shall be double than switching.
+	5. There shall be additional 10K ISR for measurement with fixed frequency (similar to UPS_Inv) and for filters sensitive to frequency and critical. 
+	6. refer UPS_Rect_P65x for DC-DC converter related PWM and UPS_Inv_P65x for static transfer related

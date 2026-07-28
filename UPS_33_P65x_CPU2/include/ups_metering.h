@@ -87,12 +87,18 @@ typedef struct
     float   acc_vin_r;
     float   acc_vin_y;
     float   acc_vin_b;
+    float   acc_vbypass_r;
+    float   acc_vbypass_y;
+    float   acc_vbypass_b;
     float   acc_iin_r;
     float   acc_iin_y;
     float   acc_iin_b;
     float   acc_pout_u;         /* Running sum of v×i for active power       */
     float   acc_pout_v;
     float   acc_pout_w;
+    float   acc_pin_r;          /* Running sum of input v×i for active power */
+    float   acc_pin_y;
+    float   acc_pin_b;
     uint16_t acc_count;         /* Samples accumulated in current cycle      */
     uint16_t acc_cycle_samples; /* Target samples per cycle (e.g. 20 @ 1kHz)*/
     uint16_t _pad[2];

@@ -51,9 +51,13 @@
  ******************************************************************************/
 
 #include "../include/F28P65x_Device.h"
+#include "../include/modbus_regs.h"
 #include "../include/ups_metering.h"
 #include "../include/ipc_shared.h"
 #include <string.h>
+
+/* Central Modbus parameter store — defined here, extern'd in fram.c and others */
+MbParams_t g_mb_params;
 
 /*============================================================================
  * MODBUS PROTOCOL CONSTANTS
@@ -72,7 +76,7 @@
 
 /* Holding register count */
 #define MB_HOLD_REG_COUNT       48U
-#define MB_INPUT_REG_COUNT      24U
+#define MB_INPUT_REG_COUNT      MB_METER_TOTAL_REGS
 
 /*============================================================================
  * MODULE STATE
@@ -124,30 +128,71 @@ static uint16_t MB_CRC16(const uint8_t *buf, uint16_t len)
  *===========================================================================*/
 static void MB_UpdateInputRegs(void)
 {
-    s_input_regs[0]  = (uint16_t)g_seq_state;
-    s_input_regs[1]  = (uint16_t)(Cpu1ToCpu2Data.fault_flags & 0xFFFFUL);
-    s_input_regs[2]  = (uint16_t)(Cpu1ToCpu2Data.fault_flags >> 16U);
-    s_input_regs[3]  = (uint16_t)(g_cpu2_fault_flags & 0xFFFFUL);
-    s_input_regs[4]  = (uint16_t)(g_meter.vout_u_rms_V * 10.0f);
-    s_input_regs[5]  = (uint16_t)(g_meter.vout_v_rms_V * 10.0f);
-    s_input_regs[6]  = (uint16_t)(g_meter.vout_w_rms_V * 10.0f);
-    s_input_regs[7]  = (uint16_t)(g_meter.iout_u_rms_A * 10.0f);
-    s_input_regs[8]  = (uint16_t)(g_meter.iout_v_rms_A * 10.0f);
-    s_input_regs[9]  = (uint16_t)(g_meter.iout_w_rms_A * 10.0f);
-    s_input_regs[10] = (uint16_t)(g_meter.vin_r_rms_V  * 10.0f);
-    s_input_regs[11] = (uint16_t)(g_meter.vin_y_rms_V  * 10.0f);
-    s_input_regs[12] = (uint16_t)(g_meter.vin_b_rms_V  * 10.0f);
-    s_input_regs[13] = (uint16_t)(g_meter.vdc_total_V  * 10.0f);
-    s_input_regs[14] = (uint16_t)(g_meter.vbatt_V      * 10.0f);
-    s_input_regs[15] = (uint16_t)((int16_t)(g_meter.ibatt_A * 10.0f));
-    s_input_regs[16] = (uint16_t)(g_meter.batt_soc_pct * 10.0f);
-    s_input_regs[17] = (uint16_t)(g_meter.pout_total_kW * 100.0f);
-    s_input_regs[18] = (uint16_t)(g_meter.sout_total_kVA * 100.0f);
-    s_input_regs[19] = (uint16_t)(g_meter.pout_pf        * 1000.0f);
-    s_input_regs[20] = (uint16_t)(g_meter.pout_load_pct  * 10.0f);
-    s_input_regs[21] = (uint16_t)(g_meter.grid_freq_hz   * 100.0f);
-    s_input_regs[22] = (uint16_t)(g_meter.temp_max_c     * 10.0f);
-    s_input_regs[23] = g_meter.temp_max_ch;
+    MbMeterRegs_t *m = (MbMeterRegs_t *)s_input_regs;
+    uint16_t pwm_enable = 0U;
+    uint16_t ch;
+
+    memset(s_input_regs, 0, sizeof(s_input_regs));
+
+    if(Cpu1ToCpu2Data.pwm_inv_enabled)   { pwm_enable |= 0x0001U; }
+    if(Cpu1ToCpu2Data.pwm_rect_enabled)  { pwm_enable |= 0x0002U; }
+    if(Cpu1ToCpu2Data.pwm_bb_enabled)    { pwm_enable |= 0x0004U; }
+    if(Cpu1ToCpu2Data.pwm_dcbal_enabled) { pwm_enable |= 0x0008U; }
+
+    m->seq_state      = (uint16_t)g_seq_state;
+    m->cpu1_fault_lo  = (uint16_t)(Cpu1ToCpu2Data.fault_flags & 0xFFFFUL);
+    m->cpu1_fault_hi  = (uint16_t)(Cpu1ToCpu2Data.fault_flags >> 16U);
+    m->cpu2_fault_lo  = (uint16_t)(g_cpu2_fault_flags & 0xFFFFUL);
+    m->vout_u_rms     = (uint16_t)(g_meter.vout_u_rms_V * 10.0f);
+    m->vout_v_rms     = (uint16_t)(g_meter.vout_v_rms_V * 10.0f);
+    m->vout_w_rms     = (uint16_t)(g_meter.vout_w_rms_V * 10.0f);
+    m->iout_u_rms     = (uint16_t)(g_meter.iout_u_rms_A * 10.0f);
+    m->iout_v_rms     = (uint16_t)(g_meter.iout_v_rms_A * 10.0f);
+    m->iout_w_rms     = (uint16_t)(g_meter.iout_w_rms_A * 10.0f);
+    m->vin_r_rms      = (uint16_t)(g_meter.vin_r_rms_V * 10.0f);
+    m->vin_y_rms      = (uint16_t)(g_meter.vin_y_rms_V * 10.0f);
+    m->vin_b_rms      = (uint16_t)(g_meter.vin_b_rms_V * 10.0f);
+    m->vdc_total      = (uint16_t)(g_meter.vdc_total_V * 10.0f);
+    m->vbatt          = (uint16_t)(g_meter.vbatt_V * 10.0f);
+    m->ibatt          = (uint16_t)((int16_t)(g_meter.ibatt_A * 10.0f));
+    m->batt_soc_pct   = (uint16_t)(g_meter.batt_soc_pct * 10.0f);
+    m->pout_total_kW  = (uint16_t)(g_meter.pout_total_kW * 100.0f);
+    m->sout_total_kVA = (uint16_t)(g_meter.sout_total_kVA * 100.0f);
+    m->pout_pf        = (uint16_t)(g_meter.pout_pf * 1000.0f);
+    m->pout_load_pct  = (uint16_t)(g_meter.pout_load_pct * 10.0f);
+    m->grid_freq_hz   = (uint16_t)(g_meter.grid_freq_hz * 100.0f);
+    m->temp_max       = (uint16_t)(g_meter.temp_max_c * 10.0f);
+    m->temp_max_ch    = g_meter.temp_max_ch;
+
+    m->cpu1_status_lo = (uint16_t)(Cpu1ToCpu2Data.status_flags & 0xFFFFUL);
+    m->cpu1_status_hi = (uint16_t)(Cpu1ToCpu2Data.status_flags >> 16U);
+    m->pwm_enable     = pwm_enable;
+    m->vout_avg_rms   = (uint16_t)(g_meter.vout_avg_rms_V * 10.0f);
+    m->vout_unbal_pct = (uint16_t)(g_meter.vout_unbal_pct * 10.0f);
+    m->vin_avg_rms    = (uint16_t)(g_meter.vin_avg_rms_V * 10.0f);
+    m->vbypass_r_rms  = (uint16_t)(g_meter.vbypass_r_rms_V * 10.0f);
+    m->vbypass_y_rms  = (uint16_t)(g_meter.vbypass_y_rms_V * 10.0f);
+    m->vbypass_b_rms  = (uint16_t)(g_meter.vbypass_b_rms_V * 10.0f);
+    m->vdc_pos        = (uint16_t)(g_meter.vdc_pos_V * 10.0f);
+    m->vdc_neg        = (uint16_t)(g_meter.vdc_neg_V * 10.0f);
+    m->batt_power_kW  = (uint16_t)((int16_t)(g_meter.batt_power_kW * 100.0f));
+    m->iout_avg_rms   = (uint16_t)(g_meter.iout_avg_rms_A * 10.0f);
+    m->iin_r_rms      = (uint16_t)(g_meter.iin_r_rms_A * 10.0f);
+    m->iin_y_rms      = (uint16_t)(g_meter.iin_y_rms_A * 10.0f);
+    m->iin_b_rms      = (uint16_t)(g_meter.iin_b_rms_A * 10.0f);
+    m->pout_u_kW      = (uint16_t)((int16_t)(g_meter.pout_u_kW * 100.0f));
+    m->pout_v_kW      = (uint16_t)((int16_t)(g_meter.pout_v_kW * 100.0f));
+    m->pout_w_kW      = (uint16_t)((int16_t)(g_meter.pout_w_kW * 100.0f));
+    m->qout_total_kVAR = (uint16_t)(g_meter.qout_total_kVAR * 100.0f);
+    m->pin_total_kW   = (uint16_t)(g_meter.pin_total_kW * 100.0f);
+    m->efficiency_pct = (uint16_t)(g_meter.efficiency_pct * 10.0f);
+    m->output_freq_hz = (uint16_t)(g_meter.output_freq_hz * 100.0f);
+    m->bypass_freq_hz = (uint16_t)(g_meter.bypass_freq_hz * 100.0f);
+
+    for(ch = 0U; ch < 16U; ch++)
+    {
+        m->temp_ch[ch] = (uint16_t)(g_meter.temp_c[ch] * 10.0f);
+    }
 }
 
 /*============================================================================

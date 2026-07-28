@@ -143,7 +143,11 @@ static void EPWM_ConfigPowerLeg(uint32_t base, uint16_t period, uint16_t dt_cnt,
 
     if(en_int)
     {
-        EPWM_setInterruptSource(base, EPWM_INT_TBCTR_PERIOD);
+        /* Use ETINTMIX mode to fire at both CTR=0 and CTR=PRD → 2×Fsw.
+         * This mirrors the ETSOCAMIX pattern used for ADC triggering.      */
+        EPWM_setInterruptSource(base, EPWM_INT_TBCTR_ETINTMIX);
+        HWREGH(base + EPWM_O_ETINTMIXEN) =
+            EPWM_ETINTMIXEN_ZRO | EPWM_ETINTMIXEN_PRD;
         EPWM_setInterruptEventCount(base, 1U);
         EPWM_enableInterrupt(base);
     }
@@ -398,6 +402,38 @@ void PWM_SetFrequency(uint32_t sw_freq_hz)
     for(i = 0U; i < sizeof(bases)/sizeof(bases[0]); i++)
     {
         EPWM_setTimeBasePeriod(bases[i], period);
+    }
+}
+
+void PWM_SetRectifierTiming(uint32_t sw_freq_hz, uint16_t dead_band_ns)
+{
+    uint32_t bases[] = {
+        EPWM1_BASE, EPWM2_BASE, EPWM3_BASE,
+        EPWM4_BASE, EPWM5_BASE, EPWM14_BASE
+    };
+    uint16_t dt_cnt = 0U;
+    uint32_t i;
+
+    if(sw_freq_hz >= (uint32_t)SW_FREQ_MIN_HZ &&
+       sw_freq_hz <= (uint32_t)SW_FREQ_MAX_HZ)
+    {
+        /* EPWM1 is the master ISR/ADC time-base, so keep all power stages
+         * frequency-aligned when the rectifier expert carrier is changed. */
+        PWM_SetFrequency(sw_freq_hz);
+    }
+
+    if(dead_band_ns > 0U)
+    {
+        dt_cnt = (uint16_t)(dead_band_ns * (CPU_FREQ_MHZ / 1000U));
+    }
+
+    for(i = 0U; i < sizeof(bases)/sizeof(bases[0]); i++)
+    {
+        if(dt_cnt != 0U)
+        {
+            EPWM_setRisingEdgeDelayCount(bases[i], dt_cnt);
+            EPWM_setFallingEdgeDelayCount(bases[i], dt_cnt);
+        }
     }
 }
 

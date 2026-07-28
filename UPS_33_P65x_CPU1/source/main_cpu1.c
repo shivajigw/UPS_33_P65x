@@ -15,17 +15,18 @@
  *      Steps: read CLA results → rectifier current loop → PWM duty update
  *             (EPWM1-5, EPWM14 for rectifier R/Y/B phases).
  *
- *  CPU ISR_CPUTIMER1  (fixed 10 kHz)
- *      Fixed-frequency ISR, independent of switching frequency.
- *      Steps: measurement LPFs → output voltage loop → inverter current loop
- *             → inverter PWM update (EPWM8-13) → DC balancer step →
- *             bypass sync → slow DC OV check → harmonic compensator step.
- *      Rate-sensitive (filters tuned for 10 kHz): do NOT move to PWM ISR.
+ *  CPU ISR_EPWM1  (2×Fsw, variable — 10–20 kHz for Fsw 5–10 kHz)
+ *      Fires at CTR=0 AND CTR=PRD (ETINTMIX) for double-update symmetry.
+ *      Even calls (CTR=PRD): rectifier step + ADALINE + DC bus read.
+ *      All calls: inverter step + ADALINE + DC balancer + protection checks.
+ *      p->Ts is updated from EPWM8 period register each call.
  *
  *  CPU ISR_CPUTIMER0  (1 ms)
- *      Steps: DC bus outer loop (slow) → battery management → DSAT poll →
- *             buck-boost step → IPC publish to CPU2 → CPU2 command receive →
- *             heartbeat counter increment.
+ *      Steps: DSAT poll →
+ *             temperature MUX scan → fan speed update → IPC publish to CPU2 →
+ *             CPU2 command receive → heartbeat counter increment.
+ *      Note: Rectifier DC bus outer loop (Rectifier_VdcStep) runs at Fsw
+ *            inside ISR_EPWM1, not here.
  * ─────────────────────────────────────────────────────────────────────────────
  ******************************************************************************/
 
@@ -59,7 +60,6 @@ extern void Cla1Task8(void);
  * ISR RAMFUNC PRAGMAS  (hot-path code runs from RAMD0)
  *===========================================================================*/
 #pragma CODE_SECTION(ISR_EPWM1,      ".TI.ramfunc")
-#pragma CODE_SECTION(ISR_CPUTIMER1,  ".TI.ramfunc")
 #pragma CODE_SECTION(ISR_CPUTIMER0,  ".TI.ramfunc")
 
 /*============================================================================
@@ -104,6 +104,9 @@ StaticSwitchCtrl_t g_stsw;
 #pragma DATA_SECTION(g_fan,    ".fan_data")
 FanCtrl_t g_fan;
 
+#pragma DATA_SECTION(g_rectseq, ".rect_ctrl")
+RectSeqCtrl_t g_rectseq;
+
 /*============================================================================
  * DIAGNOSTIC GLOBALS
  *===========================================================================*/
@@ -114,10 +117,8 @@ volatile uint16_t g_dc_ov_slow_count   = 0U;
 
 /* ISR execution time benchmarks (CPUTIMER2, 1 µs/tick, down-counter) */
 volatile uint32_t g_isr_epwm1_us       = 0UL;
-volatile uint32_t g_isr_timer1_us      = 0UL;
 volatile uint32_t g_isr_timer0_us      = 0UL;
 volatile uint32_t g_isr_epwm1_max_us   = 0UL;
-volatile uint32_t g_isr_timer1_max_us  = 0UL;
 volatile uint32_t g_isr_timer0_max_us  = 0UL;
 
 /*============================================================================
@@ -180,7 +181,9 @@ static uint16_t s_cpu2_hb_miss_ms         = 0U;
 
 static uint32_t BuildCpu1StatusFlags(void)
 {
-    uint32_t status = 0UL;
+    /* Preserve extended status bits (11–19) written by Prot_Check* functions.
+     * Only the operational status bits (0–10) are rebuilt here from live state. */
+    uint32_t status = Cpu1ToCpu2Data.status_flags & 0x000FF800UL;
 
     if(g_inv.enabled)         { status |= CPU1_STATUS_INV_RUNNING; }
     if(g_rect.enabled)        { status |= CPU1_STATUS_RECT_RUNNING; }
@@ -252,13 +255,36 @@ static void PublishCpu1Telemetry(void)
     Cpu1ToCpu2Data.tx_count++;
 }
 
+static void PublishCpu1TelemetryAt10kHz(void)
+{
+    static uint32_t s_telemetry_phase = 0UL;
+    uint32_t period = (uint32_t)EPWM_getTimeBasePeriod(EPWM1_BASE);
+    uint32_t source_rate_hz;
+
+    if(period == 0UL) { return; }
+
+    /* ISR_EPWM1 fires at 2×Fsw. With up-down PWM, Fsw = CPU_FREQ/(2×TBPRD),
+     * so the ISR source rate is CPU_FREQ/TBPRD. Decimate that stream to an
+     * average 10 kHz telemetry publish rate for CPU2 metering. */
+    source_rate_hz = (uint32_t)(CPU_FREQ_HZ / period);
+    if(source_rate_hz == 0UL) { return; }
+
+    s_telemetry_phase += 10000UL;
+    if(s_telemetry_phase >= source_rate_hz)
+    {
+        s_telemetry_phase -= source_rate_hz;
+        PublishCpu1Telemetry();
+        IPC_setFlagLtoR(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU1_TELEMETRY);
+    }
+}
+
 static void ApplyCpu2StageState(uint16_t seq_state)
 {
     switch((Cpu2SeqState_t)seq_state)
     {
         case CPU2_SEQ_RECT_STARTING:
         case CPU2_SEQ_DC_BUS_OK:
-            if(!g_rect.enabled) { Rectifier_Enable(&g_rect); }
+            g_rectseq.enable_req = 1U;   /* Sequencer manages contactor + PWM */
             break;
 
         case CPU2_SEQ_INV_STARTING:
@@ -266,13 +292,13 @@ static void ApplyCpu2StageState(uint16_t seq_state)
         case CPU2_SEQ_XFER_TO_INV:
         case CPU2_SEQ_XFER_TO_BYP:
         case CPU2_SEQ_BATT_LOW:
-            if(!g_rect.enabled)  { Rectifier_Enable(&g_rect); }
+            g_rectseq.enable_req = 1U;
             if(!g_inv.enabled)   { Inverter_Enable(&g_inv); }
             if(!g_dcbal.enabled) { DcBalancer_Enable(&g_dcbal); }
             break;
 
         case CPU2_SEQ_BATT_MODE:
-            if(g_rect.enabled)   { Rectifier_Disable(&g_rect); }
+            g_rectseq.enable_req = 0U;   /* Sequencer will disable rect + open contactor */
             if(!g_inv.enabled)   { Inverter_Enable(&g_inv); }
             if(!g_bb.enabled)    { BuckBoost_Enable(&g_bb); }
             if(!g_dcbal.enabled) { DcBalancer_Enable(&g_dcbal); }
@@ -289,10 +315,10 @@ static void ApplyCpu2StageState(uint16_t seq_state)
         case CPU2_SEQ_SHUTDOWN:
         case CPU2_SEQ_FAULT:
         default:
+            g_rectseq.enable_req = 0U;   /* Sequencer opens contactor + disables rect */
             if(g_dcbal.enabled) { DcBalancer_Disable(&g_dcbal); }
             if(g_bb.enabled)    { BuckBoost_Disable(&g_bb); }
             if(g_inv.enabled)   { Inverter_Disable(&g_inv); }
-            if(g_rect.enabled)  { Rectifier_Disable(&g_rect); }
             GPIO_writePin(48U, 0U);
             g_stsw.gpio_cmd = 0U;
             g_stsw.state    = STSW_STATE_OPEN;
@@ -330,13 +356,13 @@ static void ApplyCpu2CommandUpdate(void)
     g_bb.vbatt_ref_V   = Cpu2ToCpu1Data.batt_chg_volt_ref_V;
     g_bb.dod_target_pct = Cpu2ToCpu1Data.batt_test_dod_pct;
 
-    if(Cpu2ToCpu1Data.cmd_start_rectifier && !g_rect.enabled)
+    if(Cpu2ToCpu1Data.cmd_start_rectifier)
     {
-        Rectifier_Enable(&g_rect);
+        g_rectseq.enable_req = 1U;   /* Sequencer manages contactor + PWM enable */
     }
-    if(Cpu2ToCpu1Data.cmd_stop_rectifier && g_rect.enabled)
+    if(Cpu2ToCpu1Data.cmd_stop_rectifier)
     {
-        Rectifier_Disable(&g_rect);
+        g_rectseq.enable_req = 0U;   /* Sequencer will disable + open contactor  */
     }
     if(Cpu2ToCpu1Data.cmd_start_inverter && !g_inv.enabled)
     {
@@ -382,98 +408,93 @@ static void ApplyCpu2CommandUpdate(void)
 }
 
 /*============================================================================
- * ISR_EPWM1  –  PWM-synchronous ISR (fires at Fsw, CTR=PRD of EPWM1)
+ * ISR_EPWM1  –  Variable-rate control ISR, fires at 2×Fsw (ETINTMIX).
  * PIE group 3, channel 1.
- * Budget: < 10 µs at 8 kHz (period 125 µs; leave >90% for CLA Task1).
+ * Triggers at both CTR=0 and CTR=PRD of EPWM1 for symmetrical double-update.
+ *
+ * Execution model:
+ *   Every call  (2×Fsw): CLA result check, inverter control + ADALINE,
+ *                         DC balancer, protection checks.
+ *   Even calls  (Fsw)  : rectifier control + ADALINE (divider counter = 0).
+ *
+ * Budget: < 45 µs per call (half of 2×Fsw period at 8 kHz default = 62.5 µs).
  *===========================================================================*/
+static uint16_t s_rect_div = 0U;  /* Divider: run rectifier every 2nd call   */
+
 __interrupt void ISR_EPWM1(void)
 {
     uint32_t t_start = CPUTimer_getTimerCount(CPUTIMER2_BASE);
 
+    GPIO_writePin(84U, 1U);
+
     /* Step 1: Clear EPWM1 interrupt flag */
     EPWM_clearEventTriggerInterruptFlag(EPWM1_BASE);
 
-    /* Step 2: Read latest CLA results (DC OV flag, watchdog) */
+    /* Step 1a: Refresh the ADC shadow from the latest conversion results. */
+    ADC_UpdateShadowFromResults();
+    ADC_AutoOffsetService();
+
+    /* Step 2: Check CLA results (fast DC OV, CLA watchdog) */
     if(ClaToCpuData.dc_ov_fast_flag)
     {
-        /* CLA detected fast DC OV – trip immediately */
         Prot_TripAll(CPU1_FAULT_DC_OV_FAST);
         ClaToCpuData.dc_ov_fast_flag = 0U;
     }
-
     if(ClaToCpuData.wdg_trip_flag)
     {
-        /* CLA watchdog detected CPU loss */
         Prot_TripAll(CPU1_FAULT_CLA_WDG);
     }
 
-    /* Step 3: Rectifier inner current loop (dq-axis) – only if enabled */
-    if(g_rect.enabled)
+    /* Step 3: Rectifier + DC bus outer loop – run at Fsw (every other call) */
+    s_rect_div++;
+    if(s_rect_div >= 2U)
     {
-        Rectifier_Step(&g_rect);
+        s_rect_div = 0U;
+        if(g_rect.enabled)
+        {
+            Rectifier_VdcStep(&g_rect);   /* DC bus outer PI → id_ref_A       */
+            Rectifier_Step(&g_rect);
+            if(g_rect.harm_enable) { Rectifier_AdaptiveStep(&g_rect); }
+        }
+        /* Buck-boost runs at Fsw alongside rectifier (same switching period) */
+        BuckBoost_Step(&g_bb);
     }
 
-    /* Step 4: Acknowledge PIE */
-    Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP3);
-
-    /* Benchmark */
-    uint32_t t_end = CPUTimer_getTimerCount(CPUTIMER2_BASE);
-    uint32_t elapsed = t_start - t_end;
-    g_isr_epwm1_us = elapsed;
-    if(elapsed > g_isr_epwm1_max_us) { g_isr_epwm1_max_us = elapsed; }
-}
-
-/*============================================================================
- * ISR_CPUTIMER1  –  Fixed 10 kHz measurement ISR (CPUTIMER1)
- * PIE group 1, channel 7.
- * Frequency-sensitive: filters, voltage loop, sync. Must remain at 10 kHz.
- * Budget: < 60 µs (40% of 100 µs period; CLA runs concurrently).
- *===========================================================================*/
-__interrupt void ISR_CPUTIMER1(void)
-{
-    uint32_t t_start = CPUTimer_getTimerCount(CPUTIMER2_BASE);
-
-    /* Step 1: Output voltage measurement LPF (10 kHz rate) */
-    /* TODO: apply Butterworth LPF coefficients tuned for 10 kHz sample rate  */
-
-    /* Step 2: Output voltage outer loop (per-phase for unbalanced load) */
+    /* Step 4: Inverter – runs at 2×Fsw every call                          */
     if(g_inv.enabled)
     {
         Inverter_Step(&g_inv);
+        if(g_inv.harm_enable) { Inverter_AdaptiveStep(&g_inv); }
     }
 
-    /* Step 3: Harmonic compensator step (3rd,5th,7th,9th,11th,13th) */
-    if(g_inv.enabled && g_inv.harm_enable)
-    {
-        Inverter_HarmStep(&g_inv);
-    }
-
-    /* Step 4: DC midpoint balancer */
+    /* Step 5: DC midpoint balancer – at 2×Fsw                              */
     if(g_dcbal.enabled)
     {
         DcBalancer_Step(&g_dcbal);
     }
 
-    /* Step 5: Bypass synchronisation phase-lock */
+    /* Step 6: Bypass synchronisation phase-lock */
     if(g_inv.bypass_sync_req)
     {
-        /* TODO: compute phase error between output angle and bypass angle,
-         * run sync PI, adjust g_inv.vout_freq_hz to track bypass          */
+        Inverter_BypassSyncStep(&g_inv);
     }
 
-    /* Step 6: Slow DC OV check */
+    /* Step 7: Slow DC OV check and software OC confirm */
     Prot_CheckDcOvSlow();
-
-    /* Step 7: Software OC soft-confirm (after CMPSS hardware trip) */
     Prot_CheckOcSoft();
 
+    /* Step 7b: Publish metering telemetry to CPU2 at ~10 kHz. */
+    PublishCpu1TelemetryAt10kHz();
+
     /* Step 8: Acknowledge PIE */
-    Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP1);
+    Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP3);
+
+    GPIO_writePin(84U, 0U);
 
     uint32_t t_end = CPUTimer_getTimerCount(CPUTIMER2_BASE);
     uint32_t elapsed = t_start - t_end;
-    g_isr_timer1_us = elapsed;
-    if(elapsed > g_isr_timer1_max_us) { g_isr_timer1_max_us = elapsed; }
+    g_isr_epwm1_us = elapsed;
+    if(elapsed > g_isr_epwm1_max_us) { g_isr_epwm1_max_us = elapsed; }
 }
 
 /*============================================================================
@@ -486,15 +507,17 @@ __interrupt void ISR_CPUTIMER0(void)
 {
     uint32_t t_start = CPUTimer_getTimerCount(CPUTIMER2_BASE);
 
-    /* Step 1: DC bus outer voltage loop (slow, ~20 Hz BW) */
-    /* DC bus outer loop feeds d-axis current ref to rectifier controller     */
-    /* TODO: run vdc outer PI, update g_rect.id_ref_A                        */
-
-    /* Step 2: Battery management – buck-boost step */
-    BuckBoost_Step(&g_bb);
-
-    /* Step 3: DSAT polling (GPIO digital inputs) */
+    /* Step 1: DSAT polling and slow protection inputs (GPIO digital inputs)  */
     Prot_CheckDsat();
+    Prot_CheckSlowInputs();   /* EPO, winding OT, fan fail (debounced, 1 ms) */
+
+    /* Step 1b: Output and bypass voltage protection (every 1 ms)             */
+    Prot_CheckOutputVoltage();
+    Prot_CheckBypassVoltage();
+    Prot_CheckRectifier();
+
+    /* Step 2: Rectifier sequencer (contactor state machine)                 */
+    RectSeq_Step(&g_rectseq, &g_rect);
 
     /* Step 3a: Temperature MUX scan – advances one channel per call (every 1 ms).
      * Full 16-channel scan completes in TMUX_SETTLE_MS × 16 = 32 ms.           */
@@ -516,6 +539,10 @@ __interrupt void ISR_CPUTIMER0(void)
         g_fan.iout_max_A = (iu > iv) ? ((iu > iw) ? iu : iw)
                                       : ((iv > iw) ? iv : iw);
         FanCtrl_UpdateDuty(&g_fan);
+        /* 100 ms slow protection checks (OT and OL) */
+        Prot_CheckOvertemp();
+        Prot_CheckOverload();
+        Prot_CheckRectifierSlow();
     }
 
     /* Step 4: CBC trip count monitoring */
@@ -530,11 +557,7 @@ __interrupt void ISR_CPUTIMER0(void)
         s_cpu2_hb_miss_ms++;
     }
 
-    /* Step 5: IPC publish telemetry to CPU2 */
-    PublishCpu1Telemetry();
-    IPC_setFlagLtoR(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU1_TELEMETRY);
-
-    /* Step 6: Receive commands from CPU2 */
+    /* Step 5: Receive commands from CPU2 */
     if(IPC_isFlagBusyRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU2_COMMAND))
     {
         IPC_ackFlagRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU2_COMMAND);
@@ -562,6 +585,40 @@ __interrupt void ISR_CPUTIMER0(void)
     {
         IPC_ackFlagRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU2_ESTOP);
         Prot_TripAll(0UL);
+    }
+
+    /* Advanced parameter update: PI gains, thresholds, DSAT disable, UV/OV levels */
+    if(IPC_isFlagBusyRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE))
+    {
+        IPC_ackFlagRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
+        Prot_UpdateAdvParams(&Cpu2ToCpu1Data);
+        Inverter_ApplyParams(&g_inv, &Cpu2ToCpu1Data);
+        Rectifier_ApplyParams(&g_rect, &g_rectseq, &Cpu2ToCpu1Data);
+        BuckBoost_ApplyParams(&g_bb, &Cpu2ToCpu1Data);
+        if(!g_rect.enabled && !g_inv.enabled && !g_bb.enabled && !g_dcbal.enabled)
+        {
+            uint32_t rect_sw_freq_hz = 0U;
+            uint16_t rect_dead_band_ns = 0U;
+
+            if((Cpu2ToCpu1Data.rect_sw_freq_hz >= (float)SW_FREQ_MIN_HZ) &&
+               (Cpu2ToCpu1Data.rect_sw_freq_hz <= (float)SW_FREQ_MAX_HZ))
+            {
+                rect_sw_freq_hz = (uint32_t)Cpu2ToCpu1Data.rect_sw_freq_hz;
+            }
+            if(Cpu2ToCpu1Data.rect_dead_band_ns > 0.0f)
+            {
+                rect_dead_band_ns = (uint16_t)Cpu2ToCpu1Data.rect_dead_band_ns;
+            }
+
+            if((rect_sw_freq_hz != 0U) || (rect_dead_band_ns != 0U))
+            {
+                PWM_SetRectifierTiming(rect_sw_freq_hz, rect_dead_band_ns);
+                if(rect_sw_freq_hz != 0U)
+                {
+                    CpuToClaData.sw_freq_hz = (float)rect_sw_freq_hz;
+                }
+            }
+        }
     }
 
     if(s_cpu2_hb_miss_ms > 200U)
@@ -688,13 +745,9 @@ static void IPC_BootHandshake(void)
  *===========================================================================*/
 static void ISR_Register(void)
 {
-    /* EPWM1 interrupt: PIE group 3, channel 1 */
+    /* EPWM1 interrupt: PIE group 3, channel 1 (fires at 2×Fsw via ETINTMIX) */
     Interrupt_register(INT_EPWM1, &ISR_EPWM1);
     Interrupt_enable(INT_EPWM1);
-
-    /* CPUTIMER1 interrupt: PIE group 1, channel 7 (fixed 10 kHz) */
-    Interrupt_register(INT_TIMER1, &ISR_CPUTIMER1);
-    Interrupt_enable(INT_TIMER1);
 
     /* CPUTIMER0 interrupt: PIE group 1, channel 6 (1 ms task) */
     Interrupt_register(INT_TIMER0, &ISR_CPUTIMER0);
@@ -706,15 +759,9 @@ static void ISR_Register(void)
  *===========================================================================*/
 static void TimerSetup(void)
 {
-    /* CPUTIMER1 – fixed 10 kHz ISR */
-    CPUTimer_stopTimer(CPUTIMER1_BASE);
-    CPUTimer_setPeriod(CPUTIMER1_BASE, CPUTIMER1_PERIOD_CNT);
-    CPUTimer_setPreScaler(CPUTIMER1_BASE, 0U);  /* No prescaler              */
-    CPUTimer_reloadTimerCounter(CPUTIMER1_BASE);
-    CPUTimer_enableInterrupt(CPUTIMER1_BASE);
-    CPUTimer_startTimer(CPUTIMER1_BASE);
+    /* CPUTIMER1 is not used for control — left stopped (EPWM1 runs at 2×Fsw) */
 
-    /* CPUTIMER0 – 1 ms task */
+    /* CPUTIMER0 – 1 ms task (battery management, IPC, protection polling)  */
     CPUTimer_stopTimer(CPUTIMER0_BASE);
     CPUTimer_setPeriod(CPUTIMER0_BASE, CPUTIMER0_PERIOD_CNT);
     CPUTimer_setPreScaler(CPUTIMER0_BASE, 0U);
@@ -786,6 +833,7 @@ int main(void)
     DcBalancer_Init(&g_dcbal);
     FanCtrl_Init(&g_fan);   /* Sets MUX GPIOs to ch0, starts fan at 25% duty  */
     Prot_Init();
+    RectSeq_Init(&g_rectseq);   /* Opens contactors, state = IDLE              */
 
     /* -----------------------------------------------------------------------
      * 9. CLA message RAM init and CLA start
@@ -839,5 +887,7 @@ int main(void)
         /* TODO: CCS live-watch variables update                             */
     }
 
-    return 0;
+#pragma diag_suppress 112
+    return 0;   /* unreachable – required by C99 for non-void main */
+#pragma diag_default 112
 }

@@ -56,8 +56,7 @@
  * at the 100 ms update rate → 2-second confirmation delay.
  ******************************************************************************/
 
-#include "driverlib.h"
-#include "device.h"
+#include "../include/F28P65x_Device.h"
 #include "../include/system_params.h"
 #include "../include/ups_control.h"
 #include <string.h>

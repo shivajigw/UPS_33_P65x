@@ -32,6 +32,282 @@
 #include "../include/F28P65x_Device.h"
 #include "../include/system_params.h"
 #include "../include/cla_shared.h"
+#include "../include/ipc_shared.h"
+#include "../include/ups_control.h"
+#include <string.h>
+
+extern volatile Cpu2ToCpu1_t Cpu2ToCpu1Data;
+extern volatile Cpu1ToCpu2_t Cpu1ToCpu2Data;
+extern InverterCtrl_t   g_inv;
+extern RectifierCtrl_t  g_rect;
+extern BuckBoostCtrl_t  g_bb;
+extern DcBalancerCtrl_t g_dcbal;
+
+#define AUTO_OFFSET_SETTLE_SAMPLES   32U
+#define AUTO_OFFSET_AVG_SAMPLES      512U
+
+typedef enum
+{
+    AUTO_OFFSET_MODE_NONE = 0U,
+    AUTO_OFFSET_MODE_INV  = 1U,
+    AUTO_OFFSET_MODE_RECT = 2U
+} AutoOffsetMode_t;
+
+typedef struct
+{
+    uint32_t settle_count;
+    uint32_t sample_count;
+    uint32_t sum_delta_u;
+    uint32_t sum_delta_v;
+    uint32_t sum_delta_w;
+    uint32_t sum_vout_u;
+    uint32_t sum_vout_v;
+    uint32_t sum_vout_w;
+    uint32_t sum_iout_u;
+    uint32_t sum_iout_v;
+    uint32_t sum_iout_w;
+    uint32_t sum_iin_r;
+    uint32_t sum_iin_y;
+    uint32_t sum_iin_b;
+    uint32_t sum_ibatt;
+    uint32_t sum_vinv_u;
+    uint32_t sum_vinv_v;
+    uint32_t sum_vinv_w;
+    uint32_t sum_vbypass_r;
+    uint32_t sum_vbypass_y;
+    uint32_t sum_vbypass_b;
+    uint32_t sum_ibridge_inv_u;
+    uint32_t sum_ibridge_inv_v;
+    uint32_t sum_ibridge_inv_w;
+    uint32_t sum_ibridge_rect_r;
+    uint32_t sum_ibridge_rect_y;
+    uint32_t sum_ibridge_rect_b;
+    uint32_t sum_vin_r;
+    uint32_t sum_vin_y;
+    uint32_t sum_vin_b;
+    uint32_t sum_vdc_pos;
+    uint32_t sum_vdc_neg;
+    uint32_t sum_vbatt;
+    uint32_t sum_ibridge_dcbal;
+    uint32_t sum_ibridge_bb;
+} AutoOffsetAccum_t;
+
+static AutoOffsetMode_t s_auto_offset_mode = AUTO_OFFSET_MODE_NONE;
+static AutoOffsetAccum_t s_auto_offset_accum;
+
+static float OffsetRegToPhysical(int16_t raw)
+{
+    return (float)raw * 0.1f;
+}
+
+static int16_t PhysicalToOffsetReg(float physical)
+{
+    if(physical >= 0.0f)
+    {
+        physical += 0.05f;
+    }
+    else
+    {
+        physical -= 0.05f;
+    }
+    return (int16_t)(physical * 10.0f);
+}
+
+static float BipolarFromRaw(uint16_t raw, float scale, int16_t offset_reg)
+{
+    return ((float)raw - (float)ADC_MIDSCALE_CNT) * scale
+         - OffsetRegToPhysical(offset_reg);
+}
+
+static float UnipolarFromRaw(uint16_t raw, float scale, int16_t offset_reg)
+{
+    return (float)raw * scale - OffsetRegToPhysical(offset_reg);
+}
+
+static int16_t AutoOffsetFromBipolarRaw(uint32_t sum, float scale)
+{
+    float avg_raw = (float)sum / (float)AUTO_OFFSET_AVG_SAMPLES;
+    float physical = (avg_raw - (float)ADC_MIDSCALE_CNT) * scale;
+    return PhysicalToOffsetReg(physical);
+}
+
+static int16_t AutoOffsetFromUnipolarRaw(uint32_t sum, float scale)
+{
+    float avg_raw = (float)sum / (float)AUTO_OFFSET_AVG_SAMPLES;
+    float physical = avg_raw * scale;
+    return PhysicalToOffsetReg(physical);
+}
+
+static uint16_t ADC_RawA(ADC_SOCNumber soc)
+{
+    return ADC_readResult(ADCARESULT_BASE, soc);
+}
+
+static uint16_t ADC_RawB(ADC_SOCNumber soc)
+{
+    return ADC_readResult(ADCBRESULT_BASE, soc);
+}
+
+static uint16_t ADC_RawC(ADC_SOCNumber soc)
+{
+    return ADC_readResult(ADCCRESULT_BASE, soc);
+}
+
+static uint16_t AutoOffsetCaptureSafe(void)
+{
+    if(g_inv.enabled || g_rect.enabled || g_bb.enabled || g_dcbal.enabled)
+    {
+        return 0U;
+    }
+    if(g_adc_shadow.vdc_total_V > 50.0f)
+    {
+        return 0U;
+    }
+    if(g_adc_shadow.vbatt_V > 50.0f || g_adc_shadow.vbatt_V < -50.0f)
+    {
+        return 0U;
+    }
+    if(g_adc_shadow.ibatt_A > 5.0f || g_adc_shadow.ibatt_A < -5.0f)
+    {
+        return 0U;
+    }
+    return 1U;
+}
+
+static void AutoOffset_Start(AutoOffsetMode_t mode)
+{
+    memset(&s_auto_offset_accum, 0, sizeof(s_auto_offset_accum));
+    s_auto_offset_mode = mode;
+    Cpu1ToCpu2Data.auto_offset_busy = 1U;
+    Cpu1ToCpu2Data.auto_offset_error = 0U;
+    Cpu1ToCpu2Data.inv_auto_offset_done = 0U;
+    Cpu1ToCpu2Data.rect_auto_offset_done = 0U;
+}
+
+static void AutoOffset_Abort(void)
+{
+    s_auto_offset_mode = AUTO_OFFSET_MODE_NONE;
+    memset(&s_auto_offset_accum, 0, sizeof(s_auto_offset_accum));
+    Cpu1ToCpu2Data.auto_offset_busy = 0U;
+    Cpu1ToCpu2Data.auto_offset_error = 1U;
+}
+
+static void AutoOffset_AccumulateSample(void)
+{
+    AutoOffsetAccum_t *a = &s_auto_offset_accum;
+
+    if(a->settle_count < AUTO_OFFSET_SETTLE_SAMPLES)
+    {
+        a->settle_count++;
+        return;
+    }
+
+    if(a->sample_count >= AUTO_OFFSET_AVG_SAMPLES)
+    {
+        return;
+    }
+
+    a->sum_delta_u       += ADC_RawA(ADC_SOC_NUMBER0);
+    a->sum_delta_v       += ADC_RawB(ADC_SOC_NUMBER0);
+    a->sum_delta_w       += ADC_RawC(ADC_SOC_NUMBER0);
+    a->sum_vout_u        += ADC_RawA(ADC_SOC_NUMBER1);
+    a->sum_vout_v        += ADC_RawB(ADC_SOC_NUMBER1);
+    a->sum_vout_w        += ADC_RawC(ADC_SOC_NUMBER1);
+    a->sum_iout_u        += ADC_RawA(ADC_SOC_NUMBER2);
+    a->sum_iout_v        += ADC_RawB(ADC_SOC_NUMBER2);
+    a->sum_iout_w        += ADC_RawC(ADC_SOC_NUMBER2);
+    a->sum_iin_r         += ADC_RawA(ADC_SOC_NUMBER3);
+    a->sum_iin_y         += ADC_RawB(ADC_SOC_NUMBER3);
+    a->sum_iin_b         += ADC_RawC(ADC_SOC_NUMBER3);
+    a->sum_ibatt         += ADC_RawA(ADC_SOC_NUMBER4);
+    a->sum_vinv_u        += ADC_RawA(ADC_SOC_NUMBER5);
+    a->sum_vinv_v        += ADC_RawB(ADC_SOC_NUMBER5);
+    a->sum_vinv_w        += ADC_RawC(ADC_SOC_NUMBER5);
+    a->sum_vbypass_r     += ADC_RawA(ADC_SOC_NUMBER6);
+    a->sum_vbypass_y     += ADC_RawB(ADC_SOC_NUMBER6);
+    a->sum_vbypass_b     += ADC_RawC(ADC_SOC_NUMBER6);
+    a->sum_ibridge_inv_u += ADC_RawA(ADC_SOC_NUMBER7);
+    a->sum_ibridge_inv_v += ADC_RawB(ADC_SOC_NUMBER7);
+    a->sum_ibridge_inv_w += ADC_RawC(ADC_SOC_NUMBER7);
+    a->sum_ibridge_rect_r += ADC_RawA(ADC_SOC_NUMBER8);
+    a->sum_ibridge_rect_y += ADC_RawB(ADC_SOC_NUMBER8);
+    a->sum_ibridge_rect_b += ADC_RawC(ADC_SOC_NUMBER8);
+    a->sum_vin_r         += ADC_RawA(ADC_SOC_NUMBER9);
+    a->sum_vin_y         += ADC_RawB(ADC_SOC_NUMBER9);
+    a->sum_vin_b         += ADC_RawC(ADC_SOC_NUMBER9);
+    a->sum_vdc_pos       += ADC_RawA(ADC_SOC_NUMBER10);
+    a->sum_vdc_neg       += ADC_RawB(ADC_SOC_NUMBER10);
+    a->sum_vbatt         += ADC_RawA(ADC_SOC_NUMBER11);
+    a->sum_ibridge_dcbal += ADC_RawA(ADC_SOC_NUMBER14);
+    a->sum_ibridge_bb    += ADC_RawB(ADC_SOC_NUMBER4);
+    a->sample_count++;
+}
+
+static void AutoOffset_FinishInv(void)
+{
+    MbInvOffCal_t *dst = (MbInvOffCal_t *)&Cpu1ToCpu2Data.inv_auto_offset_result;
+
+    dst->out_v_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vout_u, ADC_SCALE_OUTPUT_V_V);
+    dst->out_v_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vout_v, ADC_SCALE_OUTPUT_V_V);
+    dst->out_v_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vout_w, ADC_SCALE_OUTPUT_V_V);
+    dst->out_i_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iout_u, ADC_SCALE_OUTPUT_I_A);
+    dst->out_i_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iout_v, ADC_SCALE_OUTPUT_I_A);
+    dst->out_i_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iout_w, ADC_SCALE_OUTPUT_I_A);
+    dst->inv_v_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vinv_u, ADC_SCALE_INV_V_V);
+    dst->inv_v_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vinv_v, ADC_SCALE_INV_V_V);
+    dst->inv_v_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vinv_w, ADC_SCALE_INV_V_V);
+    dst->inv_i_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_inv_u, ADC_SCALE_INV_BRIDGE_A);
+    dst->inv_i_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_inv_v, ADC_SCALE_INV_BRIDGE_A);
+    dst->inv_i_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_inv_w, ADC_SCALE_INV_BRIDGE_A);
+    dst->bypass_v_r_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vbypass_r, ADC_SCALE_BYPASS_V_V);
+    dst->bypass_v_y_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vbypass_y, ADC_SCALE_BYPASS_V_V);
+    dst->bypass_v_b_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vbypass_b, ADC_SCALE_BYPASS_V_V);
+    dst->dc_v_pos_off   = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_pos, ADC_SCALE_DCBUS_POS_V);
+    dst->dc_v_neg_off   = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_neg, ADC_SCALE_DCBUS_NEG_V);
+    dst->bypass_i_r_off = 0;
+    dst->bypass_i_y_off = 0;
+    dst->bypass_i_b_off = 0;
+    dst->delta_i_u_off  = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_delta_u, ADC_SCALE_DELTA_I_A);
+    dst->delta_i_v_off  = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_delta_v, ADC_SCALE_DELTA_I_A);
+    dst->delta_i_w_off  = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_delta_w, ADC_SCALE_DELTA_I_A);
+    dst->res1 = 0;
+    dst->res2 = 0;
+    dst->res3 = 0;
+
+    Cpu1ToCpu2Data.inv_auto_offset_done = 1U;
+}
+
+static void AutoOffset_FinishRect(void)
+{
+    MbRectAdcCal_t *dst = (MbRectAdcCal_t *)&Cpu1ToCpu2Data.rect_auto_offset_result;
+    int16_t batt_i_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibatt, ADC_SCALE_BATT_I_A);
+
+    dst->input_i_r_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iin_r, ADC_SCALE_INPUT_I_A);
+    dst->input_i_y_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iin_y, ADC_SCALE_INPUT_I_A);
+    dst->input_i_b_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iin_b, ADC_SCALE_INPUT_I_A);
+    dst->input_v_r_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vin_r, ADC_SCALE_INPUT_V_V);
+    dst->input_v_y_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vin_y, ADC_SCALE_INPUT_V_V);
+    dst->input_v_b_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vin_b, ADC_SCALE_INPUT_V_V);
+    dst->batt_i_pos_off      = batt_i_off;
+    dst->batt_i_neg_off      = batt_i_off;
+    dst->batt_v_pos_off      = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vbatt, ADC_SCALE_BATT_V_V);
+    dst->batt_v_neg_off      = 0;
+    dst->dc_v_pos_off        = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_pos, ADC_SCALE_DCBUS_POS_V);
+    dst->dc_v_neg_off        = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_neg, ADC_SCALE_DCBUS_NEG_V);
+    dst->rect_bridge_i_r_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_rect_r, ADC_SCALE_RECT_BRIDGE_A);
+    dst->rect_bridge_i_y_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_rect_y, ADC_SCALE_RECT_BRIDGE_A);
+    dst->rect_bridge_i_b_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_rect_b, ADC_SCALE_RECT_BRIDGE_A);
+    dst->boost1_bridge_i_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_bb, ADC_SCALE_BB_BRIDGE_A);
+    dst->boost2_bridge_i_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_bb, ADC_SCALE_BB_BRIDGE_A);
+    dst->res1 = 0;
+    dst->res2 = 0;
+    dst->res3 = 0;
+    dst->res4 = 0;
+    dst->res5 = 0;
+    dst->res6 = 0;
+
+    Cpu1ToCpu2Data.rect_auto_offset_done = 1U;
+}
 
 static void ADC_EnableAnalogSensePins(void)
 {
@@ -328,8 +604,11 @@ void CMPSS_Setup(void)
     CMPSS_configLatchOnPWMSYNC(CMPSS8_BASE, true, false);
     CMPSS_enableBlanking(CMPSS8_BASE, true);
 
-    /* COMPB: DC Bus OV (ADCA10 unipolar, 0=0V, 4095=1260V)
-     * Threshold = OVERVOLT_DC_FAST_V / DCBUS_POS_FULLSCALE_V × 4095          */
+    /* COMPB: DC Bus positive-rail capacitor OV (ADCA10, 0=0V, 4095=1260V)
+     * Per-cap threshold = OVERVOLT_DC_FAST_V / DCBUS_POS_FULLSCALE_V × 4095
+     * = 450 / 1260 × 4095 ≈ 1464 counts.
+     * Note: negative rail (ADCB10) has no dedicated CMPSS instance on this
+     * device; it is covered by the CLA Task1 software check (ADCBRESULT10).   */
     CMPSS_configLowComparator(CMPSS8_BASE,
         CMPSS_INSRC_DAC);                        /* Not inverted – trip high  */
     uint16_t ov_thresh = (uint16_t)
@@ -376,4 +655,97 @@ void CMPSS_Setup(void)
     CMPSS_configOutputsHigh(CMPSS11_BASE, CMPSS_TRIP_EPWM_DCAH);
     CMPSS_configLatchOnPWMSYNC(CMPSS11_BASE, true, false);
     CMPSS_enableBlanking(CMPSS11_BASE, true);
+}
+
+void ADC_UpdateShadowFromResults(void)
+{
+    const volatile MbInvOffCal_t  *inv  = &Cpu2ToCpu1Data.inv_off_cal;
+    const volatile MbRectAdcCal_t *rect = &Cpu2ToCpu1Data.rect_adc_cal;
+
+    g_adc_shadow.delta_i_u_A      = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER0),  ADC_SCALE_DELTA_I_A,      inv->delta_i_u_off);
+    g_adc_shadow.delta_i_v_A      = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER0),  ADC_SCALE_DELTA_I_A,      inv->delta_i_v_off);
+    g_adc_shadow.delta_i_w_A      = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER0),  ADC_SCALE_DELTA_I_A,      inv->delta_i_w_off);
+    g_adc_shadow.vout_u_V         = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER1),  ADC_SCALE_OUTPUT_V_V,     inv->out_v_u_off);
+    g_adc_shadow.vout_v_V         = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER1),  ADC_SCALE_OUTPUT_V_V,     inv->out_v_v_off);
+    g_adc_shadow.vout_w_V         = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER1),  ADC_SCALE_OUTPUT_V_V,     inv->out_v_w_off);
+    g_adc_shadow.iout_u_A         = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER2),  ADC_SCALE_OUTPUT_I_A,     inv->out_i_u_off);
+    g_adc_shadow.iout_v_A         = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER2),  ADC_SCALE_OUTPUT_I_A,     inv->out_i_v_off);
+    g_adc_shadow.iout_w_A         = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER2),  ADC_SCALE_OUTPUT_I_A,     inv->out_i_w_off);
+    g_adc_shadow.iin_r_A          = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER3),  ADC_SCALE_INPUT_I_A,      rect->input_i_r_off);
+    g_adc_shadow.iin_y_A          = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER3),  ADC_SCALE_INPUT_I_A,      rect->input_i_y_off);
+    g_adc_shadow.iin_b_A          = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER3),  ADC_SCALE_INPUT_I_A,      rect->input_i_b_off);
+    g_adc_shadow.ibatt_A          = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER4),  ADC_SCALE_BATT_I_A,
+                                                   (int16_t)((rect->batt_i_pos_off + rect->batt_i_neg_off) / 2));
+    g_adc_shadow.vinv_u_V         = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER5),  ADC_SCALE_INV_V_V,        inv->inv_v_u_off);
+    g_adc_shadow.vinv_v_V         = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER5),  ADC_SCALE_INV_V_V,        inv->inv_v_v_off);
+    g_adc_shadow.vinv_w_V         = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER5),  ADC_SCALE_INV_V_V,        inv->inv_v_w_off);
+    g_adc_shadow.vbypass_r_V      = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER6),  ADC_SCALE_BYPASS_V_V,     inv->bypass_v_r_off);
+    g_adc_shadow.vbypass_y_V      = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER6),  ADC_SCALE_BYPASS_V_V,     inv->bypass_v_y_off);
+    g_adc_shadow.vbypass_b_V      = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER6),  ADC_SCALE_BYPASS_V_V,     inv->bypass_v_b_off);
+    g_adc_shadow.ibridge_inv_u_A  = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER7),  ADC_SCALE_INV_BRIDGE_A,   inv->inv_i_u_off);
+    g_adc_shadow.ibridge_inv_v_A  = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER7),  ADC_SCALE_INV_BRIDGE_A,   inv->inv_i_v_off);
+    g_adc_shadow.ibridge_inv_w_A  = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER7),  ADC_SCALE_INV_BRIDGE_A,   inv->inv_i_w_off);
+    g_adc_shadow.ibridge_rect_r_A = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER8),  ADC_SCALE_RECT_BRIDGE_A,  rect->rect_bridge_i_r_off);
+    g_adc_shadow.ibridge_rect_y_A = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER8),  ADC_SCALE_RECT_BRIDGE_A,  rect->rect_bridge_i_y_off);
+    g_adc_shadow.ibridge_rect_b_A = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER8),  ADC_SCALE_RECT_BRIDGE_A,  rect->rect_bridge_i_b_off);
+    g_adc_shadow.vin_r_V          = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER9),  ADC_SCALE_INPUT_V_V,      rect->input_v_r_off);
+    g_adc_shadow.vin_y_V          = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER9),  ADC_SCALE_INPUT_V_V,      rect->input_v_y_off);
+    g_adc_shadow.vin_b_V          = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER9),  ADC_SCALE_INPUT_V_V,      rect->input_v_b_off);
+    g_adc_shadow.vdc_pos_V        = UnipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER10), ADC_SCALE_DCBUS_POS_V,   rect->dc_v_pos_off);
+    g_adc_shadow.vdc_neg_V        = UnipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER10), ADC_SCALE_DCBUS_NEG_V,   rect->dc_v_neg_off);
+    g_adc_shadow.vdc_total_V      = g_adc_shadow.vdc_pos_V + g_adc_shadow.vdc_neg_V;
+    g_adc_shadow.vdc_midpoint_V   = g_adc_shadow.vdc_pos_V - g_adc_shadow.vdc_neg_V;
+    g_adc_shadow.vbatt_V          = UnipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER11), ADC_SCALE_BATT_V_V,      rect->batt_v_pos_off);
+    g_adc_shadow.ibridge_dcbal_A  = ((float)ADC_RawA(ADC_SOC_NUMBER14) - (float)ADC_MIDSCALE_CNT) * ADC_SCALE_DCBAL_I_A;
+    g_adc_shadow.ibridge_bb_A     = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER4),  ADC_SCALE_BB_BRIDGE_A,    rect->boost1_bridge_i_off);
+    g_adc_shadow.temp_mux_V       = (float)ADC_RawB(ADC_SOC_NUMBER11) * ADC_SCALE_TEMP_MUX_V;
+    g_adc_shadow.spare_adcc4_V    = (float)ADC_RawC(ADC_SOC_NUMBER4) * ADC_CNT_TO_V;
+    g_adc_shadow.spare_adca15_V   = (float)ADC_RawA(ADC_SOC_NUMBER15) * ADC_CNT_TO_V;
+    g_adc_shadow.raw_vdc_pos_cnt  = ADC_RawA(ADC_SOC_NUMBER10);
+}
+
+void ADC_AutoOffsetService(void)
+{
+    if(s_auto_offset_mode == AUTO_OFFSET_MODE_NONE)
+    {
+        if(Cpu2ToCpu1Data.inv_auto_offset_req != 0U)
+        {
+            if(AutoOffsetCaptureSafe() != 0U) { AutoOffset_Start(AUTO_OFFSET_MODE_INV); }
+            else                              { AutoOffset_Abort(); }
+        }
+        else if(Cpu2ToCpu1Data.rect_auto_offset_req != 0U)
+        {
+            if(AutoOffsetCaptureSafe() != 0U) { AutoOffset_Start(AUTO_OFFSET_MODE_RECT); }
+            else                              { AutoOffset_Abort(); }
+        }
+        return;
+    }
+
+    if(((s_auto_offset_mode == AUTO_OFFSET_MODE_INV)  && (Cpu2ToCpu1Data.inv_auto_offset_req == 0U)) ||
+       ((s_auto_offset_mode == AUTO_OFFSET_MODE_RECT) && (Cpu2ToCpu1Data.rect_auto_offset_req == 0U)) ||
+       (AutoOffsetCaptureSafe() == 0U))
+    {
+        AutoOffset_Abort();
+        return;
+    }
+
+    AutoOffset_AccumulateSample();
+    if(s_auto_offset_accum.sample_count < AUTO_OFFSET_AVG_SAMPLES)
+    {
+        return;
+    }
+
+    if(s_auto_offset_mode == AUTO_OFFSET_MODE_INV)
+    {
+        AutoOffset_FinishInv();
+    }
+    else
+    {
+        AutoOffset_FinishRect();
+    }
+
+    s_auto_offset_mode = AUTO_OFFSET_MODE_NONE;
+    memset(&s_auto_offset_accum, 0, sizeof(s_auto_offset_accum));
+    Cpu1ToCpu2Data.auto_offset_busy = 0U;
+    Cpu1ToCpu2Data.auto_offset_error = 0U;
 }
