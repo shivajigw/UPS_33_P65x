@@ -155,7 +155,6 @@ void Meter_Sample(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
         m->pout_w_kW = (m->acc_pout_w / n) * 0.001f;
         m->pout_total_kW = m->pout_u_kW + m->pout_v_kW + m->pout_w_kW;
         m->pin_total_kW = ((m->acc_pin_r + m->acc_pin_y + m->acc_pin_b) / n) * 0.001f;
-        if(m->pin_total_kW < 0.0f) { m->pin_total_kW = 0.0f; }
 
         /* Apparent power */
         float s_u = m->vout_u_rms_V * m->iout_u_rms_A * 0.001f;
@@ -178,8 +177,8 @@ void Meter_Sample(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
         if(m->pout_load_pct > 150.0f) m->pout_load_pct = 150.0f;
 
         /* Efficiency from measured input/output active power */
-        m->efficiency_pct = (m->pin_total_kW > 0.10f)
-            ? (m->pout_total_kW / m->pin_total_kW * 100.0f) : 0.0f;
+        m->efficiency_pct = (fabsf(m->pin_total_kW) > 0.10f)
+            ? (fabsf(m->pout_total_kW) / fabsf(m->pin_total_kW) * 100.0f) : 0.0f;
         m->efficiency_pct = Meter_Clamp(m->efficiency_pct, 0.0f, 100.0f);
 
         /* Reset accumulators */

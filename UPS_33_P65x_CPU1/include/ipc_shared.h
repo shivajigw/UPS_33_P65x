@@ -234,8 +234,9 @@ typedef struct
     uint16_t inv_async_xfer_delay_ms;/* Async (fast) transfer delay (ms)      */
     uint16_t inv_op_mode;           /* Operating mode bitmask (see INV_MODE_*)*/
 
-    /* Harmonic injection enable: bit 0=3rd, 1=5th, 2=7th, 3=9th,
-     * 4=11th, 5=13th, 6=15th, 7=17th  (mirrors MbInvHarm_t order)          */
+    /* Harmonic injection enable: bit 0=3rd, 1=5th, 2=7th, 3=9th slot,
+     * 4=11th, 5=13th, 6=15th, 7=17th. Active compensation uses
+     * 3rd, 5th, 7th, 11th and 13th.                                        */
     uint16_t inv_harm_enable;
 
     /* =========================================================================

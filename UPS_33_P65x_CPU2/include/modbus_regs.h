@@ -911,9 +911,9 @@ typedef struct
     uint16_t vbatt;               /* [14] Battery voltage (V × 10)             */
     uint16_t ibatt;               /* [15] Battery current (A × 10, signed)     */
     uint16_t batt_soc_pct;        /* [16] Battery SOC (% × 10)                 */
-    uint16_t pout_total_kW;       /* [17] Total output active power (kW × 100) */
+    int16_t  pout_total_kW;       /* [17] Total output active power (kW × 100, signed) */
     uint16_t sout_total_kVA;      /* [18] Total apparent power (kVA × 100)     */
-    uint16_t pout_pf;             /* [19] Output power factor (× 1000)         */
+    int16_t  pout_pf;             /* [19] Output power factor (× 1000, signed) */
     uint16_t pout_load_pct;       /* [20] Output load (% × 10)                 */
     uint16_t grid_freq_hz;        /* [21] Grid frequency (Hz × 100)            */
     uint16_t temp_max;            /* [22] Maximum temperature (°C × 10)        */
@@ -936,11 +936,11 @@ typedef struct
     uint16_t iin_r_rms;           /* [37] Input current R RMS (A × 10)         */
     uint16_t iin_y_rms;           /* [38] Input current Y RMS                  */
     uint16_t iin_b_rms;           /* [39] Input current B RMS                  */
-    uint16_t pout_u_kW;           /* [40] Output active power U (kW × 100)     */
-    uint16_t pout_v_kW;           /* [41] Output active power V (kW × 100)     */
-    uint16_t pout_w_kW;           /* [42] Output active power W (kW × 100)     */
+    int16_t  pout_u_kW;           /* [40] Output active power U (kW × 100, signed) */
+    int16_t  pout_v_kW;           /* [41] Output active power V (kW × 100, signed) */
+    int16_t  pout_w_kW;           /* [42] Output active power W (kW × 100, signed) */
     uint16_t qout_total_kVAR;     /* [43] Total reactive power (kVAR × 100)    */
-    uint16_t pin_total_kW;        /* [44] Total input active power (kW × 100)  */
+    int16_t  pin_total_kW;        /* [44] Total input active power (kW × 100, signed) */
     uint16_t efficiency_pct;      /* [45] UPS efficiency (% × 10)              */
     uint16_t output_freq_hz;      /* [46] Output frequency (Hz × 100)          */
     uint16_t bypass_freq_hz;      /* [47] Bypass frequency (Hz × 100)          */

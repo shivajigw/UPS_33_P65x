@@ -179,6 +179,293 @@ typedef enum
 static uint16_t s_cpu1_to_cpu2_hb_divider = 0U;
 static uint16_t s_cpu2_hb_miss_ms         = 0U;
 
+static uint16_t BypassStswIsOn(void)
+{
+    return (GPIO_readPin(16U) != 0U) ? 1U : 0U;
+}
+
+static uint16_t OutputContactorIsOn(void)
+{
+    return (GPIO_readPin(33U) != 0U) ? 1U : 0U;
+}
+
+static void SetBypassStsw(uint16_t on)
+{
+    GPIO_writePin(17U, on ? 1U : 0U);
+    GPIO_writePin(48U, on ? 1U : 0U);
+    g_stsw.bypass_cmd = on ? 1U : 0U;
+    g_stsw.gpio_cmd   = on ? 1U : 0U;
+    g_stsw.state      = on ? STSW_STATE_CLOSED : STSW_STATE_OPEN;
+}
+
+static void SetOutputContactor(uint16_t on)
+{
+    GPIO_writePin(34U, on ? 1U : 0U);
+    g_stsw.output_cmd = on ? 1U : 0U;
+}
+
+static float AbsF32(float x)
+{
+    return (x < 0.0f) ? -x : x;
+}
+
+static float Max3F32(float a, float b, float c)
+{
+    return (a > b) ? ((a > c) ? a : c) : ((b > c) ? b : c);
+}
+
+static void BypassTransferStep(void)
+{
+    uint16_t bypass_healthy;
+    uint16_t inverter_running;
+    uint16_t transfer_request;
+    uint16_t release_request;
+    uint16_t output_ok;
+    float du;
+    float dv;
+    float dw;
+    float max_diff;
+    float track_step_V = 0.5f;
+    float track_limit_V = 0.10f * g_inv.vout_ref_amp_V;
+
+    du = AbsF32(g_inv.vout_peak_u_V - g_inv.vbyp_peak_r_V) * 0.70710678f;
+    dv = AbsF32(g_inv.vout_peak_v_V - g_inv.vbyp_peak_y_V) * 0.70710678f;
+    dw = AbsF32(g_inv.vout_peak_w_V - g_inv.vbyp_peak_b_V) * 0.70710678f;
+    max_diff = Max3F32(du, dv, dw);
+
+    g_stsw.sync_error_V   = max_diff;
+    g_stsw.sync_error_rad = g_inv.sync_error_rad;
+
+    bypass_healthy = ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_BYP_ON) != 0UL) &&
+                     ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_BYP_UV) == 0UL) &&
+                     ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_BYP_OV) == 0UL) &&
+                     ((g_cpu1_fault_flags & CPU1_FAULT_STSW_OT) == 0UL) &&
+                     ((g_cpu1_fault_flags & CPU1_FAULT_EPO) == 0UL);
+
+    output_ok = ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_OUT_UV) == 0UL) &&
+                ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_OUT_OV) == 0UL);
+
+    inverter_running = g_inv.enabled && output_ok &&
+                       ((g_cpu1_fault_flags & (CPU1_FAULT_INV_OC |
+                                               CPU1_FAULT_INV_OL |
+                                               CPU1_FAULT_INV_OT)) == 0UL);
+
+    transfer_request = inverter_running && bypass_healthy &&
+                       (((Cpu2SeqState_t)Cpu2ToCpu1Data.seq_state == CPU2_SEQ_XFER_TO_BYP) ||
+                        ((Cpu2SeqState_t)Cpu2ToCpu1Data.seq_state == CPU2_SEQ_BYPASS) ||
+                        (Cpu2ToCpu1Data.cmd_close_stsw != 0U) ||
+                        ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_INV_OL_ALARM) != 0UL));
+
+    release_request = (((Cpu2SeqState_t)Cpu2ToCpu1Data.seq_state == CPU2_SEQ_XFER_TO_INV) ||
+                       ((Cpu2SeqState_t)Cpu2ToCpu1Data.seq_state == CPU2_SEQ_NORMAL) ||
+                       (Cpu2ToCpu1Data.cmd_open_stsw != 0U));
+
+    if((g_cpu1_fault_flags & (CPU1_FAULT_INV_OC | CPU1_FAULT_INV_OL | CPU1_FAULT_INV_OT)) != 0UL)
+    {
+        g_stsw.bypass_state = BYPASS_STATE_IDLE;
+        g_stsw.hold_reason = BYPASS_HOLD_NONE;
+        g_stsw.bypass_held = 0U;
+        g_stsw.track_enable = 0U;
+        g_stsw.transfer_count_ms = 0U;
+        g_stsw.retransfer_count_ms = 0U;
+        g_stsw.overlap_ms = 0U;
+        g_inv.bypass_vtrack_V = 0.0f;
+        g_inv.bypass_sync_req = 0U;
+        if(bypass_healthy)
+        {
+            SetBypassStsw(1U);
+            SetOutputContactor(0U);
+        }
+        else
+        {
+            SetBypassStsw(0U);
+        }
+        return;
+    }
+
+    if(!bypass_healthy)
+    {
+        g_stsw.bypass_state = BYPASS_STATE_IDLE;
+        g_stsw.hold_reason = BYPASS_HOLD_NONE;
+        g_stsw.bypass_held = 0U;
+        g_stsw.track_enable = 0U;
+        g_stsw.transfer_count_ms = 0U;
+        g_stsw.retransfer_count_ms = 0U;
+        g_stsw.overlap_ms = 0U;
+        g_inv.bypass_vtrack_V = 0.0f;
+        g_inv.bypass_sync_req = 0U;
+        SetBypassStsw(0U);
+        return;
+    }
+
+    if(g_stsw.track_enable)
+    {
+        float signed_diff = ((g_inv.vout_peak_u_V - g_inv.vbyp_peak_r_V) +
+                             (g_inv.vout_peak_v_V - g_inv.vbyp_peak_y_V) +
+                             (g_inv.vout_peak_w_V - g_inv.vbyp_peak_b_V)) / 3.0f;
+        if(signed_diff < 0.0f)
+        {
+            g_inv.bypass_vtrack_V += track_step_V;
+        }
+        else
+        {
+            g_inv.bypass_vtrack_V -= track_step_V;
+        }
+        if(g_inv.bypass_vtrack_V > track_limit_V)  { g_inv.bypass_vtrack_V = track_limit_V; }
+        if(g_inv.bypass_vtrack_V < -track_limit_V) { g_inv.bypass_vtrack_V = -track_limit_V; }
+    }
+    else
+    {
+        if(g_inv.bypass_vtrack_V > track_step_V)         { g_inv.bypass_vtrack_V -= track_step_V; }
+        else if(g_inv.bypass_vtrack_V < -track_step_V)   { g_inv.bypass_vtrack_V += track_step_V; }
+        else                                             { g_inv.bypass_vtrack_V = 0.0f; }
+    }
+
+    if(g_inv.bypass_synced && (max_diff <= g_inv.retransfer_v_diff_V))
+    {
+        if(g_stsw.transfer_count_ms < 0xFFFFU)   { g_stsw.transfer_count_ms++; }
+        if(g_stsw.retransfer_count_ms < 0xFFFFU) { g_stsw.retransfer_count_ms++; }
+    }
+    else
+    {
+        g_stsw.transfer_count_ms = 0U;
+        g_stsw.retransfer_count_ms = 0U;
+    }
+
+    switch(g_stsw.bypass_state)
+    {
+        case BYPASS_STATE_IDLE:
+            g_stsw.track_enable = 0U;
+            g_stsw.overlap_ms = 0U;
+            if(transfer_request)
+            {
+                g_stsw.bypass_state = BYPASS_STATE_TRANSFER_TRACK;
+                g_stsw.transfer_count_ms = 0U;
+                Inverter_RequestBypassSync(&g_inv);
+            }
+            else if(BypassStswIsOn() && inverter_running && release_request)
+            {
+                g_stsw.bypass_state = BYPASS_STATE_RETRANSFER_TRACK;
+                g_stsw.retransfer_count_ms = 0U;
+                Inverter_RequestBypassSync(&g_inv);
+            }
+            else if(!BypassStswIsOn() && inverter_running && !OutputContactorIsOn())
+            {
+                SetOutputContactor(1U);
+            }
+            break;
+
+        case BYPASS_STATE_TRANSFER_TRACK:
+            g_stsw.track_enable = 1U;
+            g_inv.bypass_sync_req = 1U;
+            if(!transfer_request)
+            {
+                g_stsw.track_enable = 0U;
+                g_stsw.bypass_state = BYPASS_STATE_IDLE;
+                break;
+            }
+            if(g_inv.bypass_synced && (max_diff <= g_inv.retransfer_v_diff_V) &&
+               (g_stsw.transfer_count_ms >= g_inv.transfer_delay_ms))
+            {
+                SetBypassStsw(1U);
+                SetOutputContactor(0U);
+                g_stsw.track_enable = 0U;
+                g_stsw.overlap_ms = 0U;
+                g_stsw.transfer_ok = 1U;
+                g_stsw.hold_reason = (Cpu2ToCpu1Data.cmd_close_stsw != 0U) ?
+                                      BYPASS_HOLD_FORCE : BYPASS_HOLD_OVERLOAD;
+                g_stsw.bypass_held = (g_stsw.hold_reason == BYPASS_HOLD_FORCE) ? 1U : 0U;
+                g_stsw.bypass_state = BYPASS_STATE_HELD;
+            }
+            break;
+
+        case BYPASS_STATE_HELD:
+            g_stsw.track_enable = 0U;
+            SetBypassStsw(1U);
+            SetOutputContactor(0U);
+            if(g_stsw.hold_reason == BYPASS_HOLD_FORCE)
+            {
+                if(release_request)
+                {
+                    g_stsw.bypass_held = 0U;
+                    g_stsw.hold_reason = BYPASS_HOLD_NONE;
+                    g_stsw.bypass_state = BYPASS_STATE_RETRANSFER_TRACK;
+                    g_stsw.retransfer_count_ms = 0U;
+                    Inverter_RequestBypassSync(&g_inv);
+                }
+            }
+            else if(!transfer_request || release_request)
+            {
+                g_stsw.hold_reason = BYPASS_HOLD_NONE;
+                g_stsw.bypass_state = BYPASS_STATE_RETRANSFER_TRACK;
+                g_stsw.retransfer_count_ms = 0U;
+                Inverter_RequestBypassSync(&g_inv);
+            }
+            break;
+
+        case BYPASS_STATE_RETRANSFER_TRACK:
+            if(transfer_request)
+            {
+                g_stsw.bypass_state = BYPASS_STATE_TRANSFER_TRACK;
+                g_stsw.transfer_count_ms = 0U;
+                Inverter_RequestBypassSync(&g_inv);
+                break;
+            }
+            if(!inverter_running)
+            {
+                g_stsw.track_enable = 0U;
+                break;
+            }
+            if(!BypassStswIsOn())
+            {
+                g_stsw.track_enable = 0U;
+                g_stsw.bypass_state = BYPASS_STATE_IDLE;
+                break;
+            }
+            g_stsw.track_enable = 1U;
+            g_inv.bypass_sync_req = 1U;
+            if(g_inv.bypass_synced && (max_diff <= g_inv.retransfer_v_diff_V) &&
+               (g_stsw.retransfer_count_ms >= g_inv.transfer_delay_ms))
+            {
+                SetOutputContactor(1U);
+                g_stsw.overlap_ms = 0U;
+                g_stsw.bypass_state = BYPASS_STATE_RETRANSFER_OVERLAP;
+            }
+            break;
+
+        case BYPASS_STATE_RETRANSFER_OVERLAP:
+            if(transfer_request)
+            {
+                g_stsw.bypass_state = BYPASS_STATE_TRANSFER_TRACK;
+                g_stsw.transfer_count_ms = 0U;
+                Inverter_RequestBypassSync(&g_inv);
+                break;
+            }
+            g_stsw.track_enable = 1U;
+            g_inv.bypass_sync_req = 1U;
+            SetOutputContactor(1U);
+            if(++g_stsw.overlap_ms >= g_inv.retransfer_ovlp_ms)
+            {
+                SetBypassStsw(0U);
+                g_stsw.overlap_ms = 0U;
+                g_stsw.track_enable = 0U;
+                g_stsw.bypass_state = BYPASS_STATE_IDLE;
+                g_stsw.transfer_ok = 1U;
+            }
+            break;
+
+        default:
+            g_stsw.bypass_state = BYPASS_STATE_IDLE;
+            g_stsw.hold_reason = BYPASS_HOLD_NONE;
+            g_stsw.bypass_held = 0U;
+            g_stsw.track_enable = 0U;
+            g_stsw.transfer_count_ms = 0U;
+            g_stsw.retransfer_count_ms = 0U;
+            g_stsw.overlap_ms = 0U;
+            break;
+    }
+}
+
 static uint32_t BuildCpu1StatusFlags(void)
 {
     /* Preserve extended status bits (11–19) written by Prot_Check* functions.
@@ -189,7 +476,7 @@ static uint32_t BuildCpu1StatusFlags(void)
     if(g_rect.enabled)        { status |= CPU1_STATUS_RECT_RUNNING; }
     if(g_bb.enabled)          { status |= CPU1_STATUS_BB_RUNNING; }
     if(g_dcbal.enabled)       { status |= CPU1_STATUS_DCBAL_RUNNING; }
-    if(GPIO_readPin(90U))     { status |= CPU1_STATUS_STSW_CLOSED; }
+    if(GPIO_readPin(90U) || BypassStswIsOn()) { status |= CPU1_STATUS_STSW_CLOSED; }
     if(g_inv.bypass_synced)   { status |= CPU1_STATUS_BYPASS_SYNC; }
     if(g_rect.grid_locked)    { status |= CPU1_STATUS_GRID_LOCKED; }
     if(g_rect.dc_bus_ok)      { status |= CPU1_STATUS_DC_BUS_OK; }
@@ -306,8 +593,8 @@ static void ApplyCpu2StageState(uint16_t seq_state)
             break;
 
         case CPU2_SEQ_BYPASS:
-            g_inv.bypass_sync_req = 0U;
-            g_inv.bypass_synced   = 0U;
+            g_stsw.bypass_state = BYPASS_STATE_TRANSFER_TRACK;
+            Inverter_RequestBypassSync(&g_inv);
             break;
 
         case CPU2_SEQ_INIT:
@@ -319,9 +606,12 @@ static void ApplyCpu2StageState(uint16_t seq_state)
             if(g_dcbal.enabled) { DcBalancer_Disable(&g_dcbal); }
             if(g_bb.enabled)    { BuckBoost_Disable(&g_bb); }
             if(g_inv.enabled)   { Inverter_Disable(&g_inv); }
-            GPIO_writePin(48U, 0U);
-            g_stsw.gpio_cmd = 0U;
-            g_stsw.state    = STSW_STATE_OPEN;
+            SetBypassStsw(0U);
+            SetOutputContactor(0U);
+            g_stsw.bypass_state = BYPASS_STATE_IDLE;
+            g_stsw.hold_reason  = BYPASS_HOLD_NONE;
+            g_stsw.bypass_held  = 0U;
+            g_stsw.track_enable = 0U;
             g_inv.bypass_sync_req = 0U;
             g_inv.bypass_synced   = 0U;
             break;
@@ -385,15 +675,17 @@ static void ApplyCpu2CommandUpdate(void)
 
     if(Cpu2ToCpu1Data.cmd_close_stsw)
     {
-        GPIO_writePin(48U, 1U);
-        g_stsw.gpio_cmd = 1U;
-        g_stsw.state    = STSW_STATE_CLOSED;
+        if(!g_inv.enabled)
+        {
+            SetBypassStsw(1U);
+        }
     }
     if(Cpu2ToCpu1Data.cmd_open_stsw)
     {
-        GPIO_writePin(48U, 0U);
-        g_stsw.gpio_cmd = 0U;
-        g_stsw.state    = STSW_STATE_OPEN;
+        if(!g_inv.enabled)
+        {
+            SetBypassStsw(0U);
+        }
     }
 
     if(Cpu2ToCpu1Data.bypass_sync_request)
@@ -454,7 +746,10 @@ __interrupt void ISR_EPWM1(void)
         {
             Rectifier_VdcStep(&g_rect);   /* DC bus outer PI → id_ref_A       */
             Rectifier_Step(&g_rect);
-            if(g_rect.harm_enable) { Rectifier_AdaptiveStep(&g_rect); }
+            if((g_rect.harm_enable & HARM_ENABLE_MASK_DEFAULT) != 0U)
+            {
+                Rectifier_AdaptiveStep(&g_rect);
+            }
         }
         /* Buck-boost runs at Fsw alongside rectifier (same switching period) */
         BuckBoost_Step(&g_bb);
@@ -464,7 +759,6 @@ __interrupt void ISR_EPWM1(void)
     if(g_inv.enabled)
     {
         Inverter_Step(&g_inv);
-        if(g_inv.harm_enable) { Inverter_AdaptiveStep(&g_inv); }
     }
 
     /* Step 5: DC midpoint balancer – at 2×Fsw                              */
@@ -515,6 +809,7 @@ __interrupt void ISR_CPUTIMER0(void)
     Prot_CheckOutputVoltage();
     Prot_CheckBypassVoltage();
     Prot_CheckRectifier();
+    BypassTransferStep();
 
     /* Step 2: Rectifier sequencer (contactor state machine)                 */
     RectSeq_Step(&g_rectseq, &g_rect);

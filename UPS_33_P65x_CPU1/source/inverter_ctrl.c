@@ -4,14 +4,15 @@
  * 3-phase 3-level NPC Inverter Controller.
  *
  * Topology: 3-phase / 4-wire output, 3-level NPC.
- * Supports 100% unbalanced load: per-phase voltage and current control in the
- * natural (abc) frame (avoids dq transformation which cannot handle unbalance).
+ * Supports 100% unbalanced load using positive/negative-sequence dq control,
+ * matching the legacy UPS_Inv structure more closely than a simple abc loop.
  *
- * Control structure (per phase):
- *   Outer voltage loop: PI(vout_ref − vout_meas) → iout_ref
- *   Inner current loop: PI(iout_ref − delta_i_meas) → mod_index
+ * Control structure:
+ *   Sinusoidal Vref generation from inverter angle
+ *   Positive/negative-sequence dq voltage regulation
+ *   dq command synthesis back to abc modulation
  *   Harmonic compensation: ADALINE (Adaptive Linear Neuron) for orders
- *     3,5,7,9,11,13 — frequency-adaptive, Ts-independent.
+ *     3,5,7,11,13 — frequency-adaptive, Ts-independent.
  *
  * Called from ISR_EPWM1 at 2×Fsw (variable, tracks switching frequency).
  * p->Ts is updated each call from the EPWM8 period register.
@@ -21,7 +22,7 @@
  *   track bypass voltage angle, enabling bumpless transfer.
  *
  * ADC channels used:
- *   delta_i: ADCA0/B0/C0 (pins 43/46/22)   – filter inductor delta-current
+ *   delta_i: ADCA0/B0/C0 (pins 43/46/22)   – module current-sharing error
  *   vout:    ADCA1/B1/C1 (pins 42/47/23)   – total output voltage
  *   iout:    ADCA2/B2/C2 (pins 41/48/31)   – output current
  *   vinv:    ADCA5/B5/C5 (pins 38/65/28)   – inverter mid-point voltage
@@ -42,6 +43,24 @@ extern CpuAdcShadow_t g_adc_shadow;
 
 #define PI_F     3.14159265f
 #define TWO_PI_F (2.0f * PI_F)
+#define INV_SQRT3_F 0.57735027f
+
+#define SOGI_K_F                 1.41421356f
+#define SOGI_FLL_GAMMA_F         2000.0f
+#define SOGI_FLL_GAMMA_S2_F      5.0f
+#define SOGI_VQ_MAX_F            2.0f
+#define SOGI_VQ_LOSS_F           5.0f
+#define SOGI_LOCK_THRESHOLD_F    10.0f
+#define SOGI_ROCOF_LIMIT_F       2.0f
+#define SOGI_VNORM_MIN_F         10.0f
+#define SOGI_VMAG_MIN_F          (GRID_VOLTAGE_PEAK_V * 0.30f)
+#define SOGI_FLL_OMEGADOT_LOCK_F 1.0f
+#define SOGI_FLL_OMEGADOT_LPF_F  0.998f
+
+/* UPS_Inv uses 3840 samples at 12.8 kHz (~300 ms) and 640 samples (~50 ms).
+ * Convert that behaviour to time so the lock timing stays stable if Fsw moves. */
+#define SOGI_FLL_LOCK_HOLD_S     0.30f
+#define SOGI_FLL_UNLOCK_HOLD_S   0.05f
 
 /* ============================================================================
  * Static: PI controller step (same as rectifier_ctrl.c, kept local)
@@ -56,6 +75,336 @@ static inline float PI_Step(PICtrl_t *pi, float error)
     if(!pi->sat_flag) { pi->integrator += pi->ki * error; }
     pi->output = out;
     return out;
+}
+
+static void ABC_To_DQ_Pos(const Vec3ph_t *abc, float sin_t, float cos_t, VecDQ_t *dq)
+{
+    float alpha = (2.0f * abc->a - abc->b - abc->c) / 3.0f;
+    float beta  = (abc->b - abc->c) * INV_SQRT3_F;
+    dq->d = alpha * cos_t + beta * sin_t;
+    dq->q = -alpha * sin_t + beta * cos_t;
+}
+
+static void ABC_To_DQ_Neg(const Vec3ph_t *abc, float sin_t, float cos_t, VecDQ_t *dq)
+{
+    float alpha = (2.0f * abc->a - abc->b - abc->c) / 3.0f;
+    float beta  = (abc->b - abc->c) * INV_SQRT3_F;
+    dq->d = alpha * cos_t - beta * sin_t;
+    dq->q = alpha * sin_t + beta * cos_t;
+}
+
+static void DQ_PosNeg_To_ABC(const VecDQ_t *pos, const VecDQ_t *neg,
+                             float sin_t, float cos_t, Vec3ph_t *abc)
+{
+    float alpha_p = pos->d * cos_t - pos->q * sin_t;
+    float beta_p  = pos->d * sin_t + pos->q * cos_t;
+    float alpha_n = neg->d * cos_t + neg->q * sin_t;
+    float beta_n  = -neg->d * sin_t + neg->q * cos_t;
+    float alpha = alpha_p + alpha_n;
+    float beta  = beta_p + beta_n;
+
+    abc->a = alpha;
+    abc->b = -0.5f * alpha + 0.8660254f * beta;
+    abc->c = -0.5f * alpha - 0.8660254f * beta;
+}
+
+static void SogiState_Update(SogiState_t *s, float v_in, float omega, float ts)
+{
+    float x1_prev = s->x1;
+    float epsilon = v_in - s->x1;
+    float dx1 = SOGI_K_F * omega * epsilon - omega * s->x2;
+    float dx2 = omega * x1_prev;
+
+    s->x1 += ts * dx1;
+    s->x2 += ts * dx2;
+    s->v_bp = s->x1;
+    s->v_qp = s->x2;
+}
+
+static void SogiPll_ResetPi(PICtrl_t *pi)
+{
+    pi->integrator = 0.0f;
+    pi->output     = 0.0f;
+    pi->sat_flag   = 0U;
+}
+
+static void SogiPll_Init(SogiPll_t *pll, float omega_nom, float ts)
+{
+    memset(pll, 0, sizeof(*pll));
+
+    pll->theta            = 0.0f;
+    pll->omega            = omega_nom;
+    pll->omega_filtered   = omega_nom;
+    pll->freq_hz          = omega_nom / TWO_PI_F;
+    pll->fll_gamma        = SOGI_FLL_GAMMA_F;
+    pll->omega_prev       = omega_nom;
+    pll->omega_dot_filtered = 1.0f;
+    pll->vnorm_sq_filtered  = 26000.0f;
+    pll->grid_freq_prev   = omega_nom;
+    pll->theta_internal   = 0.0f;
+    pll->omega_internal   = omega_nom;
+    pll->omega_nom        = omega_nom;
+    pll->slew_rate        = TWO_PI_F * 1.0f * ts;
+    pll->stage            = 1U;
+
+    pll->pi.kp      = 1.0f;
+    pll->pi.ki      = 20.0f * ts;
+    pll->pi.out_min = -(TWO_PI_F * 3.0f);
+    pll->pi.out_max =  (TWO_PI_F * 3.0f);
+}
+
+static void SogiPll_UpdateSym(SogiPll_t *pll)
+{
+    float va  = (2.0f * pll->sogi_a.v_bp - pll->sogi_b.v_bp - pll->sogi_c.v_bp) / 3.0f;
+    float vb  = (pll->sogi_b.v_bp - pll->sogi_c.v_bp) * INV_SQRT3_F;
+    float qva = (2.0f * pll->sogi_a.v_qp - pll->sogi_b.v_qp - pll->sogi_c.v_qp) / 3.0f;
+    float qvb = (pll->sogi_b.v_qp - pll->sogi_c.v_qp) * INV_SQRT3_F;
+    float vp_sq;
+    float vn_sq;
+
+    pll->v_alpha_pos = 0.5f * (va - qvb);
+    pll->v_beta_pos  = 0.5f * (vb + qva);
+    pll->v_alpha_neg = 0.5f * (va + qvb);
+    pll->v_beta_neg  = 0.5f * (vb - qva);
+
+    vp_sq = pll->v_alpha_pos * pll->v_alpha_pos + pll->v_beta_pos * pll->v_beta_pos;
+    vn_sq = pll->v_alpha_neg * pll->v_alpha_neg + pll->v_beta_neg * pll->v_beta_neg;
+    if(vp_sq > 1.0f)
+    {
+        pll->v_neg_ratio = 0.999f * pll->v_neg_ratio + 0.001f * sqrtf(vn_sq / vp_sq);
+    }
+}
+
+static void SogiPll_IslandedRun(SogiPll_t *pll, float ts)
+{
+    float omega_min = pll->omega_nom * 0.9f;
+    float omega_max = pll->omega_nom * 1.1f;
+    float delta = pll->omega_nom - pll->omega_internal;
+
+    pll->slew_rate = TWO_PI_F * 1.0f * ts;
+    if(delta > pll->slew_rate) { delta = pll->slew_rate; }
+    if(delta < -pll->slew_rate) { delta = -pll->slew_rate; }
+
+    pll->omega_internal += delta;
+    if(pll->omega_internal < omega_min) { pll->omega_internal = omega_min; }
+    if(pll->omega_internal > omega_max) { pll->omega_internal = omega_max; }
+
+    pll->theta_internal += pll->omega_internal * ts;
+    if(pll->theta_internal >= TWO_PI_F) { pll->theta_internal -= TWO_PI_F; }
+    if(pll->theta_internal < 0.0f)      { pll->theta_internal += TWO_PI_F; }
+
+    pll->theta      = pll->theta_internal;
+    pll->omega      = pll->omega_internal;
+    pll->freq_hz    = pll->omega / TWO_PI_F;
+    pll->grid_valid = 0U;
+    pll->locked     = 1U;
+}
+
+static void SogiPll_Update(SogiPll_t *pll, float va, float vb, float vc, float ts)
+{
+    float v_mag_sq = va * va + vb * vb + vc * vc;
+    float f_nom = pll->omega_nom / TWO_PI_F;
+    float f_min = f_nom - 6.0f;
+    float f_max = f_nom + 6.0f;
+    uint16_t was_islanded = pll->islanded;
+    uint16_t lock_hold_samples;
+    uint16_t unlock_hold_samples;
+
+    pll->pi.ki = 20.0f * ts;
+
+    pll->grid_valid = 1U;
+    if(v_mag_sq < (3.0f * SOGI_VMAG_MIN_F * SOGI_VMAG_MIN_F))
+    {
+        pll->grid_valid = 0U;
+    }
+    if((pll->freq_hz <= f_min) || (pll->freq_hz >= f_max))
+    {
+        pll->grid_valid = 0U;
+    }
+
+    if(pll->grid_valid)
+    {
+        float rocof = (pll->omega - pll->grid_freq_prev) / ts / TWO_PI_F;
+        pll->rocof_hz_s = 0.998f * pll->rocof_hz_s + 0.002f * rocof;
+        pll->grid_freq_prev = pll->omega;
+
+        if(fabsf(pll->rocof_hz_s) > SOGI_ROCOF_LIMIT_F)
+        {
+            pll->stage = 1U;
+        }
+
+        if((pll->freq_hz > (f_min + 0.5f)) && (pll->freq_hz < (f_max - 0.5f)))
+        {
+            pll->islanded = 0U;
+        }
+    }
+
+    if(!pll->grid_valid)
+    {
+        if(!pll->islanded)
+        {
+            pll->theta_internal    = pll->theta;
+            pll->omega_internal    = pll->omega;
+            pll->stage             = 1U;
+            pll->fll_lock_count    = 0U;
+            pll->fll_unlock_count  = 0U;
+            pll->re_entry_slew     = 0U;
+            pll->fll_gamma         = SOGI_FLL_GAMMA_F;
+            pll->vnorm_sq_filtered = 26000.0f;
+            SogiPll_ResetPi(&pll->pi);
+        }
+        pll->islanded = 1U;
+        pll->locked   = 0U;
+    }
+
+    if(pll->islanded)
+    {
+        SogiPll_IslandedRun(pll, ts);
+        pll->stage = 1U;
+        return;
+    }
+
+    if(was_islanded && !pll->re_entry_slew)
+    {
+        pll->re_entry_slew     = 1U;
+        pll->stage             = 1U;
+        pll->fll_lock_count    = 0U;
+        pll->fll_unlock_count  = 0U;
+        pll->omega_dot_filtered = 1.0f;
+        SogiPll_ResetPi(&pll->pi);
+    }
+
+    {
+        float v_alpha = (2.0f * va - vb - vc) / 3.0f;
+        float v_bp_a_prev = pll->sogi_a.v_bp;
+        float epsilon_alpha;
+        float ef;
+        float omega_delta;
+        float omega_min = pll->omega_nom * 0.9f;
+        float omega_max = pll->omega_nom * 1.1f;
+        float sin_th;
+        float cos_th;
+        float omega_pi_corr = 0.0f;
+        float omega_total;
+
+        SogiState_Update(&pll->sogi_a, v_alpha, pll->omega, ts);
+
+        {
+            float v_norm_sq_inst = pll->sogi_a.v_bp * pll->sogi_a.v_bp +
+                                   pll->sogi_a.v_qp * pll->sogi_a.v_qp;
+            pll->vnorm_sq_filtered = 0.995f * pll->vnorm_sq_filtered + 0.005f * v_norm_sq_inst;
+            if(pll->vnorm_sq_filtered < (SOGI_VNORM_MIN_F * SOGI_VNORM_MIN_F))
+            {
+                pll->vnorm_sq_filtered = SOGI_VNORM_MIN_F * SOGI_VNORM_MIN_F;
+            }
+        }
+
+        epsilon_alpha = v_alpha - v_bp_a_prev;
+        ef = -(epsilon_alpha * pll->sogi_a.v_qp) / pll->vnorm_sq_filtered;
+        pll->fll_ef = ef;
+
+        omega_delta = pll->fll_gamma * ef * ts;
+        if(pll->re_entry_slew)
+        {
+            pll->slew_rate = TWO_PI_F * 1.0f * ts;
+            if(omega_delta > pll->slew_rate) { omega_delta = pll->slew_rate; }
+            if(omega_delta < -pll->slew_rate) { omega_delta = -pll->slew_rate; }
+        }
+        pll->omega += omega_delta;
+        if(pll->omega < omega_min) { pll->omega = omega_min; }
+        if(pll->omega > omega_max) { pll->omega = omega_max; }
+
+        SogiState_Update(&pll->sogi_b, vb, pll->omega, ts);
+        SogiState_Update(&pll->sogi_c, vc, pll->omega, ts);
+        SogiPll_UpdateSym(pll);
+
+        sin_th = sinf(pll->theta);
+        cos_th = cosf(pll->theta);
+        pll->vd_pos =  pll->v_alpha_pos * cos_th + pll->v_beta_pos * sin_th;
+        pll->vq_pos = -pll->v_alpha_pos * sin_th + pll->v_beta_pos * cos_th;
+
+        if(pll->stage == 2U)
+        {
+            float vq_clamped = pll->vq_pos;
+            if(vq_clamped > SOGI_VQ_MAX_F) { vq_clamped = SOGI_VQ_MAX_F; }
+            if(vq_clamped < -SOGI_VQ_MAX_F) { vq_clamped = -SOGI_VQ_MAX_F; }
+            pll->vq_error = vq_clamped;
+            omega_pi_corr = PI_Step(&pll->pi, vq_clamped);
+        }
+        else
+        {
+            pll->vq_error = pll->vq_pos;
+        }
+
+        omega_total = pll->omega + omega_pi_corr;
+        if(omega_total < omega_min) { omega_total = omega_min; }
+        if(omega_total > omega_max) { omega_total = omega_max; }
+
+        pll->omega_filtered = 0.9995f * pll->omega_filtered + 0.0005f * omega_total;
+        pll->freq_hz        = pll->omega_filtered / TWO_PI_F;
+
+        pll->theta += omega_total * ts;
+        if(pll->theta >= TWO_PI_F) { pll->theta -= TWO_PI_F; }
+        if(pll->theta < 0.0f)      { pll->theta += TWO_PI_F; }
+
+        pll->theta_internal = pll->theta;
+        pll->omega_internal = pll->omega;
+    }
+
+    pll->omega_dot_filtered = SOGI_FLL_OMEGADOT_LPF_F * pll->omega_dot_filtered +
+                              (1.0f - SOGI_FLL_OMEGADOT_LPF_F) *
+                              fabsf(pll->omega - pll->omega_prev);
+    pll->omega_prev = pll->omega;
+
+    lock_hold_samples = (uint16_t)(SOGI_FLL_LOCK_HOLD_S / ts);
+    unlock_hold_samples = (uint16_t)(SOGI_FLL_UNLOCK_HOLD_S / ts);
+    if(lock_hold_samples == 0U) { lock_hold_samples = 1U; }
+    if(unlock_hold_samples == 0U) { unlock_hold_samples = 1U; }
+
+    if(pll->stage == 1U)
+    {
+        if(pll->omega_dot_filtered < SOGI_FLL_OMEGADOT_LOCK_F)
+        {
+            pll->fll_lock_count++;
+            if(pll->fll_lock_count >= lock_hold_samples)
+            {
+                pll->stage          = 2U;
+                pll->fll_lock_count = 0U;
+                pll->locked         = 0U;
+                pll->fll_gamma      = SOGI_FLL_GAMMA_S2_F;
+                pll->re_entry_slew  = 0U;
+                SogiPll_ResetPi(&pll->pi);
+            }
+        }
+        else
+        {
+            pll->fll_lock_count = 0U;
+        }
+        pll->locked = 0U;
+    }
+    else
+    {
+        if(fabsf(pll->vq_pos) > SOGI_VQ_LOSS_F)
+        {
+            pll->fll_unlock_count++;
+            if(pll->fll_unlock_count >= unlock_hold_samples)
+            {
+                pll->fll_unlock_count   = 0U;
+                pll->fll_lock_count     = 0U;
+                pll->locked             = 0U;
+                pll->stage              = 1U;
+                pll->fll_gamma          = SOGI_FLL_GAMMA_F;
+                pll->omega_dot_filtered = 1.0f;
+                SogiPll_ResetPi(&pll->pi);
+            }
+            pll->locked = 0U;
+        }
+        else
+        {
+            pll->fll_unlock_count = 0U;
+            pll->locked = (fabsf(pll->vq_error) < SOGI_LOCK_THRESHOLD_F) ? 1U : 0U;
+        }
+    }
 }
 
 /* ============================================================================
@@ -126,7 +475,7 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
     p->iw_pi.kp = kp_i;  p->iw_pi.ki = ki_i;
     p->iw_pi.out_min = -1.0f; p->iw_pi.out_max = 1.0f;
 
-    /* ADALINE harmonic compensators (3,5,7,9,11,13).
+    /* ADALINE harmonic compensator slots (active: 3,5,7,11,13).
      * μ is frequency-independent — no retuning needed when Fsw changes.
      * Lower orders get higher learning rates (they carry more energy).      */
     uint16_t orders[HARM_NUM_ORDERS] = {3U, 5U, 7U, 9U, 11U, 13U};
@@ -141,13 +490,37 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
         p->harm_w[i].order = orders[i];  p->harm_w[i].mu = mu_vals[i];
         p->harm_w[i].W_sin = 0.0f;       p->harm_w[i].W_cos = 0.0f;
     }
-    p->harm_enable = 0x3FU;   /* Enable all 6 orders (bits 0-5)              */
+    p->harm_enable = HARM_ENABLE_MASK_DEFAULT;
+
+    p->vff_gain            = 0.0f;
+    p->harm_gain           = 1.0f;
+    p->invc_gain           = 0.0f;
+    p->share_delta_gain    = 0.0f;
+    p->line_drop_gain      = 0.0f;
+    p->bypass_vtrack_V     = 0.0f;
+    p->retransfer_v_diff_V = 15.0f;
+    p->sync_phase_rad      = 0.0f;
+    p->sync_lock_rad       = 0.05f;
+    p->retransfer_ovlp_ms  = 20U;
+    p->transfer_delay_ms   = 50U;
+    p->async_xfer_delay_ms = 0U;
 
     /* Bypass sync PI: output is a frequency correction ΔHz (added to nominal) */
     p->sync_pi.kp     = 0.5f;
     p->sync_pi.ki     = 0.05f;
     p->sync_pi.out_min = -2.0f;   /* Maximum −2 Hz pull */
     p->sync_pi.out_max =  2.0f;   /* Maximum +2 Hz push */
+
+    p->gv_pos_id_pi.kp = kp_v;
+    p->gv_pos_id_pi.ki = ki_v;
+    p->gv_pos_id_pi.out_min = -1.0f;
+    p->gv_pos_id_pi.out_max =  1.0f;
+    p->gv_pos_iq_pi = p->gv_pos_id_pi;
+    p->gv_neg_id_pi = p->gv_pos_id_pi;
+    p->gv_neg_iq_pi = p->gv_pos_id_pi;
+
+    SogiPll_Init(&p->bypass_pll, TWO_PI_F * GRID_FREQ_NOM_HZ, p->Ts);
+    p->bypass_freq_hz = GRID_FREQ_NOM_HZ;
 }
 
 /* ============================================================================
@@ -180,6 +553,18 @@ void Inverter_Step(InverterCtrl_t *p)
     p->vinv_V.a   = g_adc_shadow.vinv_u_V;
     p->vinv_V.b   = g_adc_shadow.vinv_v_V;
     p->vinv_V.c   = g_adc_shadow.vinv_w_V;
+
+    /* Continuous bypass PLL:
+     * Matches UPS_Inv SOGI-PLL behaviour by tracking bypass when available
+     * and free-running at nominal frequency when islanded. */
+    SogiPll_Update(&p->bypass_pll,
+                   g_adc_shadow.vbypass_r_V,
+                   g_adc_shadow.vbypass_y_V,
+                   g_adc_shadow.vbypass_b_V,
+                   p->Ts);
+    p->bypass_angle   = p->bypass_pll.theta;
+    p->bypass_freq_hz = p->bypass_pll.freq_hz;
+    p->vout_freq_hz   = p->bypass_freq_hz;
 
     /* -------------------------------------------------------------------
      * Step 1b: Exponential decaying-peak tracking for voltage protection.
@@ -215,41 +600,77 @@ void Inverter_Step(InverterCtrl_t *p)
      * vout_ref_V = A × sin(θ − 2π/3)
      * vout_ref_W = A × sin(θ + 2π/3)
      * ------------------------------------------------------------------ */
-    p->vout_angle += TWO_PI_F * p->vout_freq_hz * p->Ts;
-    if(p->vout_angle > TWO_PI_F) { p->vout_angle -= TWO_PI_F; }
+    p->vout_angle = p->bypass_angle + p->sync_phase_rad;
+    if(p->vout_angle >= TWO_PI_F) { p->vout_angle -= TWO_PI_F; }
+    if(p->vout_angle < 0.0f)      { p->vout_angle += TWO_PI_F; }
+    p->vout_sin = sinf(p->vout_angle);
+    p->vout_cos = cosf(p->vout_angle);
 
-    p->vout_ref_V.a = p->vout_ref_amp_V * sinf(p->vout_angle);
-    p->vout_ref_V.b = p->vout_ref_amp_V * sinf(p->vout_angle - 2.0f*PI_F/3.0f);
-    p->vout_ref_V.c = p->vout_ref_amp_V * sinf(p->vout_angle + 2.0f*PI_F/3.0f);
+    {
+        float ref_amp = p->vout_ref_amp_V + p->bypass_vtrack_V;
+        if(ref_amp < 0.0f) { ref_amp = 0.0f; }
+        p->vout_ref_V.a = ref_amp * sinf(p->vout_angle);
+        p->vout_ref_V.b = ref_amp * sinf(p->vout_angle - 2.0f*PI_F/3.0f);
+        p->vout_ref_V.c = ref_amp * sinf(p->vout_angle + 2.0f*PI_F/3.0f);
+
+        ABC_To_DQ_Pos(&p->vout_V, p->vout_sin, p->vout_cos, &p->vout_dq_pos_V);
+        ABC_To_DQ_Neg(&p->vout_V, p->vout_sin, p->vout_cos, &p->vout_dq_neg_V);
+        ABC_To_DQ_Pos(&p->vinv_V, p->vout_sin, p->vout_cos, &p->vinv_dq_pos_V);
+        ABC_To_DQ_Neg(&p->vinv_V, p->vout_sin, p->vout_cos, &p->vinv_dq_neg_V);
+        ABC_To_DQ_Pos(&p->iout_A, p->vout_sin, p->vout_cos, &p->iout_dq_pos_A);
+        ABC_To_DQ_Neg(&p->iout_A, p->vout_sin, p->vout_cos, &p->iout_dq_neg_A);
+
+        p->filt_vinv_pos_d += 0.02f * (p->vinv_dq_pos_V.d - p->filt_vinv_pos_d);
+        p->filt_vinv_pos_q += 0.02f * (p->vinv_dq_pos_V.q - p->filt_vinv_pos_q);
+        p->filt_vinv_neg_d += 0.02f * (p->vinv_dq_neg_V.d - p->filt_vinv_neg_d);
+        p->filt_vinv_neg_q += 0.02f * (p->vinv_dq_neg_V.q - p->filt_vinv_neg_q);
+        p->filt_iout_pos_d += 0.1f * (p->iout_dq_pos_A.d - p->filt_iout_pos_d);
+        p->filt_iout_pos_q += 0.1f * (p->iout_dq_pos_A.q - p->filt_iout_pos_q);
+        p->filt_iout_neg_d += 0.1f * (p->iout_dq_neg_A.d - p->filt_iout_neg_d);
+        p->filt_iout_neg_q += 0.1f * (p->iout_dq_neg_A.q - p->filt_iout_neg_q);
+    }
+    /* UPS_Inv-style positive/negative sequence dq voltage control */
+    {
+        float ref_amp = p->vout_ref_amp_V + p->bypass_vtrack_V;
+        if(ref_amp < 1.0f) { ref_amp = 1.0f; }
+        float ref_norm = (p->vout_ref_amp_V > 1.0f) ? (ref_amp / p->vout_ref_amp_V) : 0.0f;
+        Vec3ph_t mod_abc;
+
+        p->vcmd_pos_dq.d = PI_Step(&p->gv_pos_id_pi, ref_amp - p->filt_vinv_pos_d);
+        p->vcmd_pos_dq.q = PI_Step(&p->gv_pos_iq_pi, 0.0f - p->filt_vinv_pos_q);
+        p->vcmd_neg_dq.d = PI_Step(&p->gv_neg_id_pi, 0.0f - p->filt_vinv_neg_d);
+        p->vcmd_neg_dq.q = PI_Step(&p->gv_neg_iq_pi, 0.0f - p->filt_vinv_neg_q);
+
+        p->vcmd_pos_dq.d += (p->line_drop_gain * p->filt_iout_pos_d) + (p->vff_gain * ref_norm);
+        p->vcmd_pos_dq.q += (p->line_drop_gain * p->filt_iout_pos_q);
+
+        DQ_PosNeg_To_ABC(&p->vcmd_pos_dq, &p->vcmd_neg_dq, p->vout_sin, p->vout_cos, &mod_abc);
+        p->mod_u = mod_abc.a - (p->invc_gain * p->ibridge_A.a) - (p->share_delta_gain * p->delta_i_A.a);
+        p->mod_v = mod_abc.b - (p->invc_gain * p->ibridge_A.b) - (p->share_delta_gain * p->delta_i_A.b);
+        p->mod_w = mod_abc.c - (p->invc_gain * p->ibridge_A.c) - (p->share_delta_gain * p->delta_i_A.c);
+    }
 
     /* -------------------------------------------------------------------
-     * Step 3: Voltage outer loop – per phase (unbalanced load support)
-     * Output: current reference for inner loop
+     * Step 6: ADALINE harmonic compensation on top of the base modulation.
+     * harm_enable is a per-harmonic bitmask; run the adaptive stage when
+     * any supported harmonic slot is enabled.
      * ------------------------------------------------------------------ */
-    p->iu_ref_A = PI_Step(&p->vu_pi, p->vout_ref_V.a - p->vout_V.a);
-    p->iv_ref_A = PI_Step(&p->vv_pi, p->vout_ref_V.b - p->vout_V.b);
-    p->iw_ref_A = PI_Step(&p->vw_pi, p->vout_ref_V.c - p->vout_V.c);
+    if((p->harm_enable & HARM_ENABLE_MASK_DEFAULT) != 0U)
+    {
+        Inverter_AdaptiveStep(p);
+    }
 
     /* -------------------------------------------------------------------
-     * Step 4: Current inner loop – per phase using delta-current feedback
-     * delta_i = inverter filter inductor current (most accurate for inner loop)
-     * ------------------------------------------------------------------ */
-    float mod_u = PI_Step(&p->iu_pi, p->iu_ref_A - p->delta_i_A.a);
-    float mod_v = PI_Step(&p->iv_pi, p->iv_ref_A - p->delta_i_A.b);
-    float mod_w = PI_Step(&p->iw_pi, p->iw_ref_A - p->delta_i_A.c);
-
-    /* -------------------------------------------------------------------
-     * Step 5: Harmonic compensation added on top of fundamental modulation
-     * (Inverter_HarmStep handles this; modulation is accumulated)
-     * ------------------------------------------------------------------ */
-    p->mod_u = mod_u;
-    p->mod_v = mod_v;
-    p->mod_w = mod_w;
-
-    /* -------------------------------------------------------------------
-     * Step 6: 3-level NPC PWM update (EPWM8-13)
+     * Step 7: 3-level NPC PWM update (EPWM8-13)
      * ------------------------------------------------------------------ */
     uint16_t period = EPWM_getTimeBasePeriod(EPWM8_BASE);
+
+    if(p->mod_u >  1.0f) p->mod_u =  1.0f;
+    if(p->mod_u < -1.0f) p->mod_u = -1.0f;
+    if(p->mod_v >  1.0f) p->mod_v =  1.0f;
+    if(p->mod_v < -1.0f) p->mod_v = -1.0f;
+    if(p->mod_w >  1.0f) p->mod_w =  1.0f;
+    if(p->mod_w < -1.0f) p->mod_w = -1.0f;
 
     /* U phase: EPWM8 (T1/T3), EPWM9 (T2/T4) */
     if(p->mod_u >= 0.0f)
@@ -293,8 +714,7 @@ void Inverter_Step(InverterCtrl_t *p)
 }
 
 /* ============================================================================
- * Inverter_AdaptiveStep()  –  ADALINE harmonic compensation, called after
- * Inverter_Step() within the same 2×Fsw ISR.
+ * Inverter_AdaptiveStep()  –  ADALINE harmonic compensation.
  *
  * Each ADALINE estimator extracts its harmonic component from the voltage
  * error and generates a compensation signal added to the modulation index.
@@ -303,10 +723,10 @@ void Inverter_Step(InverterCtrl_t *p)
  * ========================================================================== */
 void Inverter_AdaptiveStep(InverterCtrl_t *p)
 {
-    /* Voltage errors — same as outer loop (harmonic content is in error)    */
-    float eu = p->vout_ref_V.a - p->vout_V.a;
-    float ev = p->vout_ref_V.b - p->vout_V.b;
-    float ew = p->vout_ref_V.c - p->vout_V.c;
+    /* Use inverter phase voltage error like UPS_Inv harmonic path. */
+    float eu = p->vinv_V.a;
+    float ev = p->vinv_V.b;
+    float ew = p->vinv_V.c;
 
     /* Phase angles for V and W (U phase = vout_angle)                      */
     float theta_u = p->vout_angle;
@@ -314,21 +734,42 @@ void Inverter_AdaptiveStep(InverterCtrl_t *p)
     float theta_w = p->vout_angle + (2.0f * PI_F / 3.0f);
 
     float harm_u = 0.0f, harm_v = 0.0f, harm_w = 0.0f;
-    uint32_t i;
-    for(i = 0U; i < HARM_NUM_ORDERS; i++)
+
+    if(p->harm_enable & HARM_BIT_3)
     {
-        if(p->harm_enable & (1U << i))
-        {
-            Adaline_Step1(&p->harm_u[i], theta_u, eu, &harm_u);
-            Adaline_Step1(&p->harm_v[i], theta_v, ev, &harm_v);
-            Adaline_Step1(&p->harm_w[i], theta_w, ew, &harm_w);
-        }
+        Adaline_Step1(&p->harm_u[0], theta_u, eu, &harm_u);
+        Adaline_Step1(&p->harm_v[0], theta_v, ev, &harm_v);
+        Adaline_Step1(&p->harm_w[0], theta_w, ew, &harm_w);
+    }
+    if(p->harm_enable & HARM_BIT_5)
+    {
+        Adaline_Step1(&p->harm_u[1], theta_u, eu, &harm_u);
+        Adaline_Step1(&p->harm_v[1], theta_v, ev, &harm_v);
+        Adaline_Step1(&p->harm_w[1], theta_w, ew, &harm_w);
+    }
+    if(p->harm_enable & HARM_BIT_7)
+    {
+        Adaline_Step1(&p->harm_u[2], theta_u, eu, &harm_u);
+        Adaline_Step1(&p->harm_v[2], theta_v, ev, &harm_v);
+        Adaline_Step1(&p->harm_w[2], theta_w, ew, &harm_w);
+    }
+    if(p->harm_enable & HARM_BIT_11)
+    {
+        Adaline_Step1(&p->harm_u[4], theta_u, eu, &harm_u);
+        Adaline_Step1(&p->harm_v[4], theta_v, ev, &harm_v);
+        Adaline_Step1(&p->harm_w[4], theta_w, ew, &harm_w);
+    }
+    if(p->harm_enable & HARM_BIT_13)
+    {
+        Adaline_Step1(&p->harm_u[5], theta_u, eu, &harm_u);
+        Adaline_Step1(&p->harm_v[5], theta_v, ev, &harm_v);
+        Adaline_Step1(&p->harm_w[5], theta_w, ew, &harm_w);
     }
 
     /* Add harmonic correction to modulation and clamp                      */
-    float mod_u = p->mod_u + harm_u;
-    float mod_v = p->mod_v + harm_v;
-    float mod_w = p->mod_w + harm_w;
+    float mod_u = p->mod_u + (p->harm_gain * harm_u);
+    float mod_v = p->mod_v + (p->harm_gain * harm_v);
+    float mod_w = p->mod_w + (p->harm_gain * harm_w);
     if(mod_u >  1.0f) mod_u =  1.0f;
     if(mod_u < -1.0f) mod_u = -1.0f;
     if(mod_v >  1.0f) mod_v =  1.0f;
@@ -361,6 +802,8 @@ void Inverter_Disable(InverterCtrl_t *p)
     p->iu_pi.integrator = 0.0f;
     p->iv_pi.integrator = 0.0f;
     p->iw_pi.integrator = 0.0f;
+    p->sync_pi.integrator = 0.0f;
+    SogiPll_Init(&p->bypass_pll, TWO_PI_F * GRID_FREQ_NOM_HZ, p->Ts);
 }
 
 void Inverter_RequestBypassSync(InverterCtrl_t *p)
@@ -391,7 +834,6 @@ void Inverter_RequestBypassSync(InverterCtrl_t *p)
  * At default 16 kHz: 800 ticks × 62.5 µs = 50 ms. */
 #define SYNC_LOCK_TICKS   800U
 #define SYNC_LOCK_RAD     0.05f    /* ≈ 3° phase window */
-#define INV_SQRT3_F       0.57735027f
 
 static uint16_t s_sync_lock_count = 0U;
 
@@ -399,37 +841,22 @@ void Inverter_BypassSyncStep(InverterCtrl_t *p)
 {
     if(!p->bypass_sync_req) { return; }
 
-    /* Step 1: Clarke transform on bypass voltages */
-    float alpha = g_adc_shadow.vbypass_r_V
-                - 0.5f * g_adc_shadow.vbypass_y_V
-                - 0.5f * g_adc_shadow.vbypass_b_V;
-    float beta  = INV_SQRT3_F * (g_adc_shadow.vbypass_y_V
-                                 - g_adc_shadow.vbypass_b_V);
-    alpha *= (2.0f / 3.0f);
-    beta  *= (2.0f / 3.0f);
-
-    /* Step 2: Instantaneous bypass angle */
-    float bypass_angle_inst = atan2f(beta, alpha);
-
-    /* Step 3: Phase error between inverter output and bypass (wrapped ±π) */
-    float e = p->vout_angle - bypass_angle_inst;
+    /* In UPS_Inv the modulation angle is already driven from the tracking PLL,
+     * so sync state is mainly a lock qualification plus residual phase error. */
+    float target_angle = p->bypass_angle + p->sync_phase_rad;
+    if(target_angle >= TWO_PI_F) { target_angle -= TWO_PI_F; }
+    if(target_angle < 0.0f)      { target_angle += TWO_PI_F; }
+    float e = p->vout_angle - target_angle;
     if(e >  PI_F) { e -= TWO_PI_F; }
     if(e < -PI_F) { e += TWO_PI_F; }
     p->sync_error_rad = e;
 
-    /* Step 4: Frequency correction PI — output in Hz added to nominal */
-    float delta_f = PI_Step(&p->sync_pi, -e);   /* Negate: reduce error */
-    p->vout_freq_hz = GRID_FREQ_NOM_HZ + delta_f;
-
     /* Step 5: Lock detection */
-    if(fabsf(e) < SYNC_LOCK_RAD)
+    if(p->bypass_pll.locked && fabsf(e) < p->sync_lock_rad)
     {
         s_sync_lock_count++;
         if(s_sync_lock_count >= SYNC_LOCK_TICKS)
         {
-            /* Locked: freeze PI, restore nominal frequency, flag sync done */
-            p->vout_freq_hz    = GRID_FREQ_NOM_HZ;
-            p->sync_pi.integrator = 0.0f;
             p->bypass_synced   = 1U;
             s_sync_lock_count  = 0U;
         }
@@ -447,9 +874,9 @@ void Inverter_BypassSyncStep(InverterCtrl_t *p)
  * and configuration fields.  Only applies a value if it is in a plausible
  * non-zero range so that an uninitialised CPU2 payload does not corrupt gains.
  *
- * IPC field → controller mapping (abc-frame natural frame controller):
- *   op_v_pos_iq_kp/ki/out_max/out_min → vu/vv/vw_pi (voltage outer loop)
- *   op_v_pos_id_kp/ki/out_max/out_min → iu/iv/iw_pi (current inner loop)
+ * IPC field → controller mapping:
+ *   op_v_pos_iq_kp/ki/out_max/out_min → positive-sequence q-axis voltage loop
+ *   op_v_pos_id_kp/ki/out_max/out_min → positive-sequence d-axis voltage loop
  *   inv_voltage_ref_V (RMS)           → vout_ref_amp_V (peak = V × √2)
  *   inv_sync_freq_diff_hz             → sync_pi out_max / out_min
  *   inv_harm_enable                   → harm_enable bitfield
@@ -458,40 +885,82 @@ void Inverter_ApplyParams(InverterCtrl_t *p, const volatile Cpu2ToCpu1_t *par)
 {
     float kp, ki, out_max, out_min;
 
-    /* --- Voltage outer loop (op_v_pos_iq → vu/vv/vw_pi) ----------------- */
+    /* --- Positive-sequence q-axis voltage loop -------------------------- */
     kp      = par->op_v_pos_iq_kp;
     ki      = par->op_v_pos_iq_ki;
     out_max = par->op_v_pos_iq_out_max;
     out_min = par->op_v_pos_iq_out_min;
     if(kp > 0.0f && ki >= 0.0f && out_max > 0.0f)
     {
-        p->vu_pi.kp = kp;  p->vu_pi.ki = ki;
-        p->vu_pi.out_max = out_max;  p->vu_pi.out_min = out_min;
-        p->vv_pi.kp = kp;  p->vv_pi.ki = ki;
-        p->vv_pi.out_max = out_max;  p->vv_pi.out_min = out_min;
-        p->vw_pi.kp = kp;  p->vw_pi.ki = ki;
-        p->vw_pi.out_max = out_max;  p->vw_pi.out_min = out_min;
+        p->gv_pos_iq_pi.kp = kp;  p->gv_pos_iq_pi.ki = ki;
+        p->gv_pos_iq_pi.out_max = out_max;  p->gv_pos_iq_pi.out_min = out_min;
     }
 
-    /* --- Current inner loop (op_v_pos_id → iu/iv/iw_pi) ----------------- */
+    /* --- Positive-sequence d-axis voltage loop -------------------------- */
     kp      = par->op_v_pos_id_kp;
     ki      = par->op_v_pos_id_ki;
     out_max = par->op_v_pos_id_out_max;
     out_min = par->op_v_pos_id_out_min;
     if(kp > 0.0f && ki >= 0.0f && out_max > 0.0f)
     {
-        p->iu_pi.kp = kp;  p->iu_pi.ki = ki;
-        p->iu_pi.out_max = out_max;  p->iu_pi.out_min = out_min;
-        p->iv_pi.kp = kp;  p->iv_pi.ki = ki;
-        p->iv_pi.out_max = out_max;  p->iv_pi.out_min = out_min;
-        p->iw_pi.kp = kp;  p->iw_pi.ki = ki;
-        p->iw_pi.out_max = out_max;  p->iw_pi.out_min = out_min;
+        p->gv_pos_id_pi.kp = kp;  p->gv_pos_id_pi.ki = ki;
+        p->gv_pos_id_pi.out_max = out_max;  p->gv_pos_id_pi.out_min = out_min;
+    }
+
+    kp      = par->op_v_neg_iq_kp;
+    ki      = par->op_v_neg_iq_ki;
+    out_max = par->op_v_neg_iq_out_max;
+    out_min = par->op_v_neg_iq_out_min;
+    if(kp > 0.0f && ki >= 0.0f && out_max > 0.0f)
+    {
+        p->gv_neg_iq_pi.kp = kp;  p->gv_neg_iq_pi.ki = ki;
+        p->gv_neg_iq_pi.out_max = out_max;  p->gv_neg_iq_pi.out_min = out_min;
+    }
+
+    kp      = par->op_v_neg_id_kp;
+    ki      = par->op_v_neg_id_ki;
+    out_max = par->op_v_neg_id_out_max;
+    out_min = par->op_v_neg_id_out_min;
+    if(kp > 0.0f && ki >= 0.0f && out_max > 0.0f)
+    {
+        p->gv_neg_id_pi.kp = kp;  p->gv_neg_id_pi.ki = ki;
+        p->gv_neg_id_pi.out_max = out_max;  p->gv_neg_id_pi.out_min = out_min;
     }
 
     /* --- Output voltage reference (RMS → peak) --------------------------- */
     if(par->inv_voltage_ref_V > 0.0f)
     {
         p->vout_ref_amp_V = par->inv_voltage_ref_V * 1.41421356f;
+    }
+
+    if(par->inv_g_vff >= 0.0f)         { p->vff_gain = par->inv_g_vff; }
+    if(par->inv_g_hc >= 0.0f)          { p->harm_gain = par->inv_g_hc; }
+    if(par->inv_g_delta_i >= 0.0f)     { p->share_delta_gain = par->inv_g_delta_i; }
+    if(par->inv_g_invc >= 0.0f)        { p->invc_gain = par->inv_g_invc; }
+    if(par->inv_line_drop_comp >= 0.0f){ p->line_drop_gain = par->inv_line_drop_comp; }
+    if(par->inv_retransfer_v_diff_V > 0.0f)
+    {
+        p->retransfer_v_diff_V = par->inv_retransfer_v_diff_V;
+    }
+    if(par->inv_sync_phase_deg > -360.0f && par->inv_sync_phase_deg < 360.0f)
+    {
+        p->sync_phase_rad = par->inv_sync_phase_deg * (PI_F / 180.0f);
+    }
+    if(par->inv_sync_lock_range_deg > 0.0f)
+    {
+        p->sync_lock_rad = par->inv_sync_lock_range_deg * (PI_F / 180.0f);
+    }
+    if(par->inv_retransfer_ovlp_ms > 0U)
+    {
+        p->retransfer_ovlp_ms = par->inv_retransfer_ovlp_ms;
+    }
+    if(par->inv_transfer_delay_ms > 0U)
+    {
+        p->transfer_delay_ms = par->inv_transfer_delay_ms;
+    }
+    if(par->inv_async_xfer_delay_ms > 0U)
+    {
+        p->async_xfer_delay_ms = par->inv_async_xfer_delay_ms;
     }
 
     /* --- Bypass sync PI frequency correction limits ---------------------- */
@@ -501,6 +970,6 @@ void Inverter_ApplyParams(InverterCtrl_t *p, const volatile Cpu2ToCpu1_t *par)
         p->sync_pi.out_min = -par->inv_sync_freq_diff_hz;
     }
 
-    /* --- Harmonic compensation enable bitfield --------------------------- */
-    p->harm_enable = par->inv_harm_enable;
+    /* --- Harmonic compensation per-harmonic enable bitfield -------------- */
+    p->harm_enable = par->inv_harm_enable & HARM_ENABLE_MASK_DEFAULT;
 }

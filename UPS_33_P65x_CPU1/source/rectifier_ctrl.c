@@ -12,7 +12,7 @@
  *   Current inner loop (dq): (id_ref, iq_ref=0) → voltage cmd (vd_cmd, vq_cmd)
  *   Inverse Park → αβ → inverse Clarke → 3-phase mod indices → PWM
  *   ADALINE harmonic compensation: per-phase abc current reference adjustment
- *     to reduce input current THD for orders 3,5,7,9,11,13.
+ *     to reduce input current THD for orders 3,5,7,11,13.
  *
  * Called from ISR_EPWM1 at Fsw (every 2nd 2×Fsw ISR call, via divider).
  * DC bus outer loop (Rectifier_VdcStep) also runs at Fsw in ISR_EPWM1.
@@ -92,6 +92,37 @@ static inline float PI_Step(PICtrl_t *pi, float error)
     return out;
 }
 
+static void ABC_To_DQ_Pos_Rect(const Vec3ph_t *abc, float sin_t, float cos_t, VecDQ_t *dq)
+{
+    float alpha = (2.0f * abc->a - abc->b - abc->c) / 3.0f;
+    float beta  = (abc->b - abc->c) * 0.57735027f;
+    dq->d = alpha * cos_t + beta * sin_t;
+    dq->q = -alpha * sin_t + beta * cos_t;
+}
+
+static void ABC_To_DQ_Neg_Rect(const Vec3ph_t *abc, float sin_t, float cos_t, VecDQ_t *dq)
+{
+    float alpha = (2.0f * abc->a - abc->b - abc->c) / 3.0f;
+    float beta  = (abc->b - abc->c) * 0.57735027f;
+    dq->d = alpha * cos_t - beta * sin_t;
+    dq->q = alpha * sin_t + beta * cos_t;
+}
+
+static void DQ_PosNeg_To_ABC_Rect(const VecDQ_t *pos, const VecDQ_t *neg,
+                                  float sin_t, float cos_t, Vec3ph_t *abc)
+{
+    float alpha_p = pos->d * cos_t - pos->q * sin_t;
+    float beta_p  = pos->d * sin_t + pos->q * cos_t;
+    float alpha_n = neg->d * cos_t + neg->q * sin_t;
+    float beta_n  = -neg->d * sin_t + neg->q * cos_t;
+    float alpha = alpha_p + alpha_n;
+    float beta  = beta_p + beta_n;
+
+    abc->a = alpha;
+    abc->b = -0.5f * alpha + 0.8660254f * beta;
+    abc->c = -0.5f * alpha - 0.8660254f * beta;
+}
+
 /* ============================================================================
  * Rectifier_Init()
  * ========================================================================== */
@@ -146,6 +177,8 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     p->iq_pi.ki      = 0.02f;
     p->iq_pi.out_min = -1.0f;
     p->iq_pi.out_max =  1.0f;
+    p->id_neg_pi = p->id_pi;
+    p->iq_neg_pi = p->iq_pi;
 
     /* SPLL PI: tuned for ~5 Hz phase-lock bandwidth                         */
     p->spll_pi.kp     = 100.0f;
@@ -154,7 +187,7 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     p->spll_pi.out_max = TWO_PI_F * 55.0f;   /* ω at 55 Hz                  */
     p->spll_omega      = TWO_PI_F * GRID_FREQ_NOM_HZ;
 
-    /* ADALINE harmonic current compensators — per-phase for unbalanced grids */
+    /* ADALINE harmonic current compensator slots — active: 3,5,7,11,13. */
     uint16_t orders[HARM_NUM_ORDERS] = {3U, 5U, 7U, 9U, 11U, 13U};
     float    mu_vals[HARM_NUM_ORDERS] = {0.25f, 0.2f, 0.15f, 0.1f, 0.08f, 0.06f};
     uint32_t i;
@@ -167,7 +200,7 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
         p->harm_b[i].order = orders[i];  p->harm_b[i].mu = mu_vals[i];
         p->harm_b[i].W_sin = 0.0f;       p->harm_b[i].W_cos = 0.0f;
     }
-    p->harm_enable = 0x3FU;  /* Enable all 6 orders (bits 0-5)               */
+    p->harm_enable = HARM_ENABLE_MASK_DEFAULT;
 }
 
 /* ============================================================================
@@ -203,8 +236,7 @@ void Rectifier_Step(RectifierCtrl_t *p)
     p->spll_sin = sinf(p->spll_angle);
     p->spll_cos = cosf(p->spll_angle);
 
-    p->vin_dq_V.d =  p->vin_ab_V.alpha * p->spll_cos + p->vin_ab_V.beta * p->spll_sin;
-    p->vin_dq_V.q = -p->vin_ab_V.alpha * p->spll_sin + p->vin_ab_V.beta * p->spll_cos;
+    ABC_To_DQ_Pos_Rect(&p->vin_V, p->spll_sin, p->spll_cos, &p->vin_dq_V);
 
     /* SPLL error = vq (drive to zero) */
     float spll_error = p->vin_dq_V.q;
@@ -250,11 +282,14 @@ void Rectifier_Step(RectifierCtrl_t *p)
     p->iin_ab_A.alpha = (2.0f/3.0f)*(p->iin_A.a - 0.5f*p->iin_A.b - 0.5f*p->iin_A.c);
     p->iin_ab_A.beta  = (2.0f/3.0f)*(inv_sqrt3*(p->iin_A.b - p->iin_A.c))*1.7320508f;
 
-    p->iin_dq_A.d =  p->iin_ab_A.alpha * p->spll_cos + p->iin_ab_A.beta * p->spll_sin;
-    p->iin_dq_A.q = -p->iin_ab_A.alpha * p->spll_sin + p->iin_ab_A.beta * p->spll_cos;
+    ABC_To_DQ_Pos_Rect(&p->iin_A, p->spll_sin, p->spll_cos, &p->iin_dq_A);
+    ABC_To_DQ_Neg_Rect(&p->iin_A, p->spll_sin, p->spll_cos, &p->iin_dq_neg_A);
+    ABC_To_DQ_Neg_Rect(&p->vin_V, p->spll_sin, p->spll_cos, &p->vin_dq_neg_V);
 
     p->iin_filt_d += 0.1f * (p->iin_dq_A.d - p->iin_filt_d);
     p->iin_filt_q += 0.1f * (p->iin_dq_A.q - p->iin_filt_q);
+    p->iin_neg_filt_d += 0.01f * (p->iin_dq_neg_A.d - p->iin_neg_filt_d);
+    p->iin_neg_filt_q += 0.01f * (p->iin_dq_neg_A.q - p->iin_neg_filt_q);
 
     /* -------------------------------------------------------------------
      * Step 5: Inner current loop (dq)
@@ -280,11 +315,13 @@ void Rectifier_Step(RectifierCtrl_t *p)
         }
     }
 
+    p->id_neg_ref_A = 0.0f;
+    p->iq_neg_ref_A = 0.0f;
+
     float id_err = p->id_ref_A - p->iin_filt_d;
     float iq_err = p->iq_ref_A - p->iin_filt_q;
-
-    p->mod_dq.d = (p->ctrl_gain * PI_Step(&p->id_pi, id_err)) + p->ff_vd_V;
-    p->mod_dq.q = (p->ctrl_gain * PI_Step(&p->iq_pi, iq_err)) + p->ff_vq_V;
+    float id_neg_err = p->id_neg_ref_A - p->iin_neg_filt_d;
+    float iq_neg_err = p->iq_neg_ref_A - p->iin_neg_filt_q;
 
     /* Feed-forward voltage (grid voltage in dq, normalised to Vdc/2)        */
     if(p->vdc_meas_V > 50.0f)
@@ -297,25 +334,21 @@ void Rectifier_Step(RectifierCtrl_t *p)
         p->ff_vd_V = 0.0f;
         p->ff_vq_V = 0.0f;
     }
+
+    p->mod_dq.d = (p->ctrl_gain * PI_Step(&p->id_pi, id_err)) + p->ff_vd_V;
+    p->mod_dq.q = (p->ctrl_gain * PI_Step(&p->iq_pi, iq_err)) + p->ff_vq_V;
+    p->mod_neg_dq.d = p->ctrl_gain * PI_Step(&p->id_neg_pi, id_neg_err);
+    p->mod_neg_dq.q = p->ctrl_gain * PI_Step(&p->iq_neg_pi, iq_neg_err);
     p->active_power_kW = 0.0015f *
         ((p->vin_dq_V.d * p->iin_filt_d) + (p->vin_dq_V.q * p->iin_filt_q));
 
     /* -------------------------------------------------------------------
      * Step 6: Inverse Park → αβ modulation
      * ------------------------------------------------------------------ */
-    p->mod_ab.alpha = p->mod_dq.d * p->spll_cos - p->mod_dq.q * p->spll_sin;
-    p->mod_ab.beta  = p->mod_dq.d * p->spll_sin + p->mod_dq.q * p->spll_cos;
-
-    /* -------------------------------------------------------------------
-     * Step 7: Inverse Clarke → 3-phase modulation indices
-     * Active damping: inject −ginvc × ibridge per phase to damp LCL resonance.
-     * ginvc is negative (RECT_DAMPING_GAIN = −0.003), so the sign effectively
-     * adds a term opposing bridge current oscillation.
-     * Applied before clamping so the clamp still guards PWM limits.
-     * ------------------------------------------------------------------ */
-    p->mod_r = p->mod_ab.alpha;
-    p->mod_y = -0.5f * p->mod_ab.alpha + 0.8660254f * p->mod_ab.beta;
-    p->mod_b = -0.5f * p->mod_ab.alpha - 0.8660254f * p->mod_ab.beta;
+    DQ_PosNeg_To_ABC_Rect(&p->mod_dq, &p->mod_neg_dq, p->spll_sin, p->spll_cos, &p->mod_3ph);
+    p->mod_r = p->mod_3ph.a;
+    p->mod_y = p->mod_3ph.b;
+    p->mod_b = p->mod_3ph.c;
 
     p->mod_r += p->ginvc * p->ibridge_A.a;
     p->mod_y += p->ginvc * p->ibridge_A.b;
@@ -392,7 +425,7 @@ void Rectifier_Step(RectifierCtrl_t *p)
  * ========================================================================== */
 void Rectifier_AdaptiveStep(RectifierCtrl_t *p)
 {
-    if(!p->harm_enable) { return; }
+    if((p->harm_enable & HARM_ENABLE_MASK_DEFAULT) == 0U) { return; }
 
     /* Current tracking errors in abc frame (id/iq error mapped back to abc) */
     /* Use bridge current − reference (in abc) as the harmonic error signal. */
@@ -543,7 +576,7 @@ void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
     if(par->input_ov_V > 0.0f)             { p->input_ov_V = par->input_ov_V; }
     if(par->input_freq_min_hz > 0.0f)      { p->input_freq_min_hz = par->input_freq_min_hz; }
     if(par->input_freq_max_hz > 0.0f)      { p->input_freq_max_hz = par->input_freq_max_hz; }
-    p->harm_enable = par->rect_harm_enable;
+    p->harm_enable = par->rect_harm_enable & HARM_ENABLE_MASK_DEFAULT;
 
     if(par->ip_i_pos_id_kp > 0.0f) { p->id_pi.kp = par->ip_i_pos_id_kp; }
     if(par->ip_i_pos_id_ki > 0.0f) { p->id_pi.ki = par->ip_i_pos_id_ki; }
@@ -558,6 +591,20 @@ void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
     {
         p->iq_pi.out_min = par->ip_i_pos_iq_out_min;
         p->iq_pi.out_max = par->ip_i_pos_iq_out_max;
+    }
+    if(par->ip_i_neg_id_kp > 0.0f) { p->id_neg_pi.kp = par->ip_i_neg_id_kp; }
+    if(par->ip_i_neg_id_ki > 0.0f) { p->id_neg_pi.ki = par->ip_i_neg_id_ki; }
+    if(par->ip_i_neg_id_out_min || par->ip_i_neg_id_out_max)
+    {
+        p->id_neg_pi.out_min = par->ip_i_neg_id_out_min;
+        p->id_neg_pi.out_max = par->ip_i_neg_id_out_max;
+    }
+    if(par->ip_i_neg_iq_kp > 0.0f) { p->iq_neg_pi.kp = par->ip_i_neg_iq_kp; }
+    if(par->ip_i_neg_iq_ki > 0.0f) { p->iq_neg_pi.ki = par->ip_i_neg_iq_ki; }
+    if(par->ip_i_neg_iq_out_min || par->ip_i_neg_iq_out_max)
+    {
+        p->iq_neg_pi.out_min = par->ip_i_neg_iq_out_min;
+        p->iq_neg_pi.out_max = par->ip_i_neg_iq_out_max;
     }
     if(par->dc_v_kp > 0.0f) { p->vdc_pi.kp = par->dc_v_kp; }
     if(par->dc_v_ki > 0.0f) { p->vdc_pi.ki = par->dc_v_ki; }

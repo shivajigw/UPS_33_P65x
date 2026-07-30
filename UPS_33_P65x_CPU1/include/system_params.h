@@ -321,10 +321,23 @@ typedef enum
 #define HARM_COMP_ORDER_3       1        /* Enable 3rd harmonic compensation  */
 #define HARM_COMP_ORDER_5       1        /* Enable 5th                        */
 #define HARM_COMP_ORDER_7       1        /* Enable 7th                        */
-#define HARM_COMP_ORDER_9       1        /* Enable 9th                        */
+#define HARM_COMP_ORDER_9       0        /* 9th not used in active compensation */
 #define HARM_COMP_ORDER_11      1        /* Enable 11th                       */
 #define HARM_COMP_ORDER_13      1        /* Enable 13th                       */
 #define HARM_NUM_ORDERS         6U       /* Total compensated orders          */
+#define HARM_BIT_3              (1U << 0)
+#define HARM_BIT_5              (1U << 1)
+#define HARM_BIT_7              (1U << 2)
+#define HARM_BIT_9              (1U << 3)
+#define HARM_BIT_11             (1U << 4)
+#define HARM_BIT_13             (1U << 5)
+#define HARM_ENABLE_MASK_DEFAULT \
+    ((HARM_COMP_ORDER_3  ? HARM_BIT_3  : 0U) | \
+     (HARM_COMP_ORDER_5  ? HARM_BIT_5  : 0U) | \
+     (HARM_COMP_ORDER_7  ? HARM_BIT_7  : 0U) | \
+     (HARM_COMP_ORDER_9  ? HARM_BIT_9  : 0U) | \
+     (HARM_COMP_ORDER_11 ? HARM_BIT_11 : 0U) | \
+     (HARM_COMP_ORDER_13 ? HARM_BIT_13 : 0U))
 
 /*============================================================================
  * IPC WATCHDOG

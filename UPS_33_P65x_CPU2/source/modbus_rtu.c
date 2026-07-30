@@ -156,9 +156,9 @@ static void MB_UpdateInputRegs(void)
     m->vbatt          = (uint16_t)(g_meter.vbatt_V * 10.0f);
     m->ibatt          = (uint16_t)((int16_t)(g_meter.ibatt_A * 10.0f));
     m->batt_soc_pct   = (uint16_t)(g_meter.batt_soc_pct * 10.0f);
-    m->pout_total_kW  = (uint16_t)(g_meter.pout_total_kW * 100.0f);
+    m->pout_total_kW  = (int16_t)(g_meter.pout_total_kW * 100.0f);
     m->sout_total_kVA = (uint16_t)(g_meter.sout_total_kVA * 100.0f);
-    m->pout_pf        = (uint16_t)(g_meter.pout_pf * 1000.0f);
+    m->pout_pf        = (int16_t)(g_meter.pout_pf * 1000.0f);
     m->pout_load_pct  = (uint16_t)(g_meter.pout_load_pct * 10.0f);
     m->grid_freq_hz   = (uint16_t)(g_meter.grid_freq_hz * 100.0f);
     m->temp_max       = (uint16_t)(g_meter.temp_max_c * 10.0f);
@@ -180,11 +180,11 @@ static void MB_UpdateInputRegs(void)
     m->iin_r_rms      = (uint16_t)(g_meter.iin_r_rms_A * 10.0f);
     m->iin_y_rms      = (uint16_t)(g_meter.iin_y_rms_A * 10.0f);
     m->iin_b_rms      = (uint16_t)(g_meter.iin_b_rms_A * 10.0f);
-    m->pout_u_kW      = (uint16_t)((int16_t)(g_meter.pout_u_kW * 100.0f));
-    m->pout_v_kW      = (uint16_t)((int16_t)(g_meter.pout_v_kW * 100.0f));
-    m->pout_w_kW      = (uint16_t)((int16_t)(g_meter.pout_w_kW * 100.0f));
+    m->pout_u_kW      = (int16_t)(g_meter.pout_u_kW * 100.0f);
+    m->pout_v_kW      = (int16_t)(g_meter.pout_v_kW * 100.0f);
+    m->pout_w_kW      = (int16_t)(g_meter.pout_w_kW * 100.0f);
     m->qout_total_kVAR = (uint16_t)(g_meter.qout_total_kVAR * 100.0f);
-    m->pin_total_kW   = (uint16_t)(g_meter.pin_total_kW * 100.0f);
+    m->pin_total_kW   = (int16_t)(g_meter.pin_total_kW * 100.0f);
     m->efficiency_pct = (uint16_t)(g_meter.efficiency_pct * 10.0f);
     m->output_freq_hz = (uint16_t)(g_meter.output_freq_hz * 100.0f);
     m->bypass_freq_hz = (uint16_t)(g_meter.bypass_freq_hz * 100.0f);

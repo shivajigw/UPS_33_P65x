@@ -24,12 +24,65 @@
  *===========================================================================*/
 typedef struct
 {
-    uint16_t order;             /* Harmonic order (3, 5, 7, 9, 11, 13)        */
+    uint16_t order;             /* Harmonic order slot (3, 5, 7, 9, 11, 13)   */
     float    mu;                /* Learning rate (dimensionless, 0 < μ < 1)   */
     float    W_sin;             /* Adaptive weight — sin(h×θ) component        */
     float    W_cos;             /* Adaptive weight — cos(h×θ) component        */
     float    y_h;               /* Estimated harmonic output (compensation)    */
 } AdalineHarm_t;
+
+typedef struct
+{
+    float x1;
+    float x2;
+    float v_bp;
+    float v_qp;
+} SogiState_t;
+
+typedef struct
+{
+    SogiState_t sogi_a;
+    SogiState_t sogi_b;
+    SogiState_t sogi_c;
+
+    float v_alpha_pos;
+    float v_beta_pos;
+    float v_alpha_neg;
+    float v_beta_neg;
+    float v_neg_ratio;
+
+    float theta;
+    float omega;
+    float omega_filtered;
+    float freq_hz;
+    float vd_pos;
+    float vq_pos;
+    float vq_error;
+
+    float fll_ef;
+    float fll_gamma;
+    float omega_prev;
+    float omega_dot_filtered;
+    float vnorm_sq_filtered;
+
+    float grid_freq_prev;
+    float rocof_hz_s;
+    uint16_t grid_valid;
+    uint16_t locked;
+
+    uint16_t stage;
+    uint16_t fll_lock_count;
+    uint16_t fll_unlock_count;
+
+    uint16_t islanded;
+    uint16_t re_entry_slew;
+    float theta_internal;
+    float omega_internal;
+    float omega_nom;
+    float slew_rate;
+
+    PICtrl_t pi;
+} SogiPll_t;
 
 /*============================================================================
  * RECTIFIER CONTROLLER
@@ -54,6 +107,8 @@ typedef struct
     VecAlBe_t iin_ab_A;         /* Clarke-transformed input current           */
     VecDQ_t   vin_dq_V;         /* Park-transformed input voltage             */
     VecDQ_t   iin_dq_A;         /* Park-transformed input current             */
+    VecDQ_t   vin_dq_neg_V;     /* Negative-sequence input voltage            */
+    VecDQ_t   iin_dq_neg_A;     /* Negative-sequence input current            */
     VecDQ_t   iin_dq_ref_A;     /* Current reference from voltage loop        */
 
     /* --- DC Bus voltage outer loop --------------------------------------- */
@@ -73,11 +128,17 @@ typedef struct
     /* --- Inner current loop (dq-axis) ------------------------------------ */
     PICtrl_t id_pi;             /* d-axis current PI (active power)           */
     PICtrl_t iq_pi;             /* q-axis current PI (reactive power)         */
+    PICtrl_t id_neg_pi;         /* negative-sequence d-axis PI                */
+    PICtrl_t iq_neg_pi;         /* negative-sequence q-axis PI                */
     float   id_ref_A;           /* d-axis current reference (A) from VdcStep  */
     float   iq_ref_A;           /* q-axis current reference (A, 0=unity PF)   */
+    float   id_neg_ref_A;       /* negative-sequence d-axis current ref       */
+    float   iq_neg_ref_A;       /* negative-sequence q-axis current ref       */
     float   id_walkin_limit_A;  /* Walk-in ramp limit (A), increases to max   */
     float   iin_filt_d;         /* EMAVG-filtered d-axis current (A)          */
     float   iin_filt_q;         /* EMAVG-filtered q-axis current (A)          */
+    float   iin_neg_filt_d;     /* EMAVG-filtered negative d current (A)      */
+    float   iin_neg_filt_q;     /* EMAVG-filtered negative q current (A)      */
 
     /* --- Active damping (LCL filter) ------------------------------------- */
     /* Bridge current feedback added to per-phase modulation to damp LCL     */
@@ -86,6 +147,7 @@ typedef struct
 
     /* --- Modulation (output to PWM module) -------------------------------- */
     VecDQ_t  mod_dq;            /* Modulation in dq frame                     */
+    VecDQ_t  mod_neg_dq;        /* Negative-sequence modulation               */
     VecAlBe_t mod_ab;           /* Modulation after inverse Park              */
     Vec3ph_t  mod_3ph;          /* Per-phase modulation index (−1..+1)        */
     float    mod_r;             /* Modulation index R phase                   */
@@ -168,7 +230,8 @@ typedef struct
 /*============================================================================
  * INVERTER CONTROLLER
  * 3-phase 4-wire, 3-level NPC, cascaded voltage (outer) + current (inner).
- * 100% unbalanced load capability; harmonic compensation (3rd–13th).
+ * 100% unbalanced load capability; harmonic compensation with active
+ * 3rd, 5th, 7th, 11th and 13th orders.
  * Sync to bypass for static transfer.
  *===========================================================================*/
 
@@ -178,8 +241,22 @@ typedef struct
     Vec3ph_t  vout_V;           /* Total output voltages U/V/W post-filter (V)*/
     Vec3ph_t  iout_A;           /* Output currents U/V/W (A)                  */
     Vec3ph_t  vinv_V;           /* Inverter mid-point voltages U/V/W (V)      */
-    Vec3ph_t  delta_i_A;        /* Filter inductor delta-currents U/V/W (A)   */
+    Vec3ph_t  delta_i_A;        /* Parallel-module current sharing error (A)  */
     Vec3ph_t  ibridge_A;        /* Inverter bridge currents U/V/W (A)         */
+    VecDQ_t   vout_dq_pos_V;    /* Output voltage positive-sequence dq        */
+    VecDQ_t   vout_dq_neg_V;    /* Output voltage negative-sequence dq        */
+    VecDQ_t   vinv_dq_pos_V;    /* Inverter phase voltage positive dq         */
+    VecDQ_t   vinv_dq_neg_V;    /* Inverter phase voltage negative dq         */
+    VecDQ_t   iout_dq_pos_A;    /* Output current positive dq                 */
+    VecDQ_t   iout_dq_neg_A;    /* Output current negative dq                 */
+    float     filt_vinv_pos_d;
+    float     filt_vinv_pos_q;
+    float     filt_vinv_neg_d;
+    float     filt_vinv_neg_q;
+    float     filt_iout_pos_d;
+    float     filt_iout_pos_q;
+    float     filt_iout_neg_d;
+    float     filt_iout_neg_q;
 
     /* --- References ------------------------------------------------------- */
     Vec3ph_t  vout_ref_V;       /* Output voltage reference (V peak, sinusoidal)*/
@@ -193,6 +270,12 @@ typedef struct
     PICtrl_t  vu_pi;            /* U-phase voltage PI                         */
     PICtrl_t  vv_pi;            /* V-phase voltage PI                         */
     PICtrl_t  vw_pi;            /* W-phase voltage PI                         */
+    PICtrl_t  gv_pos_id_pi;     /* UPS_Inv positive-sequence d-axis voltage   */
+    PICtrl_t  gv_pos_iq_pi;     /* UPS_Inv positive-sequence q-axis voltage   */
+    PICtrl_t  gv_neg_id_pi;     /* UPS_Inv negative-sequence d-axis voltage   */
+    PICtrl_t  gv_neg_iq_pi;     /* UPS_Inv negative-sequence q-axis voltage   */
+    VecDQ_t   vcmd_pos_dq;      /* Positive-sequence command                  */
+    VecDQ_t   vcmd_neg_dq;      /* Negative-sequence command                  */
 
     /* --- Current inner loop (per-phase) ---------------------------------- */
     PICtrl_t  iu_pi;            /* U-phase current PI                         */
@@ -202,11 +285,26 @@ typedef struct
     float     iv_ref_A;
     float     iw_ref_A;
 
-    /* --- ADALINE harmonic compensation (3rd,5th,7th,9th,11th,13th) ------- */
+    /* --- ADALINE harmonic compensation slots (active: 3rd,5th,7th,11th,13th) */
     AdalineHarm_t harm_u[HARM_NUM_ORDERS]; /* U-phase ADALINE estimators     */
     AdalineHarm_t harm_v[HARM_NUM_ORDERS]; /* V-phase ADALINE estimators     */
     AdalineHarm_t harm_w[HARM_NUM_ORDERS]; /* W-phase ADALINE estimators     */
-    uint16_t   harm_enable;     /* Bitfield: bit N enables order (3,5,7,9,11,13)*/
+    uint16_t   harm_enable;     /* Bitfield slots map to 3,5,7,9,11,13         */
+
+    /* --- Legacy gain trims / bypass tracking ---------------------------- */
+    float      vff_gain;        /* UPS_Inv feed-forward trim                  */
+    float      harm_gain;       /* Harmonic compensation trim                 */
+    float      invc_gain;       /* Bridge-current damping / injector gain     */
+    float      share_delta_gain;/* Parallel-module current sharing trim       */
+    float      line_drop_gain;  /* Output voltage drop compensation gain      */
+    float      bypass_vtrack_V; /* Amplitude trim during bypass tracking      */
+    float      retransfer_v_diff_V; /* RMS/peak match window for transfer     */
+    float      sync_phase_rad;  /* Desired phase offset to bypass             */
+    float      sync_lock_rad;   /* Phase lock band for bypass sync            */
+    uint16_t   retransfer_ovlp_ms; /* Retransfer overlap delay               */
+    uint16_t   transfer_delay_ms;  /* Minimum sync hold before transfer      */
+    uint16_t   async_xfer_delay_ms;/* Reserved async transfer delay          */
+    uint16_t   _gain_pad;
 
     /* --- Sample period (set at runtime from PWM period register) ---------- */
     float      Ts;              /* 1/(2×Fsw) — updated each ISR call (s)      */
@@ -215,6 +313,7 @@ typedef struct
     float     bypass_angle;     /* Bypass voltage angle (from SPLL on bypass) */
     float     bypass_freq_hz;   /* Bypass frequency (Hz)                      */
     float     sync_error_rad;   /* Phase error: vout_angle − bypass_angle     */
+    SogiPll_t bypass_pll;       /* Continuous bypass SOGI PLL + island mode   */
     PICtrl_t  sync_pi;          /* Sync phase-lock PI (adjusts vout_freq)     */
     uint16_t  bypass_sync_req;  /* 1 = sync to bypass requested               */
     uint16_t  bypass_synced;    /* 1 = phase locked to bypass                 */
@@ -339,6 +438,22 @@ typedef enum
     STSW_STATE_FAULT     = 4
 } StswState_t;
 
+typedef enum
+{
+    BYPASS_STATE_IDLE = 0,
+    BYPASS_STATE_TRANSFER_TRACK = 1,
+    BYPASS_STATE_HELD = 2,
+    BYPASS_STATE_RETRANSFER_TRACK = 3,
+    BYPASS_STATE_RETRANSFER_OVERLAP = 4
+} BypassState_t;
+
+typedef enum
+{
+    BYPASS_HOLD_NONE = 0,
+    BYPASS_HOLD_OVERLOAD = 1,
+    BYPASS_HOLD_FORCE = 2
+} BypassHoldReason_t;
+
 typedef struct
 {
     StswState_t state;
@@ -346,7 +461,15 @@ typedef struct
     float       sync_error_rad; /* Phase error at transfer instant (rad)      */
     uint16_t    transfer_ok;    /* 1 = last transfer was within window        */
     uint16_t    gpio_cmd;       /* GPIO48 command state                       */
-    uint16_t    _pad[2];
+    uint16_t    output_cmd;     /* GPIO34 inverter output contactor command   */
+    uint16_t    bypass_cmd;     /* GPIO17 bypass STSW command                 */
+    BypassState_t bypass_state; /* UPS_Inv-style transfer/retransfer machine  */
+    BypassHoldReason_t hold_reason;
+    uint16_t    bypass_held;
+    uint16_t    track_enable;
+    uint16_t    transfer_count_ms;
+    uint16_t    retransfer_count_ms;
+    uint16_t    overlap_ms;
 } StaticSwitchCtrl_t;
 
 /*============================================================================
