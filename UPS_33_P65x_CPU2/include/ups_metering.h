@@ -7,6 +7,7 @@
 #define UPS_METERING_H
 
 #include <stdint.h>
+#include "rtc_ds1390.h"
 
 /*============================================================================
  * METERING DATA
@@ -32,6 +33,11 @@ typedef struct
     float   vbypass_y_rms_V;
     float   vbypass_b_rms_V;
 
+    /* --- Inverter voltages (RMS, V) ------------------------------------- */
+    float   vinv_u_rms_V;
+    float   vinv_v_rms_V;
+    float   vinv_w_rms_V;
+
     /* --- Output currents (RMS, A) ---------------------------------------- */
     float   iout_u_rms_A;
     float   iout_v_rms_A;
@@ -42,6 +48,17 @@ typedef struct
     float   iin_r_rms_A;
     float   iin_y_rms_A;
     float   iin_b_rms_A;
+
+    /* --- Bypass and bridge currents (RMS, A) ----------------------------- */
+    float   ibypass_r_rms_A;
+    float   ibypass_y_rms_A;
+    float   ibypass_b_rms_A;
+    float   ibridge_inv_u_rms_A;
+    float   ibridge_inv_v_rms_A;
+    float   ibridge_inv_w_rms_A;
+    float   ibridge_rect_r_rms_A;
+    float   ibridge_rect_y_rms_A;
+    float   ibridge_rect_b_rms_A;
 
     /* --- DC bus ---------------------------------------------------------- */
     float   vdc_total_V;        /* DC bus total (V)                          */
@@ -90,9 +107,21 @@ typedef struct
     float   acc_vbypass_r;
     float   acc_vbypass_y;
     float   acc_vbypass_b;
+    float   acc_vinv_u;
+    float   acc_vinv_v;
+    float   acc_vinv_w;
     float   acc_iin_r;
     float   acc_iin_y;
     float   acc_iin_b;
+    float   acc_ibypass_r;
+    float   acc_ibypass_y;
+    float   acc_ibypass_b;
+    float   acc_ibridge_inv_u;
+    float   acc_ibridge_inv_v;
+    float   acc_ibridge_inv_w;
+    float   acc_ibridge_rect_r;
+    float   acc_ibridge_rect_y;
+    float   acc_ibridge_rect_b;
     float   acc_pout_u;         /* Running sum of v×i for active power       */
     float   acc_pout_v;
     float   acc_pout_w;
@@ -101,7 +130,19 @@ typedef struct
     float   acc_pin_b;
     uint16_t acc_count;         /* Samples accumulated in current cycle      */
     uint16_t acc_cycle_samples; /* Target samples per cycle (e.g. 20 @ 1kHz)*/
-    uint16_t _pad[2];
+    uint16_t rms_step;          /* 0=idle, 1–6: deferred sqrtf phase        */
+    uint16_t _pad;
+
+    /* --- Mean-square snapshots for deferred sqrtf (set at cycle end) ------ */
+    float    ms_vout_u,    ms_vout_v,    ms_vout_w;
+    float    ms_iout_u,    ms_iout_v,    ms_iout_w;
+    float    ms_vin_r,     ms_vin_y,     ms_vin_b;
+    float    ms_vbypass_r, ms_vbypass_y, ms_vbypass_b;
+    float    ms_vinv_u,    ms_vinv_v,    ms_vinv_w;
+    float    ms_iin_r,     ms_iin_y,     ms_iin_b;
+    float    ms_ibypass_r, ms_ibypass_y, ms_ibypass_b;
+    float    ms_ibridge_inv_u,  ms_ibridge_inv_v,  ms_ibridge_inv_w;
+    float    ms_ibridge_rect_r, ms_ibridge_rect_y, ms_ibridge_rect_b;
 } MeteringData_t;
 
 /*============================================================================
@@ -133,24 +174,12 @@ extern const char * const SEQ_STATE_NAMES[SEQ_NUM_STATES];
  * One entry per fault event; stored in FRAM ring buffer.
  *===========================================================================*/
 
-/** RTC timestamp (BCD from RTC chip, decoded here) */
-typedef struct
-{
-    uint16_t year;      /* e.g. 2026                                          */
-    uint8_t  month;     /* 1–12                                               */
-    uint8_t  day;       /* 1–31                                               */
-    uint8_t  hour;      /* 0–23                                               */
-    uint8_t  minute;    /* 0–59                                               */
-    uint8_t  second;    /* 0–59                                               */
-    uint8_t  _pad;
-    uint32_t ms_tick;   /* Millisecond tick counter (CPU2 1ms task counter)   */
-} RtcTimestamp_t;
-
 /** Single fault log entry */
 typedef struct
 {
-    RtcTimestamp_t  timestamp;
+    RtcTimestamp_t timestamp;
     uint32_t        cpu1_fault_flags;   /* CPU1 fault flags at time of trip   */
+    uint32_t        cpu1_fault_flags_ext; /* CPU1 extended fault flags (CPU1_FAULT2_*) */
     uint32_t        cpu2_fault_flags;   /* CPU2 protection fault flags        */
     SequencerState_t seq_state;         /* Sequencer state at fault           */
     float           vout_u_V;           /* Snapshot of key values at fault    */
@@ -198,7 +227,7 @@ typedef struct
     uint16_t fault_triggered;   /* 1 = fault triggered, capturing post-fault  */
     uint16_t post_count;        /* Post-fault samples captured so far         */
     uint16_t capture_done;      /* 1 = full pre+post capture complete         */
-    RtcTimestamp_t fault_time;  /* Timestamp of fault trigger                 */
+    RtcTimestamp_t fault_time;  /* RTC timestamp of fault trigger              */
 } WaveCapture_t;
 
 /*============================================================================

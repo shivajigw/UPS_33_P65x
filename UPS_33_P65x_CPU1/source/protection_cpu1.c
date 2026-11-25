@@ -10,12 +10,12 @@
  *   4. ISR_CPUTIMER0 at 1 ms: DSAT polling, CBC count monitoring
  *
  * DSAT (Desaturation detection):
- *   GPIO45  (pin115): DSAT Rectifier R     – active low (0 = fault)
- *   GPIO133 (pin118): DSAT Rectifier Y
- *   GPIO49  (pin93):  DSAT Rectifier B
- *   GPIO39  (pin86):  DSAT Inverter U
- *   GPIO73  (pin140): DSAT Inverter V
- *   GPIO78  (pin145): DSAT Inverter W
+ *   GPIO45  (pin115): DI - DSAT Rectifier Phase R - active low (0 = fault)
+ *   GPIO133 (pin118): DI - DSAT Rectifier Phase Y
+ *   GPIO49  (pin93):  DI - DSAT Rectifier Phase B
+ *   GPIO39  (pin86):  DI - DSAT Inverter Phase U
+ *   GPIO73  (pin140): DI - DSAT Inverter Phase V
+ *   GPIO78  (pin145): DI - DSAT Inverter Phase W
  *   GPIO80  (pin148): DSAT Buck/Boost
  *   GPIO65  (pin111): DSAT DC Balancer
  *
@@ -32,6 +32,7 @@
 
 /* External fault flag (shared across CPU1 modules) */
 extern volatile uint32_t g_cpu1_fault_flags;
+extern volatile uint32_t g_cpu1_fault_flags_ext;
 extern volatile uint16_t g_cbc_trip_count;
 extern volatile uint16_t g_dc_ov_slow_count;
 
@@ -65,6 +66,8 @@ static ProtState_t s_prot_state = PROT_IDLE;
 static uint16_t s_dc_ov_slow_pos_count = 0U;   /* Positive rail (vdc_pos_V)  */
 static uint16_t s_dc_ov_slow_neg_count = 0U;   /* Negative rail (vdc_neg_V)  */
 static uint16_t s_dc_ov_slow_limit     = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
+static uint16_t s_dc_uv_count          = 0U;
+static uint16_t s_dc_uv_limit          = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
 
 /*============================================================================
  * ADVANCED PROTECTION PARAMETERS
@@ -74,6 +77,7 @@ static uint16_t s_dc_ov_slow_limit     = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
 typedef struct
 {
     /* DC bus thresholds (per capacitor, V) */
+    float    dc_ok_total_V;
     float    dc_ov_percap_V;
     float    dc_uv_percap_V;
     /* Output voltage thresholds (V peak) */
@@ -87,9 +91,17 @@ typedef struct
     float    byp_uv_V;
     float    byp_ov_V;
     float    byp_ok_V;
+    float    byp_freq_min_hz;
+    float    byp_freq_max_hz;
+    uint16_t byp_uv_delay_ms;
+    uint16_t byp_ov_delay_ms;
+    uint16_t byp_freq_delay_ms;
+    uint16_t byp_fail_delay_ms;
+    uint16_t byp_ok_delay_ms;
     /* Temperature thresholds (°C) */
     float    ot_trip_C;
     float    ot_alarm_C;
+    uint16_t ot_trip_delay_ms;
     /* Overload trip times (s) */
     float    ol_110_time_s;
     float    ol_125_time_s;
@@ -98,6 +110,9 @@ typedef struct
     float    rated_current_A;
     /* DSAT disable flags */
     uint16_t dsat_inv_disable;
+    float    dsat_inv_level_V;
+    uint16_t dsat_inv_delay_ms;
+    uint16_t inv_oc_delay_ms;
     uint16_t dsat_rect_disable;
     /* Rectifier-side thresholds */
     float    rect_dc_ov_percap_V;
@@ -105,9 +120,13 @@ typedef struct
     float    rect_ot_alarm_C;
     float    rect_ol_125_time_s;
     float    rect_ol_150_time_s;
+    float    rect_ol_102_time_s;     /* D2: 102–110 % band trip time (default 3600 s) */
     float    rect_rated_current_A;
     float    rect_rev_pwr_thresh_kW;
     uint16_t rect_rev_pwr_trip_ms;
+    /* D6: DC earth fault framework */
+    float    dc_earth_thresh_V;      /* Earth fault threshold (V); 0=disabled */
+    uint16_t dc_earth_enable;        /* 1=monitoring enabled */
 } ProtAdvParams_t;
 
 static ProtAdvParams_t s_adv;   /* Zero-initialised; defaults set in Prot_Init() */
@@ -118,6 +137,11 @@ static uint16_t  s_out_ov_count     = 0U;
 static uint16_t  s_out_ok_count     = 0U;
 static uint16_t  s_out_uv_latched   = 0U;   /* 1 = UV trip condition active    */
 static uint16_t  s_out_ov_latched   = 0U;
+static uint16_t  s_byp_uv_count     = 0U;
+static uint16_t  s_byp_ov_count     = 0U;
+static uint16_t  s_byp_freq_count   = 0U;
+static uint16_t  s_byp_fail_count   = 0U;
+static uint16_t  s_byp_ok_count     = 0U;
 static uint32_t  s_uv_startup_ms    = 0UL;  /* Time since inverter enabled (ms) */
 static uint16_t  s_uv_armed         = 0U;   /* 1 = startup inhibit expired      */
 
@@ -132,9 +156,15 @@ static uint16_t  s_ol_150_count     = 0U;
 static uint16_t  s_rect_ot_trip_count = 0U;
 static uint16_t  s_rect_ol_125_count  = 0U;
 static uint16_t  s_rect_ol_150_count  = 0U;
+static uint16_t  s_rect_ol_102_count  = 0U;  /* D2: 102–110 % band counter */
+static uint32_t  s_dc_earth_count     = 0UL; /* D6: DC earth fault debounce */
 static uint16_t  s_rect_rev_pwr_count = 0U;
 static uint16_t  s_rect_imbal_count   = 0U;
+static uint16_t  s_inv_oc_soft_count  = 0U;
 static uint16_t  s_rect_oc_soft_count = 0U;
+static uint16_t  s_dsat_inv_u_count   = 0U;
+static uint16_t  s_dsat_inv_v_count   = 0U;
+static uint16_t  s_dsat_inv_w_count   = 0U;
 
 /*============================================================================
  * Prot_Init()
@@ -146,10 +176,13 @@ void Prot_Init(void)
     s_dc_ov_slow_pos_count = 0U;
     s_dc_ov_slow_neg_count = 0U;
     s_dc_ov_slow_limit     = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
+    s_dc_uv_count          = 0U;
+    s_dc_uv_limit          = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
 
     /* Load compile-time defaults into advanced params.
      * CPU2 will override these via Prot_UpdateAdvParams() after boot. */
     memset(&s_adv, 0, sizeof(s_adv));
+    s_adv.dc_ok_total_V     = 650.0f;
     s_adv.dc_ov_percap_V    = (float)OVERVOLT_DC_SLOW_V;
     s_adv.dc_uv_percap_V    = (float)UNDERVOLT_DC_V;
     s_adv.out_uv_V          = (float)OUTPUT_UV_TRIP_V;
@@ -161,19 +194,32 @@ void Prot_Init(void)
     s_adv.byp_uv_V          = (float)OUTPUT_UV_TRIP_V;
     s_adv.byp_ov_V          = (float)OUTPUT_OV_TRIP_V;
     s_adv.byp_ok_V          = (float)OUTPUT_UV_TRIP_V + 10.0f;
+    s_adv.byp_freq_min_hz   = 45.0f;
+    s_adv.byp_freq_max_hz   = 55.0f;
+    s_adv.byp_uv_delay_ms   = 100U;
+    s_adv.byp_ov_delay_ms   = 100U;
+    s_adv.byp_freq_delay_ms = 100U;
+    s_adv.byp_fail_delay_ms = 100U;
+    s_adv.byp_ok_delay_ms   = 100U;
     s_adv.ot_trip_C         = (float)OT_IGBT_TRIP_C;
     s_adv.ot_alarm_C        = (float)OT_IGBT_WARN_C;
-    s_adv.ol_110_time_s     = 60.0f;
-    s_adv.ol_125_time_s     = 10.0f;
-    s_adv.ol_150_time_s     =  2.0f;
+    s_adv.ot_trip_delay_ms  = 1000U;
+    /* D2: stepped IDMT — 102 %→1 h, 111 %→10 min, 126 %→1 min */
+    s_adv.ol_110_time_s     = 3600.0f;  /* 102–110 % band: 1 hour     */
+    s_adv.ol_125_time_s     =  600.0f;  /* 111–125 % band: 10 minutes */
+    s_adv.ol_150_time_s     =   60.0f;  /* 126–150 % band: 1 minute   */
     s_adv.rated_current_A   = (float)UPS_RATED_CURRENT_A;
     s_adv.dsat_inv_disable  = 0U;
+    s_adv.dsat_inv_level_V  = 0.0f;
+    s_adv.dsat_inv_delay_ms = 1U;
+    s_adv.inv_oc_delay_ms   = 50U;
     s_adv.dsat_rect_disable = 0U;
     s_adv.rect_dc_ov_percap_V  = (float)OVERVOLT_DC_SLOW_V;
     s_adv.rect_ot_trip_C       = (float)OT_IGBT_TRIP_C;
     s_adv.rect_ot_alarm_C      = (float)OT_IGBT_WARN_C;
-    s_adv.rect_ol_125_time_s   = 10.0f;
-    s_adv.rect_ol_150_time_s   = 2.0f;
+    s_adv.rect_ol_102_time_s   = 3600.0f; /* D2: 102–110 % band: 1 hour     */
+    s_adv.rect_ol_125_time_s   =  600.0f; /* D2: 111–125 % band: 10 minutes */
+    s_adv.rect_ol_150_time_s   =   60.0f; /* D2: 126–150 % band: 1 minute   */
     s_adv.rect_rated_current_A = (float)UPS_RATED_CURRENT_A;
     s_adv.rect_rev_pwr_thresh_kW = 3.3f;
     s_adv.rect_rev_pwr_trip_ms = 500U;
@@ -181,15 +227,23 @@ void Prot_Init(void)
     /* Reset detection counters */
     s_out_uv_count   = 0U;  s_out_ov_count   = 0U;  s_out_ok_count = 0U;
     s_out_uv_latched = 0U;  s_out_ov_latched = 0U;
+    s_byp_uv_count   = 0U;  s_byp_ov_count   = 0U;  s_byp_freq_count = 0U;
+    s_byp_fail_count = 0U;  s_byp_ok_count   = 0U;
     s_uv_startup_ms  = 0UL; s_uv_armed       = 0U;
     s_ot_trip_count  = 0U;  s_ot_stsw_count  = 0U;
     s_ol_110_count   = 0U;  s_ol_125_count   = 0U;  s_ol_150_count = 0U;
     s_rect_ot_trip_count = 0U;
     s_rect_ol_125_count  = 0U;
     s_rect_ol_150_count  = 0U;
+    s_rect_ol_102_count  = 0U;
+    s_dc_earth_count     = 0UL;
     s_rect_rev_pwr_count = 0U;
     s_rect_imbal_count   = 0U;
+    s_inv_oc_soft_count  = 0U;
     s_rect_oc_soft_count = 0U;
+    s_dsat_inv_u_count   = 0U;
+    s_dsat_inv_v_count   = 0U;
+    s_dsat_inv_w_count   = 0U;
 }
 
 /*============================================================================
@@ -197,22 +251,24 @@ void Prot_Init(void)
  * Immediately force all PWM outputs to safe state and latch fault.
  * Called from any ISR or CLA result check.
  *===========================================================================*/
-void Prot_TripAll(uint32_t fault)
+void Prot_TripAll(uint32_t fault, uint32_t fault_ext)
 {
     /* 1. Force all PWM one-shot trip (atomic, runs from RAMD0 ramfunc)      */
     PWM_ForceOST();
 
     /* 2. Assert all block signals (gate driver disable) */
-    GPIO_writePin(66U, 1U);   /* Rect Block   (pin112) */
-    GPIO_writePin(10U, 1U);   /* Inv Block    (pin1)   */
-    GPIO_writePin(38U, 1U);   /* BB Block     (pin85)  */
-    GPIO_writePin(30U, 1U);   /* DCBal Block  (pin79)  */
+    GPIO_writePin(RECT_BLOCK, 1U);   /* Rect Block   (pin112) */
+    GPIO_writePin(INV_BLOCK, 1U);    /* Inv Block    (pin1)   */
+    GPIO_writePin(BB_BLOCK, 1U);     /* BB Block     (pin85)  */
+    GPIO_writePin(DCBAL_BLOCK, 1U);  /* DCBal Block  (pin79)  */
 
     /* 3. Latch fault flags */
-    g_cpu1_fault_flags |= fault;
+    g_cpu1_fault_flags     |= fault;
+    g_cpu1_fault_flags_ext |= fault_ext;
 
     /* 4. Update IPC telemetry fault flags for CPU2 */
-    Cpu1ToCpu2Data.fault_flags = g_cpu1_fault_flags;
+    Cpu1ToCpu2Data.fault_flags     = g_cpu1_fault_flags;
+    Cpu1ToCpu2Data.fault_flags_ext = g_cpu1_fault_flags_ext;
     IPC_setFlagLtoR(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU1_FAULT);
 
     /* 5. Transition to tripped state */
@@ -234,22 +290,42 @@ void Prot_Reset(void)
     /* Clear EPWM one-shot trip flags (does NOT re-enable outputs) */
     PWM_ClearOST();
 
-    /* Clear CMPSS latch flags */
+    /* Clear CMPSS latch flags -- both halves on every bridge-current module
+     * (see adc_setup.c CMPSS_Setup(): all 8 now have an active low
+     * comparator too, not just CMPSS8). */
     CMPSS_clearFilterLatchHigh(CMPSS2_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS2_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS4_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS4_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS5_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS5_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS7_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS7_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS8_BASE);
     CMPSS_clearFilterLatchLow(CMPSS8_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS9_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS9_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS10_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS10_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS11_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS11_BASE);
 
     g_cpu1_fault_flags     = 0UL;
+    g_cpu1_fault_flags_ext = 0UL;
     s_dc_ov_slow_pos_count = 0U;
     s_dc_ov_slow_neg_count = 0U;
+    s_dc_uv_count          = 0U;
     g_cbc_trip_count       = 0U;
+    s_inv_oc_soft_count    = 0U;
     s_rect_oc_soft_count   = 0U;
+    s_byp_uv_count         = 0U;
+    s_byp_ov_count         = 0U;
+    s_byp_freq_count       = 0U;
+    s_byp_fail_count       = 0U;
+    s_byp_ok_count         = 0U;
+    s_dsat_inv_u_count     = 0U;
+    s_dsat_inv_v_count     = 0U;
+    s_dsat_inv_w_count     = 0U;
     s_prot_state           = PROT_ARMED;
 }
 
@@ -261,45 +337,90 @@ void Prot_Reset(void)
  *===========================================================================*/
 void Prot_CheckDsat(void)
 {
+    uint16_t inv_dsat_delay_ms;
+
     if(s_prot_state != PROT_ARMED) { return; }
 
     /* Rectifier DSAT (active low) — skipped if disabled via Modbus */
     if(!s_adv.dsat_rect_disable)
     {
-        if(!GPIO_readPin(45U))  { Prot_TripAll(CPU1_FAULT_DSAT_RECT_R); return; }
-        if(!GPIO_readPin(133U)) { Prot_TripAll(CPU1_FAULT_DSAT_RECT_Y); return; }
-        if(!GPIO_readPin(49U))  { Prot_TripAll(CPU1_FAULT_DSAT_RECT_B); return; }
+        if(!GPIO_readPin(DSAT_RECT_R_PHASE)) { Prot_TripAll(CPU1_FAULT_DSAT_RECT_R, 0UL); return; }
+        if(!GPIO_readPin(DSAT_RECT_Y_PHASE)) { Prot_TripAll(CPU1_FAULT_DSAT_RECT_Y, 0UL); return; }
+        if(!GPIO_readPin(DSAT_RECT_B_PHASE)) { Prot_TripAll(CPU1_FAULT_DSAT_RECT_B, 0UL); return; }
     }
 
     /* Inverter DSAT — skipped if disabled via Modbus */
     if(!s_adv.dsat_inv_disable)
     {
-        if(!GPIO_readPin(39U))  { Prot_TripAll(CPU1_FAULT_DSAT_INV_U); return; }
-        if(!GPIO_readPin(73U))  { Prot_TripAll(CPU1_FAULT_DSAT_INV_V); return; }
-        if(!GPIO_readPin(78U))  { Prot_TripAll(CPU1_FAULT_DSAT_INV_W); return; }
+        inv_dsat_delay_ms = s_adv.dsat_inv_delay_ms;
+        if(inv_dsat_delay_ms == 0U) { inv_dsat_delay_ms = 1U; }
+
+        if(!GPIO_readPin(DI_DSAT_INV_U_PHASE))
+        {
+            if(++s_dsat_inv_u_count >= inv_dsat_delay_ms)
+            {
+                s_dsat_inv_u_count = 0U;
+                Prot_TripAll(CPU1_FAULT_DSAT_INV_U, 0UL);
+                return;
+            }
+        }
+        else { s_dsat_inv_u_count = 0U; }
+
+        if(!GPIO_readPin(DI_DSAT_INV_V_PHASE))
+        {
+            if(++s_dsat_inv_v_count >= inv_dsat_delay_ms)
+            {
+                s_dsat_inv_v_count = 0U;
+                Prot_TripAll(CPU1_FAULT_DSAT_INV_V, 0UL);
+                return;
+            }
+        }
+        else { s_dsat_inv_v_count = 0U; }
+
+        if(!GPIO_readPin(DI_DSAT_INV_W_PHASE))
+        {
+            if(++s_dsat_inv_w_count >= inv_dsat_delay_ms)
+            {
+                s_dsat_inv_w_count = 0U;
+                Prot_TripAll(CPU1_FAULT_DSAT_INV_W, 0UL);
+                return;
+            }
+        }
+        else { s_dsat_inv_w_count = 0U; }
+    }
+    else
+    {
+        s_dsat_inv_u_count = 0U;
+        s_dsat_inv_v_count = 0U;
+        s_dsat_inv_w_count = 0U;
     }
 
     /* Buck/Boost DSAT (no separate disable, always checked) */
-    if(!GPIO_readPin(80U))  { Prot_TripAll(CPU1_FAULT_DSAT_BB); return; }
+    if(!GPIO_readPin(80U))  { Prot_TripAll(CPU1_FAULT_DSAT_BB, 0UL); return; }
 
     /* DC Balancer DSAT */
-    if(!GPIO_readPin(65U))  { Prot_TripAll(CPU1_FAULT_DSAT_DCBAL); return; }
+    if(!GPIO_readPin(65U))  { Prot_TripAll(CPU1_FAULT_DSAT_DCBAL, 0UL); return; }
 }
 
 /*============================================================================
  * Prot_CheckDcOvSlow()
- * Called in ISR_EPWM1 at 2×Fsw.
+ * Called in ISR_EPWM1 every call (2×Fsw double-update or 1×Fsw single-
+ * update -- see PWM_IsSingleUpdateMode()).
  * Per-capacitor slow DC OV (OVERVOLT_DC_SLOW_V = 425 V per cap,
- * OVERVOLT_DC_SLOW_CYCLES ticks at 2×Fsw rate).
+ * OVERVOLT_DC_SLOW_CYCLES ticks at the default Fsw/double-update rate;
+ * Modbus-set delays are converted at the live rate -- Prot_UpdateAdvParams()).
  * Checks vdc_pos_V and vdc_neg_V independently with separate counters.
  * Trips on either capacitor alone — detects bulk OV and rail imbalance.
  * Modbus-settable threshold and delay remain available via CPU2 command.
  *===========================================================================*/
 void Prot_CheckDcOvSlow(void)
 {
+    float dc_ov_limit;
+
+    g_rect.dc_bus_ok = (g_adc_shadow.vdc_total_V >= s_adv.dc_ok_total_V) ? 1U : 0U;
     if(s_prot_state != PROT_ARMED) { return; }
 
-    float dc_ov_limit = g_rect.enabled ? s_adv.rect_dc_ov_percap_V : s_adv.dc_ov_percap_V;
+    dc_ov_limit = g_rect.enabled ? s_adv.rect_dc_ov_percap_V : s_adv.dc_ov_percap_V;
 
     /* --- Positive rail capacitor ----------------------------------------- */
     if(g_adc_shadow.vdc_pos_V > dc_ov_limit)
@@ -308,7 +429,7 @@ void Prot_CheckDcOvSlow(void)
         if(s_dc_ov_slow_pos_count >= s_dc_ov_slow_limit)
         {
             s_dc_ov_slow_pos_count = 0U;
-            Prot_TripAll(CPU1_FAULT_DC_OV_SLOW);
+            Prot_TripAll(CPU1_FAULT_DC_OV_SLOW, 0UL);
             return;
         }
     }
@@ -324,7 +445,7 @@ void Prot_CheckDcOvSlow(void)
         if(s_dc_ov_slow_neg_count >= s_dc_ov_slow_limit)
         {
             s_dc_ov_slow_neg_count = 0U;
-            Prot_TripAll(CPU1_FAULT_DC_OV_SLOW);
+            Prot_TripAll(CPU1_FAULT_DC_OV_SLOW, 0UL);
             return;
         }
     }
@@ -339,14 +460,27 @@ void Prot_CheckDcOvSlow(void)
         if(g_adc_shadow.vdc_pos_V < s_adv.dc_uv_percap_V ||
            g_adc_shadow.vdc_neg_V < s_adv.dc_uv_percap_V)
         {
-            Prot_TripAll(CPU1_FAULT_DC_UV);
+            if(++s_dc_uv_count >= s_dc_uv_limit)
+            {
+                s_dc_uv_count = 0U;
+                Prot_TripAll(CPU1_FAULT_DC_UV, 0UL);
+            }
         }
+        else
+        {
+            s_dc_uv_count = 0U;
+        }
+    }
+    else
+    {
+        s_dc_uv_count = 0U;
     }
 }
 
 /*============================================================================
  * Prot_CheckOcSoft()
- * Called in ISR_EPWM1 at 2×Fsw.
+ * Called in ISR_EPWM1 every call (2×Fsw double-update or 1×Fsw single-
+ * update -- see PWM_IsSingleUpdateMode()).
  * After a CMPSS hardware CBC trip, confirm in software before escalating to
  * a hard latched fault (e.g., if CBC trips excessively → escalate to OST).
  *===========================================================================*/
@@ -354,11 +488,12 @@ void Prot_CheckOcSoft(void)
 {
     /* Check if any CMPSS is currently tripped (DACH latched) */
     uint16_t cmpss_trip = 0U;
+    uint16_t inv_cmpss_trip = 0U;
     uint16_t rect_cmpss_trip = 0U;
 
-    if(CMPSS_getStatus(CMPSS9_BASE)  & CMPSS_STS_HI_FILTOUT) { cmpss_trip = 1U; }
-    if(CMPSS_getStatus(CMPSS7_BASE)  & CMPSS_STS_HI_FILTOUT) { cmpss_trip = 1U; }
-    if(CMPSS_getStatus(CMPSS11_BASE) & CMPSS_STS_HI_FILTOUT) { cmpss_trip = 1U; }
+    if(CMPSS_getStatus(CMPSS9_BASE)  & CMPSS_STS_HI_FILTOUT) { cmpss_trip = 1U; inv_cmpss_trip = 1U; }
+    if(CMPSS_getStatus(CMPSS7_BASE)  & CMPSS_STS_HI_FILTOUT) { cmpss_trip = 1U; inv_cmpss_trip = 1U; }
+    if(CMPSS_getStatus(CMPSS11_BASE) & CMPSS_STS_HI_FILTOUT) { cmpss_trip = 1U; inv_cmpss_trip = 1U; }
     if(CMPSS_getStatus(CMPSS8_BASE)  & CMPSS_STS_HI_FILTOUT) { cmpss_trip = 1U; rect_cmpss_trip = 1U; }
     if(CMPSS_getStatus(CMPSS2_BASE)  & CMPSS_STS_HI_FILTOUT) { cmpss_trip = 1U; rect_cmpss_trip = 1U; }
     if(CMPSS_getStatus(CMPSS10_BASE) & CMPSS_STS_HI_FILTOUT) { cmpss_trip = 1U; rect_cmpss_trip = 1U; }
@@ -371,17 +506,41 @@ void Prot_CheckOcSoft(void)
         /* CBC trip count checked in ISR_CPUTIMER0 (1 ms)                    */
     }
 
+    if(inv_cmpss_trip && (s_adv.inv_oc_delay_ms > 0U))
+    {
+        /* Convert ms to ISR_EPWM1 ticks at the LIVE rate (2×Fsw or 1×Fsw,
+         * see PWM_GetIsrRateHz()) -- this function runs every ISR_EPWM1
+         * call, so the compiled-in SAMP_FREQ_DEFAULT_HZ is only correct at
+         * the default Fsw in double-update mode. */
+        uint32_t inv_oc_limit = (uint32_t)s_adv.inv_oc_delay_ms *
+                                (PWM_GetIsrRateHz() / 1000U);
+        if(inv_oc_limit == 0U) { inv_oc_limit = 1U; }
+
+        s_inv_oc_soft_count++;
+        if((uint32_t)s_inv_oc_soft_count >= inv_oc_limit)
+        {
+            s_inv_oc_soft_count = 0U;
+            Prot_TripAll(CPU1_FAULT_INV_OC, 0UL);
+            return;
+        }
+    }
+    else
+    {
+        s_inv_oc_soft_count = 0U;
+    }
+
     if(rect_cmpss_trip && (g_rect.oc_delay_ms > 0U))
     {
+        /* See the inv_oc_limit comment above -- same live-rate conversion. */
         uint32_t rect_oc_limit = (uint32_t)g_rect.oc_delay_ms *
-                                 ((uint32_t)SAMP_FREQ_DEFAULT_HZ / 1000U);
+                                 (PWM_GetIsrRateHz() / 1000U);
         if(rect_oc_limit == 0U) { rect_oc_limit = 1U; }
 
         s_rect_oc_soft_count++;
         if((uint32_t)s_rect_oc_soft_count >= rect_oc_limit)
         {
             s_rect_oc_soft_count = 0U;
-            Prot_TripAll(CPU1_FAULT_RECT_OC);
+            Prot_TripAll(CPU1_FAULT_RECT_OC, 0UL);
         }
     }
     else
@@ -406,6 +565,7 @@ void Prot_CheckOcSoft(void)
 /* Module-static debounce counters (ms ticks) */
 static uint32_t s_epo_count       = 0UL;
 static uint32_t s_wound_ot_count  = 0UL;
+static uint32_t s_bb_wound_ot_count = 0UL;
 static uint32_t s_fan1_count      = 0UL;
 static uint32_t s_fan2_count      = 0UL;
 
@@ -420,7 +580,7 @@ void Prot_CheckSlowInputs(void)
         if(s_epo_count >= RECT_EPO_DEBOUNCE_MS)
         {
             s_epo_count = 0UL;
-            Prot_TripAll(CPU1_FAULT_EPO);
+            Prot_TripAll(CPU1_FAULT_EPO, 0UL);
             return;
         }
     }
@@ -436,13 +596,33 @@ void Prot_CheckSlowInputs(void)
         if(s_wound_ot_count >= RECT_WOUND_OT_DEBOUNCE_MS)
         {
             s_wound_ot_count = 0UL;
-            Prot_TripAll(CPU1_FAULT_WOUND_OT_RECT);
+            Prot_TripAll(CPU1_FAULT_WOUND_OT_RECT, 0UL);
             return;
         }
     }
     else
     {
         s_wound_ot_count = 0UL;
+    }
+
+    /* --- Buck-boost winding OT: GPIO99 active-low -------------------------
+     * Matches UPS_Rect_P65x's FW1.BB_Wound_Comp_OT check. fault_flags
+     * (32 bits) is full, so this uses the extended fault word instead --
+     * CPU1_FAULT2_WOUND_OT_BB, visible to the HMI via
+     * Cpu1ToCpu2Data.fault_flags_ext / Modbus cpu1_fault_lo2.             */
+    if(!GPIO_readPin(BB_WOUND_OT_GPIO))
+    {
+        s_bb_wound_ot_count++;
+        if(s_bb_wound_ot_count >= RECT_WOUND_OT_DEBOUNCE_MS)
+        {
+            s_bb_wound_ot_count = 0UL;
+            Prot_TripAll(0UL, CPU1_FAULT2_WOUND_OT_BB);
+            return;
+        }
+    }
+    else
+    {
+        s_bb_wound_ot_count = 0UL;
     }
 
     /* --- Fan 1 fail: GPIO40 active-low, 1000 ms debounce ----------------- */
@@ -452,7 +632,7 @@ void Prot_CheckSlowInputs(void)
         if(s_fan1_count >= 1000UL)
         {
             s_fan1_count = 0UL;
-            Prot_TripAll(CPU1_FAULT_FAN_FAIL_1);
+            Prot_TripAll(CPU1_FAULT_FAN_FAIL_1, 0UL);
             return;
         }
     }
@@ -468,7 +648,7 @@ void Prot_CheckSlowInputs(void)
         if(s_fan2_count >= 1000UL)
         {
             s_fan2_count = 0UL;
-            Prot_TripAll(CPU1_FAULT_FAN_FAIL_BB);
+            Prot_TripAll(CPU1_FAULT_FAN_FAIL_BB, 0UL);
             return;
         }
     }
@@ -487,55 +667,82 @@ void Prot_CheckSlowInputs(void)
  *===========================================================================*/
 void Prot_UpdateAdvParams(const volatile Cpu2ToCpu1_t *par)
 {
+    if(par->inv_dc_ok_level_V > 0.0f)
+        s_adv.dc_ok_total_V    = par->inv_dc_ok_level_V;
     if(par->inv_dc_ov_level_V > 0.0f)
         s_adv.dc_ov_percap_V   = par->inv_dc_ov_level_V;
     if(par->inv_dc_uv_level_V > 0.0f)
         s_adv.dc_uv_percap_V   = par->inv_dc_uv_level_V;
 
-    if(par->inv_out_uv_V > 0.0f)  s_adv.out_uv_V        = par->inv_out_uv_V;
-    if(par->inv_out_ov_V > 0.0f)  s_adv.out_ov_V        = par->inv_out_ov_V;
-    if(par->inv_out_ok_V > 0.0f)  s_adv.out_ok_V        = par->inv_out_ok_V;
-    if(par->inv_out_uv_delay_ms)   s_adv.out_uv_delay_ms = par->inv_out_uv_delay_ms;
-    if(par->inv_out_ov_delay_ms)   s_adv.out_ov_delay_ms = par->inv_out_ov_delay_ms;
-    if(par->inv_out_ok_delay_ms)   s_adv.out_ok_delay_ms = par->inv_out_ok_delay_ms;
+    if(par->inv_out_uv_V > 0.0f)        s_adv.out_uv_V        = par->inv_out_uv_V;
+    if(par->inv_out_ov_V > 0.0f)        s_adv.out_ov_V        = par->inv_out_ov_V;
+    if(par->inv_out_ok_V > 0.0f)        s_adv.out_ok_V        = par->inv_out_ok_V;
+    if(par->inv_out_uv_delay_ms)        s_adv.out_uv_delay_ms = par->inv_out_uv_delay_ms;
+    if(par->inv_out_ov_delay_ms)        s_adv.out_ov_delay_ms = par->inv_out_ov_delay_ms;
+    if(par->inv_out_ok_delay_ms)        s_adv.out_ok_delay_ms = par->inv_out_ok_delay_ms;
 
-    if(par->inv_byp_uv_V > 0.0f)  s_adv.byp_uv_V        = par->inv_byp_uv_V;
-    if(par->inv_byp_ov_V > 0.0f)  s_adv.byp_ov_V        = par->inv_byp_ov_V;
-    if(par->inv_byp_ok_V > 0.0f)  s_adv.byp_ok_V        = par->inv_byp_ok_V;
+    if(par->inv_byp_uv_V > 0.0f)        s_adv.byp_uv_V        = par->inv_byp_uv_V;
+    if(par->inv_byp_ov_V > 0.0f)        s_adv.byp_ov_V        = par->inv_byp_ov_V;
+    if(par->inv_byp_ok_V > 0.0f)        s_adv.byp_ok_V        = par->inv_byp_ok_V;
+    if(par->inv_byp_freq_min_hz > 0.0f) s_adv.byp_freq_min_hz = par->inv_byp_freq_min_hz;
+    if(par->inv_byp_freq_max_hz > 0.0f) s_adv.byp_freq_max_hz = par->inv_byp_freq_max_hz;
+    if(par->inv_byp_uv_delay_ms)        s_adv.byp_uv_delay_ms = par->inv_byp_uv_delay_ms;
+    if(par->inv_byp_ov_delay_ms)        s_adv.byp_ov_delay_ms = par->inv_byp_ov_delay_ms;
+    if(par->inv_byp_freq_delay_ms)      s_adv.byp_freq_delay_ms = par->inv_byp_freq_delay_ms;
+    if(par->inv_byp_fail_delay_ms)      s_adv.byp_fail_delay_ms = par->inv_byp_fail_delay_ms;
+    if(par->inv_byp_ok_delay_ms)        s_adv.byp_ok_delay_ms = par->inv_byp_ok_delay_ms;
 
-    if(par->inv_ot_trip_level_C > 0.0f)   s_adv.ot_trip_C  = par->inv_ot_trip_level_C;
-    if(par->inv_ot_alarm_level_C > 0.0f)  s_adv.ot_alarm_C = par->inv_ot_alarm_level_C;
+    if(par->inv_ot_trip_level_C > 0.0f)     s_adv.ot_trip_C  = par->inv_ot_trip_level_C;
+    if(par->inv_ot_alarm_level_C > 0.0f)    s_adv.ot_alarm_C = par->inv_ot_alarm_level_C;
+    if(par->inv_ot_trip_delay_ms > 0U)      s_adv.ot_trip_delay_ms = par->inv_ot_trip_delay_ms;
 
     if(par->inv_overload_110_time_s > 0.0f) s_adv.ol_110_time_s = par->inv_overload_110_time_s;
     if(par->inv_overload_125_time_s > 0.0f) s_adv.ol_125_time_s = par->inv_overload_125_time_s;
     if(par->inv_overload_150_time_s > 0.0f) s_adv.ol_150_time_s = par->inv_overload_150_time_s;
 
-    if(par->inv_rated_current_A > 0.0f) s_adv.rated_current_A = par->inv_rated_current_A;
+    if(par->inv_rated_current_A > 0.0f)     s_adv.rated_current_A = par->inv_rated_current_A;
     if(par->rect_dc_ov_level_V > 0.0f)      s_adv.rect_dc_ov_percap_V  = par->rect_dc_ov_level_V;
     if(par->rect_ot_trip_level_C > 0.0f)    s_adv.rect_ot_trip_C       = par->rect_ot_trip_level_C;
     if(par->rect_ot_alarm_level_C > 0.0f)   s_adv.rect_ot_alarm_C      = par->rect_ot_alarm_level_C;
     if(par->rect_overload_125_time_s > 0.0f) s_adv.rect_ol_125_time_s  = par->rect_overload_125_time_s;
     if(par->rect_overload_150_time_s > 0.0f) s_adv.rect_ol_150_time_s  = par->rect_overload_150_time_s;
+    if(par->rect_overload_102_time_s > 0.0f) s_adv.rect_ol_102_time_s  = par->rect_overload_102_time_s;
     if(par->rect_rated_current_A > 0.0f)    s_adv.rect_rated_current_A = par->rect_rated_current_A;
     if(par->rect_rev_pwr_thresh_kW > 0.0f)  s_adv.rect_rev_pwr_thresh_kW = par->rect_rev_pwr_thresh_kW;
     if(par->rect_rev_pwr_trip_ms > 0U)      s_adv.rect_rev_pwr_trip_ms = par->rect_rev_pwr_trip_ms;
 
     s_adv.dsat_inv_disable  = par->inv_dsat_disable;
+    if(par->inv_dsat_level_V > 0.0f)        s_adv.dsat_inv_level_V = par->inv_dsat_level_V;
+    if(par->inv_dsat_delay_ms > 0U)         s_adv.dsat_inv_delay_ms = par->inv_dsat_delay_ms;
+    if(par->inv_oc_delay_ms > 0U)           s_adv.inv_oc_delay_ms = par->inv_oc_delay_ms;
     s_adv.dsat_rect_disable = par->rect_dsat_disable;
 
-    /* Update slow DC OV cycle limit from ms delay setting */
-    if(par->inv_dc_ov_delay_ms)
+    /* Update slow DC OV cycle limit from ms delay setting.
+     * Convert ms delay to ISR_EPWM1 ticks at the LIVE rate (PWM_GetIsrRateHz(),
+     * 2×Fsw or 1×Fsw) -- Prot_CheckDcOvSlow() runs every ISR_EPWM1 call, so
+     * the compiled-in SAMP_FREQ_DEFAULT_HZ was only correct at the default
+     * Fsw in double-update mode. Fsw itself only changes across a control-
+     * supply reset, so the rate read here stays valid until the next one. */
     {
-        /* Convert ms delay to 2×Fsw ticks (approximate at default Fsw) */
-        s_dc_ov_slow_limit = (uint16_t)(par->inv_dc_ov_delay_ms *
-                              (SAMP_FREQ_DEFAULT_HZ / 1000U));
-        if(s_dc_ov_slow_limit == 0U) { s_dc_ov_slow_limit = 1U; }
-    }
-    if(par->rect_dc_ov_delay_ms)
-    {
-        s_dc_ov_slow_limit = (uint16_t)(par->rect_dc_ov_delay_ms *
-                              (SAMP_FREQ_DEFAULT_HZ / 1000U));
-        if(s_dc_ov_slow_limit == 0U) { s_dc_ov_slow_limit = 1U; }
+        uint32_t isr_rate_hz = PWM_GetIsrRateHz();
+        if(par->inv_dc_ov_delay_ms)
+        {
+            s_dc_ov_slow_limit = (uint16_t)(par->inv_dc_ov_delay_ms *
+                                  (isr_rate_hz / 1000U));
+            if(s_dc_ov_slow_limit == 0U) { s_dc_ov_slow_limit = 1U; }
+        }
+        if(par->inv_dc_uv_delay_ms)
+        {
+            s_dc_uv_limit = (uint16_t)(par->inv_dc_uv_delay_ms *
+                             (isr_rate_hz / 1000U));
+            if(s_dc_uv_limit == 0U) { s_dc_uv_limit = 1U; }
+        }
+        if(par->rect_dc_ov_delay_ms)
+        {
+            s_dc_ov_slow_limit = (uint16_t)(par->rect_dc_ov_delay_ms *
+                                  (isr_rate_hz / 1000U));
+            if(s_dc_ov_slow_limit == 0U) { s_dc_ov_slow_limit = 1U; }
+        }
     }
 }
 
@@ -571,6 +778,12 @@ void Prot_CheckOutputVoltage(void)
         s_out_ov_latched = 0U;
         return;
     }
+    /* test_mode==1: forced bench start -- suppress output UV/OV trips so the
+     * inverter doesn't trip itself off just because its output hasn't
+     * settled during bench power-stage testing (ref UPS_Inv_P65x
+     * TEST_MODE==1's UV_Flag/OK_Flag override). Does not affect test_mode==3
+     * (grid-export mode keeps its own overvoltage protection armed). */
+    if(g_inv.test_mode == 1U) { return; }
 
     /* Advance UV startup inhibit counter (10 s before UV is armed) */
     if(!s_uv_armed)
@@ -594,7 +807,7 @@ void Prot_CheckOutputVoltage(void)
             s_out_ov_latched = 1U;
             stat |= CPU1_STATUS_OUT_OV;
             Cpu1ToCpu2Data.status_flags = stat;
-            Prot_TripAll(CPU1_FAULT_OUT_OV);
+            Prot_TripAll(CPU1_FAULT_OUT_OV, 0UL);
             return;
         }
     }
@@ -615,7 +828,7 @@ void Prot_CheckOutputVoltage(void)
                 s_out_uv_latched = 1U;
                 stat |= CPU1_STATUS_OUT_UV;
                 Cpu1ToCpu2Data.status_flags = stat;
-                Prot_TripAll(CPU1_FAULT_OUT_UV);
+                Prot_TripAll(CPU1_FAULT_OUT_UV, 0UL);
                 return;
             }
         }
@@ -661,27 +874,83 @@ void Prot_CheckOutputVoltage(void)
  *===========================================================================*/
 void Prot_CheckBypassVoltage(void)
 {
-    float pr, py, pb;
+    float pr, py, pb, freq;
     uint32_t stat;
+    uint16_t byp_uv_delay_ms;
+    uint16_t byp_ov_delay_ms;
+    uint16_t byp_freq_delay_ms;
+    uint16_t byp_fail_delay_ms;
+    uint16_t byp_ok_delay_ms;
 
     pr = g_inv.vbyp_peak_r_V;
     py = g_inv.vbyp_peak_y_V;
     pb = g_inv.vbyp_peak_b_V;
+    freq = g_inv.bypass_freq_hz;
+
+    byp_uv_delay_ms = s_adv.byp_uv_delay_ms;
+    byp_ov_delay_ms = s_adv.byp_ov_delay_ms;
+    byp_freq_delay_ms = s_adv.byp_freq_delay_ms;
+    byp_fail_delay_ms = s_adv.byp_fail_delay_ms;
+    byp_ok_delay_ms = s_adv.byp_ok_delay_ms;
+    if(byp_uv_delay_ms == 0U) { byp_uv_delay_ms = 1U; }
+    if(byp_ov_delay_ms == 0U) { byp_ov_delay_ms = 1U; }
+    if(byp_freq_delay_ms == 0U) { byp_freq_delay_ms = 1U; }
+    if(byp_fail_delay_ms == 0U) { byp_fail_delay_ms = 1U; }
+    if(byp_ok_delay_ms == 0U) { byp_ok_delay_ms = 1U; }
 
     stat = Cpu1ToCpu2Data.status_flags;
-    stat &= ~(CPU1_STATUS_BYP_ON | CPU1_STATUS_BYP_UV | CPU1_STATUS_BYP_OV);
+    stat &= ~(CPU1_STATUS_BYP_ON | CPU1_STATUS_BYP_UV |
+              CPU1_STATUS_BYP_OV | CPU1_STATUS_BYP_FREQ |
+              CPU1_STATUS_BYP_FAIL);
+
+    if((pr <= 10.0f) && (py <= 10.0f) && (pb <= 10.0f))
+    {
+        if(++s_byp_fail_count >= byp_fail_delay_ms)
+        {
+            stat |= CPU1_STATUS_BYP_FAIL;
+        }
+    }
+    else { s_byp_fail_count = 0U; }
 
     if(pr > s_adv.byp_ov_V || py > s_adv.byp_ov_V || pb > s_adv.byp_ov_V)
     {
-        stat |= CPU1_STATUS_BYP_OV;
+        if(++s_byp_ov_count >= byp_ov_delay_ms)
+        {
+            stat |= CPU1_STATUS_BYP_OV;
+        }
     }
-    else if(pr < s_adv.byp_uv_V || py < s_adv.byp_uv_V || pb < s_adv.byp_uv_V)
+    else { s_byp_ov_count = 0U; }
+
+    if((pr < s_adv.byp_uv_V) || (py < s_adv.byp_uv_V) || (pb < s_adv.byp_uv_V))
     {
-        stat |= CPU1_STATUS_BYP_UV;
+        if(++s_byp_uv_count >= byp_uv_delay_ms)
+        {
+            stat |= CPU1_STATUS_BYP_UV;
+        }
     }
-    else if(pr >= s_adv.byp_ok_V && py >= s_adv.byp_ok_V && pb >= s_adv.byp_ok_V)
+    else { s_byp_uv_count = 0U; }
+
+    if((freq < s_adv.byp_freq_min_hz) || (freq > s_adv.byp_freq_max_hz))
     {
-        stat |= CPU1_STATUS_BYP_ON;
+        if(++s_byp_freq_count >= byp_freq_delay_ms)
+        {
+            stat |= CPU1_STATUS_BYP_FREQ;
+        }
+    }
+    else { s_byp_freq_count = 0U; }
+
+    if((pr >= s_adv.byp_ok_V) && (py >= s_adv.byp_ok_V) && (pb >= s_adv.byp_ok_V) &&
+       (pr <= s_adv.byp_ov_V) && (py <= s_adv.byp_ov_V) && (pb <= s_adv.byp_ov_V) &&
+       (freq >= s_adv.byp_freq_min_hz) && (freq <= s_adv.byp_freq_max_hz))
+    {
+        if(++s_byp_ok_count >= byp_ok_delay_ms)
+        {
+            stat |= CPU1_STATUS_BYP_ON;
+        }
+    }
+    else
+    {
+        s_byp_ok_count = 0U;
     }
 
     Cpu1ToCpu2Data.status_flags = stat;
@@ -691,9 +960,7 @@ void Prot_CheckRectifier(void)
 {
     uint32_t stat;
     float i_r, i_y, i_b, i_max, i_min, load_pct;
-
     stat = Cpu1ToCpu2Data.status_flags;
-
     if(s_prot_state != PROT_ARMED || !g_rect.enabled)
     {
         s_rect_rev_pwr_count = 0U;
@@ -701,7 +968,6 @@ void Prot_CheckRectifier(void)
         Cpu1ToCpu2Data.status_flags = stat & ~CPU1_STATUS_REV_PWR;
         return;
     }
-
     if((s_adv.rect_rev_pwr_thresh_kW > 0.0f) &&
        (g_rect.active_power_kW < -s_adv.rect_rev_pwr_thresh_kW))
     {
@@ -710,7 +976,7 @@ void Prot_CheckRectifier(void)
         if(s_rect_rev_pwr_count >= s_adv.rect_rev_pwr_trip_ms)
         {
             Cpu1ToCpu2Data.status_flags = stat;
-            Prot_TripAll(CPU1_FAULT_RECT_REV_PWR);
+            Prot_TripAll(CPU1_FAULT_RECT_REV_PWR, 0UL);
             return;
         }
     }
@@ -722,27 +988,24 @@ void Prot_CheckRectifier(void)
             stat &= ~CPU1_STATUS_REV_PWR;
         }
     }
-
     i_r = g_adc_shadow.iin_r_A; if(i_r < 0.0f) { i_r = -i_r; }
     i_y = g_adc_shadow.iin_y_A; if(i_y < 0.0f) { i_y = -i_y; }
     i_b = g_adc_shadow.iin_b_A; if(i_b < 0.0f) { i_b = -i_b; }
     i_max = i_r; i_min = i_r;
     if(i_y > i_max) { i_max = i_y; } if(i_y < i_min) { i_min = i_y; }
     if(i_b > i_max) { i_max = i_b; } if(i_b < i_min) { i_min = i_b; }
-
     load_pct = 0.0f;
     if(s_adv.rect_rated_current_A > 0.0f)
     {
         load_pct = (i_max / s_adv.rect_rated_current_A) * 100.0f;
     }
-
     if((load_pct > 30.0f) && (i_max > 0.0f) && ((i_max - i_min) > (i_max * 0.5f)))
     {
         if(s_rect_imbal_count < 0xFFFFU) { s_rect_imbal_count++; }
         if(s_rect_imbal_count >= 500U)
         {
             Cpu1ToCpu2Data.status_flags = stat;
-            Prot_TripAll(CPU1_FAULT_RECT_CUR_IMBAL);
+            Prot_TripAll(CPU1_FAULT_RECT_CUR_IMBAL, 0UL);
             return;
         }
     }
@@ -750,7 +1013,6 @@ void Prot_CheckRectifier(void)
     {
         s_rect_imbal_count = 0U;
     }
-
     Cpu1ToCpu2Data.status_flags = stat;
 }
 
@@ -771,6 +1033,7 @@ void Prot_CheckOvertemp(void)
 {
     float max_igbt, max_stsw;
     uint32_t stat;
+    uint16_t ot_trip_limit;
 
     if(s_prot_state != PROT_ARMED) { return; }
 
@@ -787,6 +1050,8 @@ void Prot_CheckOvertemp(void)
         max_stsw = g_fan.temp_C[TMUX_STSW_TEMP2];
 
     stat = Cpu1ToCpu2Data.status_flags;
+    ot_trip_limit = (uint16_t)(s_adv.ot_trip_delay_ms / 100U);
+    if(ot_trip_limit == 0U) { ot_trip_limit = 1U; }
 
     /* --- Inverter IGBT OT alarm / trip ------------------------------------ */
     if(max_igbt >= s_adv.ot_alarm_C)
@@ -802,12 +1067,12 @@ void Prot_CheckOvertemp(void)
     if(max_igbt >= s_adv.ot_trip_C)
     {
         s_ot_trip_count++;
-        if(s_ot_trip_count >= 10U)   /* 10 × 100 ms = 1 s confirmation         */
+        if(s_ot_trip_count >= ot_trip_limit)
         {
             s_ot_trip_count = 0U;
             stat |= CPU1_STATUS_INV_OT_ALARM;
             Cpu1ToCpu2Data.status_flags = stat;
-            Prot_TripAll(CPU1_FAULT_INV_OT);
+            Prot_TripAll(CPU1_FAULT_INV_OT, 0UL);
             return;
         }
     }
@@ -830,12 +1095,12 @@ void Prot_CheckOvertemp(void)
     if(max_stsw >= s_adv.ot_trip_C)
     {
         s_ot_stsw_count++;
-        if(s_ot_stsw_count >= 10U)
+        if(s_ot_stsw_count >= ot_trip_limit)
         {
             s_ot_stsw_count = 0U;
             stat |= CPU1_STATUS_STSW_OT_ALARM;
             Cpu1ToCpu2Data.status_flags = stat;
-            Prot_TripAll(CPU1_FAULT_STSW_OT);
+            Prot_TripAll(CPU1_FAULT_STSW_OT, 0UL);
             return;
         }
     }
@@ -852,11 +1117,11 @@ void Prot_CheckOvertemp(void)
  * Called every 100 ms from ISR_CPUTIMER0 (÷100 of 1 ms tick).
  *
  * Calculates % load from peak output phase current vs rated current.
- * Three independent timers implement the IDMT overload characteristic:
- *   110 % → trip after ol_110_time_s  (default 60 s)
- *   125 % → trip after ol_125_time_s  (default 10 s)
- *   150 % → trip after ol_150_time_s  (default  2 s)
- * Each higher level also advances its own timer (they are independent).
+ * Three independent timers implement the stepped IDMT overload characteristic:
+ *   D2:  102 % → trip after ol_110_time_s  (default 3600 s = 1 h)
+ *        111 % → trip after ol_125_time_s  (default  600 s = 10 min)
+ *        126 % → trip after ol_150_time_s  (default   60 s = 1 min)
+ * Each level uses its own independent timer; higher tiers are checked first.
  * Setting CPU1_STATUS_INV_OL_ALARM when any timer > 50% of trip time.
  *===========================================================================*/
 void Prot_CheckOverload(void)
@@ -888,8 +1153,8 @@ void Prot_CheckOverload(void)
 
     stat = Cpu1ToCpu2Data.status_flags;
 
-    /* --- 150 % level ------------------------------------------------------ */
-    if(load_pct >= 150.0f)
+    /* --- D2: 126 % level (1-minute band) ---------------------------------- */
+    if(load_pct >= 126.0f)
     {
         s_ol_150_count++;
         if(s_ol_150_count >= ol_150_limit)
@@ -897,7 +1162,7 @@ void Prot_CheckOverload(void)
             s_ol_150_count = 0U;
             stat |= CPU1_STATUS_INV_OL_ALARM;
             Cpu1ToCpu2Data.status_flags = stat;
-            Prot_TripAll(CPU1_FAULT_INV_OL);
+            Prot_TripAll(CPU1_FAULT_INV_OL, 0UL);
             return;
         }
     }
@@ -906,8 +1171,8 @@ void Prot_CheckOverload(void)
         s_ol_150_count = 0U;
     }
 
-    /* --- 125 % level ------------------------------------------------------ */
-    if(load_pct >= 125.0f)
+    /* --- D2: 111 % level (10-minute band) --------------------------------- */
+    if(load_pct >= 111.0f)
     {
         s_ol_125_count++;
         if(s_ol_125_count >= ol_125_limit)
@@ -915,7 +1180,7 @@ void Prot_CheckOverload(void)
             s_ol_125_count = 0U;
             stat |= CPU1_STATUS_INV_OL_ALARM;
             Cpu1ToCpu2Data.status_flags = stat;
-            Prot_TripAll(CPU1_FAULT_INV_OL);
+            Prot_TripAll(CPU1_FAULT_INV_OL, 0UL);
             return;
         }
     }
@@ -924,8 +1189,8 @@ void Prot_CheckOverload(void)
         s_ol_125_count = 0U;
     }
 
-    /* --- 110 % level ------------------------------------------------------ */
-    if(load_pct >= 110.0f)
+    /* --- D2: 102 % level (1-hour band) ------------------------------------ */
+    if(load_pct >= 102.0f)
     {
         s_ol_110_count++;
         /* Set alarm when half-way to trip time */
@@ -937,7 +1202,7 @@ void Prot_CheckOverload(void)
         {
             s_ol_110_count = 0U;
             Cpu1ToCpu2Data.status_flags = stat;
-            Prot_TripAll(CPU1_FAULT_INV_OL);
+            Prot_TripAll(CPU1_FAULT_INV_OL, 0UL);
             return;
         }
     }
@@ -967,6 +1232,7 @@ void Prot_CheckRectifierSlow(void)
         s_rect_ot_trip_count = 0U;
         s_rect_ol_125_count  = 0U;
         s_rect_ol_150_count  = 0U;
+        s_rect_ol_102_count  = 0U;
         return;
     }
 
@@ -987,7 +1253,7 @@ void Prot_CheckRectifierSlow(void)
         if(s_rect_ot_trip_count >= rect_ot_limit)
         {
             s_rect_ot_trip_count = 0U;
-            Prot_TripAll(CPU1_FAULT_RECT_OT);
+            Prot_TripAll(CPU1_FAULT_RECT_OT, 0UL);
             return;
         }
     }
@@ -1014,13 +1280,14 @@ void Prot_CheckRectifierSlow(void)
     if(rect_ol_125_limit == 0U) { rect_ol_125_limit = 1U; }
     if(rect_ol_150_limit == 0U) { rect_ol_150_limit = 1U; }
 
-    if(load_pct >= 150.0f)
+    /* --- D2: 126 % level (1-minute band) ---------------------------------- */
+    if(load_pct >= 126.0f)
     {
         s_rect_ol_150_count++;
         if(s_rect_ol_150_count >= rect_ol_150_limit)
         {
             s_rect_ol_150_count = 0U;
-            Prot_TripAll(CPU1_FAULT_RECT_OL);
+            Prot_TripAll(CPU1_FAULT_RECT_OL, 0UL);
             return;
         }
     }
@@ -1029,13 +1296,14 @@ void Prot_CheckRectifierSlow(void)
         s_rect_ol_150_count = 0U;
     }
 
-    if(load_pct >= 125.0f)
+    /* --- D2: 111 % level (10-minute band) --------------------------------- */
+    if(load_pct >= 111.0f)
     {
         s_rect_ol_125_count++;
         if(s_rect_ol_125_count >= rect_ol_125_limit)
         {
             s_rect_ol_125_count = 0U;
-            Prot_TripAll(CPU1_FAULT_RECT_OL);
+            Prot_TripAll(CPU1_FAULT_RECT_OL, 0UL);
             return;
         }
     }
@@ -1043,4 +1311,45 @@ void Prot_CheckRectifierSlow(void)
     {
         s_rect_ol_125_count = 0U;
     }
+
+    /* --- D2: 102 % level (1-hour band) ------------------------------------ */
+    {
+        uint16_t rect_ol_102_limit = (uint16_t)(s_adv.rect_ol_102_time_s * 10.0f);
+        if(rect_ol_102_limit == 0U) { rect_ol_102_limit = 1U; }
+        if(load_pct >= 102.0f)
+        {
+            s_rect_ol_102_count++;
+            if(s_rect_ol_102_count >= rect_ol_102_limit)
+            {
+                s_rect_ol_102_count = 0U;
+                Prot_TripAll(CPU1_FAULT_RECT_OL, 0UL);
+                return;
+            }
+        }
+        else
+        {
+            s_rect_ol_102_count = 0U;
+        }
+    }
+}
+
+
+/*============================================================================
+ * Prot_CheckDcEarth() - DC Earth Fault Framework (D6)
+ * Called every 100 ms from ISR_CPUTIMER0.
+ * Monitoring infrastructure stub. Hardware input not yet assigned.
+ * When hardware (ADC channel or GPIO comparator) is available:
+ *   - Read leakage voltage / current
+ *   - Compare against dc_earth_thresh_V
+ *   - Debounce using s_dc_earth_count and set CPU1_STATUS_DC_EARTH_FAULT
+ * Currently: clears the status bit unconditionally (no hardware connected).
+ *===========================================================================*/
+void Prot_CheckDcEarth(void)
+{
+    uint32_t stat = Cpu1ToCpu2Data.status_flags;
+    /* TODO: read earth fault ADC / GPIO when hardware is connected */
+    /* For now: ensure flag is cleared */
+    s_dc_earth_count = 0UL;
+    stat &= ~CPU1_STATUS_DC_EARTH_FAULT;
+    Cpu1ToCpu2Data.status_flags = stat;
 }

@@ -88,7 +88,7 @@ Key headers:
   waveform capture and parameter logging around faults.
 - `source/hmi_comm.c`
   HMI communication support.
-- `source/rtc_comm.c`
+- `source/rtc_ds1390.c`
   RTC interface.
 
 Key headers:

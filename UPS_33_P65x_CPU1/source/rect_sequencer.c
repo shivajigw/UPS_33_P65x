@@ -29,6 +29,7 @@
 #include "../include/ups_control.h"
 
 extern volatile uint32_t g_cpu1_fault_flags;
+extern volatile uint32_t g_cpu1_fault_flags_ext;
 extern CpuAdcShadow_t    g_adc_shadow;
 
 /* Contactor control macros (active-low relay driver) */
@@ -72,7 +73,7 @@ void RectSeq_Init(RectSeqCtrl_t *s)
 void RectSeq_Step(RectSeqCtrl_t *s, RectifierCtrl_t *r)
 {
     /* ---- Asynchronous fault trip: any latched fault leaves TRIP state ------ */
-    if(g_cpu1_fault_flags != 0UL &&
+    if((g_cpu1_fault_flags != 0UL || g_cpu1_fault_flags_ext != 0UL) &&
        s->state != RECT_SEQ_IDLE  &&
        s->state != RECT_SEQ_TRIP)
     {
@@ -120,6 +121,11 @@ void RectSeq_Step(RectSeqCtrl_t *s, RectifierCtrl_t *r)
                 s->grid_ok_ms++;
                 if(s->grid_ok_ms >= s->grid_qual_ms_cfg)
                 {
+                    /* 50/60 Hz auto-sensing: the SPLL has now held lock
+                     * (broad 45-65 Hz window) for the full qualify period,
+                     * so spll_freq_hz is a settled estimate -- classify it
+                     * and narrow the acceptance window before proceeding. */
+                    Rectifier_DetectGridNominal(r);
                     SS_CON_CLOSE();
                     s->ss_con_cmd  = 0U;
                     s->timer_ms    = 0UL;
@@ -157,7 +163,7 @@ void RectSeq_Step(RectSeqCtrl_t *s, RectifierCtrl_t *r)
             {
                 SS_CON_OPEN();
                 s->ss_con_cmd = 1U;
-                Prot_TripAll(CPU1_FAULT_PRECHARGE_FAIL);
+                Prot_TripAll(CPU1_FAULT_PRECHARGE_FAIL, 0UL);
                 s->state = RECT_SEQ_TRIP;
                 break;
             }
@@ -259,7 +265,7 @@ void RectSeq_Step(RectSeqCtrl_t *s, RectifierCtrl_t *r)
             {
                 Prot_Reset();
                 s->timer_ms = 0UL;
-                if(g_cpu1_fault_flags == 0UL)
+                if(g_cpu1_fault_flags == 0UL && g_cpu1_fault_flags_ext == 0UL)
                 {
                     s->grid_ok_ms = 0UL;
                     s->state      = RECT_SEQ_WAIT_GRID;
@@ -267,7 +273,7 @@ void RectSeq_Step(RectSeqCtrl_t *s, RectifierCtrl_t *r)
                 /* Else: fault persists — timer reset, will retry again in 5 s */
             }
             else if(!s->auto_retry &&
-                    g_cpu1_fault_flags == 0UL &&
+                    g_cpu1_fault_flags == 0UL && g_cpu1_fault_flags_ext == 0UL &&
                     s->enable_req)
             {
                 /* Manual reset already performed by operator via Prot_Reset() */

@@ -1,0 +1,139 @@
+# UPS_33_P65x Fault and Status Flag Map
+
+Source definitions:
+
+- CPU1 status and fault flags: `UPS_33_P65x_CPU1/include/ipc_shared.h`
+- CPU2 mirror of shared flags: `UPS_33_P65x_CPU2/include/ipc_shared.h`
+- CPU2 internal protection fault flags: `UPS_33_P65x_CPU2/source/protection_logic.c`
+
+CPU1 publishes these fields in `Cpu1ToCpu2Data`:
+
+- `status_flags` - live/non-latching status bits, unless noted otherwise.
+- `fault_flags` - latched CPU1 trip/fault bits.
+
+CPU2 publishes/uses its own internal protection fault word as `g_cpu2_fault_flags`.
+
+## CPU1 Status Flags
+
+| Bit | Mask | Symbol | Meaning |
+|---:|---:|---|---|
+| 0 | `0x00000001` | `CPU1_STATUS_INV_RUNNING` | Inverter PWM/controller running |
+| 1 | `0x00000002` | `CPU1_STATUS_RECT_RUNNING` | Rectifier PWM/controller running |
+| 2 | `0x00000004` | `CPU1_STATUS_BB_RUNNING` | Buck-boost PWM/controller running |
+| 3 | `0x00000008` | `CPU1_STATUS_DCBAL_RUNNING` | DC balancer PWM/controller running |
+| 4 | `0x00000010` | `CPU1_STATUS_STSW_CLOSED` | Static switch/bypass path closed |
+| 5 | `0x00000020` | `CPU1_STATUS_BYPASS_SYNC` | Inverter synchronized to bypass |
+| 6 | `0x00000040` | `CPU1_STATUS_GRID_LOCKED` | Rectifier/grid PLL locked |
+| 7 | `0x00000080` | `CPU1_STATUS_BATT_CHARGING` | Battery charging mode active |
+| 8 | `0x00000100` | `CPU1_STATUS_BATT_DISCHARGING` | Battery discharging/support mode active |
+| 9 | `0x00000200` | `CPU1_STATUS_DC_BUS_OK` | DC bus OK |
+| 10 | `0x00000400` | `CPU1_STATUS_CBC_ACTIVE` | Cycle-by-cycle current limit active |
+| 11 | `0x00000800` | `CPU1_STATUS_BYP_ON` | Bypass voltage healthy |
+| 12 | `0x00001000` | `CPU1_STATUS_INV_OL_ALARM` | Inverter overload pre-trip alarm |
+| 13 | `0x00002000` | `CPU1_STATUS_INV_OT_ALARM` | Inverter IGBT over-temperature alarm |
+| 14 | `0x00004000` | `CPU1_STATUS_STSW_OT_ALARM` | Static switch over-temperature alarm |
+| 15 | `0x00008000` | `CPU1_STATUS_BYP_UV` | Bypass undervoltage |
+| 16 | `0x00010000` | `CPU1_STATUS_BYP_OV` | Bypass overvoltage |
+| 17 | `0x00020000` | `CPU1_STATUS_OUT_UV` | Output undervoltage latched/status |
+| 18 | `0x00040000` | `CPU1_STATUS_OUT_OV` | Output overvoltage latched/status |
+| 19 | `0x00080000` | `CPU1_STATUS_REV_PWR` | Reverse active power detected |
+| 20 | `0x00100000` | `CPU1_STATUS_BYP_FREQ` | Bypass frequency out of range |
+| 21 | `0x00200000` | `CPU1_STATUS_BYP_FAIL` | Bypass source unavailable |
+| 22 | `0x00400000` | `CPU1_STATUS_GRID_PHASE_REV` | D3: grid phase sequence reversed |
+| 23 | `0x00800000` | `CPU1_STATUS_DC_EARTH_FAULT` | D6: DC earth fault (framework, no hardware input yet) |
+| 24-31 | `0xFF000000` | Reserved | Reserved for future status bits |
+
+## CPU1 Fault Flags
+
+| Bit | Mask | Symbol | Meaning |
+|---:|---:|---|---|
+| 0 | `0x00000001` | `CPU1_FAULT_DC_OV_FAST` | Fast DC bus overvoltage |
+| 1 | `0x00000002` | `CPU1_FAULT_DC_OV_SLOW` | Slow DC bus overvoltage |
+| 2 | `0x00000004` | `CPU1_FAULT_DC_UV` | DC bus undervoltage |
+| 3 | `0x00000008` | `CPU1_FAULT_INV_OC` | Inverter software overcurrent |
+| 4 | `0x00000010` | `CPU1_FAULT_RECT_OC` | Rectifier software overcurrent |
+| 5 | `0x00000020` | `CPU1_FAULT_BB_OC` | Buck-boost overcurrent |
+| 6 | `0x00000040` | `CPU1_FAULT_DCBAL_OC` | DC balancer overcurrent |
+| 7 | `0x00000080` | `CPU1_FAULT_DSAT_INV_U` | Inverter U-phase DSAT |
+| 8 | `0x00000100` | `CPU1_FAULT_DSAT_INV_V` | Inverter V-phase DSAT |
+| 9 | `0x00000200` | `CPU1_FAULT_DSAT_INV_W` | Inverter W-phase DSAT |
+| 10 | `0x00000400` | `CPU1_FAULT_DSAT_RECT_R` | Rectifier R-phase DSAT |
+| 11 | `0x00000800` | `CPU1_FAULT_DSAT_RECT_Y` | Rectifier Y-phase DSAT |
+| 12 | `0x00001000` | `CPU1_FAULT_DSAT_RECT_B` | Rectifier B-phase DSAT |
+| 13 | `0x00002000` | `CPU1_FAULT_DSAT_BB` | Buck-boost DSAT |
+| 14 | `0x00004000` | `CPU1_FAULT_DSAT_DCBAL` | DC balancer DSAT |
+| 15 | `0x00008000` | `CPU1_FAULT_CBC_EXCESSIVE` | Excessive cycle-by-cycle current limiting |
+| 16 | `0x00010000` | `CPU1_FAULT_CLA_WDG` | CLA watchdog fault |
+| 17 | `0x00020000` | `CPU1_FAULT_CPU2_COMMS_LOSS` | CPU2 communication loss |
+| 18 | `0x00040000` | `CPU1_FAULT_PRECHARGE_FAIL` | Soft-start precharge timed out |
+| 19 | `0x00080000` | `CPU1_FAULT_EPO` | Emergency power off |
+| 20 | `0x00100000` | `CPU1_FAULT_WOUND_OT_RECT` | Rectifier winding over-temperature |
+| 21 | `0x00200000` | `CPU1_FAULT_FAN_FAIL_1` | Fan 1 failure |
+| 22 | `0x00400000` | `CPU1_FAULT_FAN_FAIL_BB` | Buck-boost fan failure |
+| 23 | `0x00800000` | `CPU1_FAULT_OUT_UV` | Output undervoltage trip |
+| 24 | `0x01000000` | `CPU1_FAULT_OUT_OV` | Output overvoltage trip |
+| 25 | `0x02000000` | `CPU1_FAULT_INV_OL` | Inverter overload trip |
+| 26 | `0x04000000` | `CPU1_FAULT_INV_OT` | Inverter IGBT over-temperature trip |
+| 27 | `0x08000000` | `CPU1_FAULT_STSW_OT` | Static switch over-temperature trip |
+| 28 | `0x10000000` | `CPU1_FAULT_RECT_REV_PWR` | Rectifier reverse power trip |
+| 29 | `0x20000000` | `CPU1_FAULT_RECT_OL` | Rectifier overload trip |
+| 30 | `0x40000000` | `CPU1_FAULT_RECT_OT` | Rectifier over-temperature trip |
+| 31 | `0x80000000` | `CPU1_FAULT_RECT_CUR_IMBAL` | Rectifier current imbalance trip |
+
+## CPU1 Extended Fault Flags (`fault_flags_ext`)
+
+`fault_flags` above is a full 32-bit word. New CPU1 fault bits go here
+instead, starting at bit 0. Published to the HMI/Modbus path as
+`cpu1_fault_lo2`/`cpu1_fault_hi2` (registers 80/81, see below).
+
+| Bit | Mask | Symbol | Meaning |
+|---:|---:|---|---|
+| 0 | `0x00000001` | `CPU1_FAULT2_WOUND_OT_BB` | Buck-boost winding over-temperature |
+| 1-31 | `0xFFFFFFFE` | Reserved | Reserved for future fault bits |
+
+## CPU1 Extended Status Flags (`status_flags_ext`)
+
+Reserved for the next status-side need; `status_flags` above still has bits
+24-31 free. No bits allocated yet.
+
+## CPU2 Internal Fault Flags
+
+These are generated by CPU2 protection logic and stored in `g_cpu2_fault_flags`.
+
+| Bit | Mask | Symbol | Meaning |
+|---:|---:|---|---|
+| 0 | `0x00000001` | `CPU2_FAULT_INPUT_OV` | Input overvoltage |
+| 1 | `0x00000002` | `CPU2_FAULT_INPUT_UV` | Input undervoltage |
+| 2 | `0x00000004` | `CPU2_FAULT_OUTPUT_OV` | Output overvoltage |
+| 3 | `0x00000008` | `CPU2_FAULT_OUTPUT_UV` | Output undervoltage |
+| 4 | `0x00000010` | `CPU2_FAULT_OVERLOAD` | Overload |
+| 5 | `0x00000020` | `CPU2_FAULT_OVER_TEMP` | Over-temperature |
+| 6 | `0x00000040` | `CPU2_FAULT_BATT_OV` | Battery overvoltage |
+| 7 | `0x00000080` | `CPU2_FAULT_BATT_UV` | Battery undervoltage |
+| 8 | `0x00000100` | `CPU2_FAULT_CPU1_COMMS` | CPU1 communication fault |
+| 9 | `0x00000200` | `CPU2_FAULT_DC_OV` | DC bus overvoltage |
+| 10 | `0x00000400` | `CPU2_FAULT_DC_UV` | DC bus undervoltage |
+| 11-31 | `0xFFFFF800` | Reserved | Reserved for future CPU2 fault bits |
+
+## HMI/Modbus Readback
+
+The HMI and Modbus metering paths split 32-bit flag words into low/high 16-bit words:
+
+| Word | Bits |
+|---|---|
+| `*_lo` | bits 0-15 |
+| `*_hi` | bits 16-31 |
+
+For example:
+
+- `cpu1_fault_lo = fault_flags & 0xFFFF`
+- `cpu1_fault_hi = fault_flags >> 16`
+- `cpu1_status_lo = status_flags & 0xFFFF`
+- `cpu1_status_hi = status_flags >> 16`
+- `cpu1_fault_lo2 = fault_flags_ext & 0xFFFF` (Modbus register 80)
+- `cpu1_fault_hi2 = fault_flags_ext >> 16` (Modbus register 81)
+
+`status_flags_ext` has no allocated bits yet, so no `cpu1_status_lo2/hi2`
+registers have been added -- add them the same way (`MbMeterRegs_t` in
+`modbus_regs.h`, `MB_METER_TOTAL_REGS`, the two publish functions in
+`modbus_rtu.c`/`hmi_comm.c`) when the first extended status bit is needed.

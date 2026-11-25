@@ -1,0 +1,33 @@
+bit,word,word_bit,mask,name,description
+0,cpu1_status_lo,0,0x0001,INV_RUNNING,Inverter PWM/control running
+1,cpu1_status_lo,1,0x0002,RECT_RUNNING,Rectifier PWM/control running
+2,cpu1_status_lo,2,0x0004,BB_RUNNING,Buck-boost running
+3,cpu1_status_lo,3,0x0008,DCBAL_RUNNING,DC balancer running
+4,cpu1_status_lo,4,0x0010,STSW_CLOSED,Static switch closed
+5,cpu1_status_lo,5,0x0020,BYPASS_SYNC,Inverter synchronized with bypass
+6,cpu1_status_lo,6,0x0040,GRID_LOCKED,Rectifier/grid PLL locked
+7,cpu1_status_lo,7,0x0080,BATT_CHARGING,Battery charging
+8,cpu1_status_lo,8,0x0100,BATT_DISCHARGING,Battery discharging
+9,cpu1_status_lo,9,0x0200,DC_BUS_OK,DC bus voltage OK
+10,cpu1_status_lo,10,0x0400,CBC_ACTIVE,Cycle-by-cycle trip active
+11,cpu1_status_lo,11,0x0800,BYP_ON,Bypass voltage healthy
+12,cpu1_status_lo,12,0x1000,INV_OL_ALARM,Inverter overload alarm
+13,cpu1_status_lo,13,0x2000,INV_OT_ALARM,Inverter IGBT over-temperature alarm
+14,cpu1_status_lo,14,0x4000,STSW_OT_ALARM,Static switch over-temperature alarm
+15,cpu1_status_lo,15,0x8000,BYP_UV,Bypass undervoltage
+16,cpu1_status_hi,0,0x0001,BYP_OV,Bypass overvoltage
+17,cpu1_status_hi,1,0x0002,OUT_UV,Output undervoltage latched
+18,cpu1_status_hi,2,0x0004,OUT_OV,Output overvoltage latched
+19,cpu1_status_hi,3,0x0008,REV_PWR,Reverse active power detected
+20,cpu1_status_hi,4,0x0010,RESERVED,Reserved
+21,cpu1_status_hi,5,0x0020,RESERVED,Reserved
+22,cpu1_status_hi,6,0x0040,RESERVED,Reserved
+23,cpu1_status_hi,7,0x0080,RESERVED,Reserved
+24,cpu1_status_hi,8,0x0100,RESERVED,Reserved
+25,cpu1_status_hi,9,0x0200,RESERVED,Reserved
+26,cpu1_status_hi,10,0x0400,RESERVED,Reserved
+27,cpu1_status_hi,11,0x0800,RESERVED,Reserved
+28,cpu1_status_hi,12,0x1000,RESERVED,Reserved
+29,cpu1_status_hi,13,0x2000,RESERVED,Reserved
+30,cpu1_status_hi,14,0x4000,RESERVED,Reserved
+31,cpu1_status_hi,15,0x8000,RESERVED,Reserved

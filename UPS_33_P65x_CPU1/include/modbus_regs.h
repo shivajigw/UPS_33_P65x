@@ -57,19 +57,15 @@
  *   out_min     – lower output clamp (e.g. -1000 = -1.000, typically negative)
  *
  * Usage (CPU2):
- *   MbParams_t   g_mb_params;   // all 2000 holding registers
- *   MbInvPidF_t  g_inv_pid_f;   // float PID (converted from registers)
- *   MbRectPidF_t g_rect_pid_f;  // float PID
+ *   extern MbIdentity_t    g_mb_identity;
+ *   extern MbInvUser_t     g_mb_inv_user;
+ *   // ... one global per group; see modbus_regs.h extern declarations.
+ *   // Address-to-pointer mapping via MB_RegPtr(addr).
  *
- *   // Field access (non-PID):
- *   g_mb_params.f.inv_user.out_uv = 1800U;
- *   // PID register access:
- *   g_mb_params.f.inv_pid.op_v_pos_iq.kp = 1000;  // = 1.000
- *   // Convert to float for DCL:
- *   g_inv_pid_f.op_v_pos_iq.kp = MB_PID_TO_FLOAT(
- *       g_mb_params.f.inv_pid.op_v_pos_iq.kp);
+ * CPU1 does not instantiate Modbus parameter globals; it receives
+ * parameter values from CPU2 via the IPC shared-memory struct.
  *
- * This file is identical in CPU1 and CPU2 projects.
+ * This file is shared between CPU1 and CPU2 projects.
  ******************************************************************************/
 #ifndef MODBUS_REGS_H
 #define MODBUS_REGS_H
@@ -89,10 +85,12 @@
 #define MB_BASE_IDENTITY          0U  /* Block  0: 0x0000 – 0x0063  ( 3 used) */
 #define MB_BASE_VERSION         100U  /* Block  1: 0x0064 – 0x00C7  ( 4 used) */
 #define MB_BASE_INV_NOMINAL     200U  /* Block  2: 0x00C8 – 0x012B  (10 used) */
+#define MB_REG_INV_MODBUS_ID    (MB_BASE_INV_NOMINAL + 4U)
 #define MB_BASE_INV_USER        300U  /* Block  3: 0x012C – 0x018F  (25 used) */
 #define MB_BASE_INV_CAL         400U  /* Block  4: 0x0190 – 0x01F3  (36 used) */
 #define MB_BASE_INV_OFF_CAL     500U  /* Block  5: 0x01F4 – 0x0257  (26 used) */
 #define MB_BASE_INV_ALARM       600U  /* Block  6: 0x0258 – 0x02BB  (31 used) */
+#define MB_REG_INV_AUTO_OFFSET_CAL (MB_BASE_INV_ALARM + 17U)
 #define MB_BASE_INV_HARM        700U  /* Block  7: 0x02BC – 0x031F  (16 used) */
 #define MB_BASE_INV_PID         800U  /* Block  8: 0x0320 – 0x0383  (20 used) */
 #define MB_BASE_OP_MODE         900U  /* Block  9: 0x0384 – 0x03E7  (10 used) */
@@ -102,6 +100,7 @@
 #define MB_BASE_RECT_CAL       1300U  /* Block 13: 0x0514 – 0x0577  (38 used) */
 #define MB_BASE_RECT_ADC_CAL   1400U  /* Block 14: 0x0578 – 0x05DB  (23 used) */
 #define MB_BASE_RECT_ALARM     1500U  /* Block 15: 0x05DC – 0x063F  (29 used) */
+#define MB_REG_RECT_AUTO_OFFSET_CAL (MB_BASE_RECT_ALARM + 17U)
 #define MB_BASE_RECT_HARM      1600U  /* Block 16: 0x0640 – 0x06A3  (16 used) */
 #define MB_BASE_RECT_PID       1700U  /* Block 17: 0x06A4 – 0x0707  (35 used) */
 #define MB_BASE_RECT_OP_MODE   1800U  /* Block 18: 0x0708 – 0x076B  ( 8 used) */
@@ -274,7 +273,7 @@ typedef struct
 } MbInvUser_t;
 
 /*============================================================================
- * INVERTER CALIBRATION GROUP  (base 42, size 36)
+ * INVERTER CALIBRATION GROUP  (base 400, size 36)
  * Cal factors: Physical = Raw × 0.001  (1000 = 1.000 = nominal)
  * Max values : Physical = Raw × 0.1   (same scale as measurement)
  *===========================================================================*/
@@ -354,7 +353,9 @@ typedef struct
 } MbInvOffCal_t;
 
 /*============================================================================
- * INVERTER ALARM AND TRIP SETTINGS GROUP  (base 104, size 31)
+ * INVERTER ALARM AND TRIP SETTINGS GROUP  (base 600, size 31)
+ * Register 617 is auto_offset_cal.  Writing 1 starts inverter ADC offset
+ * capture; CPU2 stores the captured offsets in the 500-series offset-cal group.
  *===========================================================================*/
 typedef struct
 {
@@ -363,9 +364,9 @@ typedef struct
     uint16_t dc_ov_delay;            /* DC OV trip delay (ms)                  */
     uint16_t dc_uv_level;            /* DC UV trip level (V × 10)             */
     uint16_t dc_uv_delay;            /* DC UV trip delay (ms)                  */
-    uint16_t overload_110_time;      /* Overload 110% time limit (s × 10)     */
-    uint16_t overload_125_time;      /* Overload 125% time limit (s × 10)     */
-    uint16_t overload_150_time;      /* Overload 150% time limit (s × 10)     */
+    uint16_t overload_110_time;      /* Overload 102–110% time limit (s × 10) */
+    uint16_t overload_125_time;      /* Overload 111–125% time limit (s × 10) */
+    uint16_t overload_150_time;      /* Overload 126–150% time limit (s × 10) */
     uint16_t ot_trip_level;          /* Over-temperature trip level (°C × 10) */
     uint16_t ot_alarm_level;         /* Over-temperature alarm level (°C × 10)*/
     uint16_t ot_trip_delay;          /* Over-temperature trip delay (ms)       */
@@ -405,7 +406,7 @@ typedef struct
     uint16_t harm_13th;
     uint16_t harm_15th;
     uint16_t harm_17th;
-    uint16_t r1;
+    uint16_t harm_mu;               /* E_mu: ADALINE learning rate (×0.001)   */
     uint16_t r2;
     uint16_t r3;
     uint16_t r4;
@@ -620,7 +621,7 @@ typedef struct
 } MbRectAdcCal_t;
 
 /*============================================================================
- * RECTIFIER ALARM AND TRIP SETTINGS GROUP  (base 350, size 29)
+ * RECTIFIER ALARM AND TRIP SETTINGS GROUP  (base 1500, size 29)
  *===========================================================================*/
 typedef struct
 {
@@ -644,7 +645,7 @@ typedef struct
     uint16_t auto_offset_cal;
     uint16_t power_import_limit;
     uint16_t power_export_limit;
-    uint16_t r1;
+    uint16_t overload_102_time;      /* D2: Overload 102–110% time limit (s×10)*/
     uint16_t r2;
     uint16_t r3;
     uint16_t r4;
@@ -668,7 +669,7 @@ typedef struct
     uint16_t harm_13th;
     uint16_t harm_15th;
     uint16_t harm_17th;
-    uint16_t r1;
+    uint16_t harm_mu;               /* E_mu: ADALINE learning rate (×0.001)   */
     uint16_t r2;
     uint16_t r3;
     uint16_t r4;
@@ -735,107 +736,6 @@ typedef struct
 } MbRectExpert_t;
 
 /*============================================================================
- * COMPLETE HOLDING REGISTER UNION  (block-of-100 layout)
- *
- * Each group struct is followed by a padding array that fills the rest of its
- * 100-register block.  PID groups use MbInvPid_t / MbRectPid_t (int16_t
- * fields, ×0.001 scale) directly in the union, same as all other groups.
- * Use MB_PidLoopConvert() to obtain the float values for the DCL controller.
- *
- * Usage:
- *   Named : mb.f.inv_alarm.dc_ov_level = 4600U;           // 460.0 V
- *   Index : mb.regs[MB_BASE_INV_ALARM + 1] = 4600U;
- *   PID   : mb.f.inv_pid.op_v_pos_iq.kp   = 1000;        // 1.000
- *   Float : MB_PidLoopConvert(&mb.f.inv_pid.op_v_pos_iq, &f_pid.op_v_pos_iq)
- *===========================================================================*/
-typedef union
-{
-    struct
-    {
-        /* Block  0 – Identity        (regs    0 –   99) */
-        MbIdentity_t    identity;                   /*   0 –   2 */
-        uint16_t        _pad_identity[97];          /*   3 –  99 */
-
-        /* Block  1 – Version         (regs  100 –  199) */
-        MbVersion_t     version;                    /* 100 – 103 */
-        uint16_t        _pad_version[96];           /* 104 – 199 */
-
-        /* Block  2 – Inv Nominal     (regs  200 –  299) */
-        MbInvNominal_t  inv_nominal;                /* 200 – 209 */
-        uint16_t        _pad_inv_nominal[90];       /* 210 – 299 */
-
-        /* Block  3 – Inv User        (regs  300 –  399) */
-        MbInvUser_t     inv_user;                   /* 300 – 324 */
-        uint16_t        _pad_inv_user[75];          /* 325 – 399 */
-
-        /* Block  4 – Inv Cal         (regs  400 –  499) */
-        MbInvCal_t      inv_cal;                    /* 400 – 435 */
-        uint16_t        _pad_inv_cal[64];           /* 436 – 499 */
-
-        /* Block  5 – Inv Off Cal     (regs  500 –  599) */
-        MbInvOffCal_t   inv_off_cal;                /* 500 – 525 */
-        uint16_t        _pad_inv_off_cal[74];       /* 526 – 599 */
-
-        /* Block  6 – Inv Alarm       (regs  600 –  699) */
-        MbInvAlarm_t    inv_alarm;                  /* 600 – 630 */
-        uint16_t        _pad_inv_alarm[69];         /* 631 – 699 */
-
-        /* Block  7 – Inv Harm        (regs  700 –  799) */
-        MbInvHarm_t     inv_harm;                   /* 700 – 715 */
-        uint16_t        _pad_inv_harm[84];          /* 716 – 799 */
-
-        /* Block  8 – Inv PID (int16 ×0.001, regs 800 – 899) */
-        MbInvPid_t      inv_pid;                    /* 800 – 819  (20 regs)    */
-        uint16_t        _pad_inv_pid[80];           /* 820 – 899 */
-
-        /* Block  9 – Op Mode         (regs  900 –  999) */
-        MbOpMode_t      op_mode;                    /* 900 – 909 */
-        uint16_t        _pad_op_mode[90];           /* 910 – 999 */
-
-        /* Block 10 – Inv Expert      (regs 1000 – 1099) */
-        MbInvExpert_t   inv_expert;                 /*1000 –1035 */
-        uint16_t        _pad_inv_expert[64];        /*1036 –1099 */
-
-        /* Block 11 – Rect Nominal    (regs 1100 – 1199) */
-        MbRectNominal_t rect_nominal;               /*1100 –1113 */
-        uint16_t        _pad_rect_nominal[86];      /*1114 –1199 */
-
-        /* Block 12 – Rect User       (regs 1200 – 1299) */
-        MbRectUser_t    rect_user;                  /*1200 –1237 */
-        uint16_t        _pad_rect_user[62];         /*1238 –1299 */
-
-        /* Block 13 – Rect Cal        (regs 1300 – 1399) */
-        MbRectCal_t     rect_cal;                   /*1300 –1337 */
-        uint16_t        _pad_rect_cal[62];          /*1338 –1399 */
-
-        /* Block 14 – Rect ADC Cal    (regs 1400 – 1499) */
-        MbRectAdcCal_t  rect_adc_cal;               /*1400 –1422 */
-        uint16_t        _pad_rect_adc_cal[77];      /*1423 –1499 */
-
-        /* Block 15 – Rect Alarm      (regs 1500 – 1599) */
-        MbRectAlarm_t   rect_alarm;                 /*1500 –1528 */
-        uint16_t        _pad_rect_alarm[71];        /*1529 –1599 */
-
-        /* Block 16 – Rect Harm       (regs 1600 – 1699) */
-        MbRectHarm_t    rect_harm;                  /*1600 –1615 */
-        uint16_t        _pad_rect_harm[84];         /*1616 –1699 */
-
-        /* Block 17 – Rect PID (int16 ×0.001, regs 1700 – 1799) */
-        MbRectPid_t     rect_pid;                   /*1700 –1734  (35 regs)    */
-        uint16_t        _pad_rect_pid[65];          /*1735 –1799 */
-
-        /* Block 18 – Rect Op Mode    (regs 1800 – 1899) */
-        MbRectOpMode_t  rect_op_mode;               /*1800 –1807 */
-        uint16_t        _pad_rect_op_mode[92];      /*1808 –1899 */
-
-        /* Block 19 – Rect Expert     (regs 1900 – 1999) */
-        MbRectExpert_t  rect_expert;                /*1900 –1932 */
-        uint16_t        _pad_rect_expert[67];       /*1933 –1999 */
-    } f;
-    uint16_t regs[MB_TOTAL_REGS];
-} MbParams_t;
-
-/*============================================================================
  * COMPILE-TIME SIZE CHECKS
  * On C2000 (TMS320F28x): CHAR_BIT = 16, sizeof(uint16_t) == 1.
  * Guarded so host-tool IntelliSense (CHAR_BIT=8) does not fail.
@@ -865,7 +765,6 @@ MB_STATIC_ASSERT(sizeof(MbRectAlarm_t)   == 29U, rect_alarm);
 MB_STATIC_ASSERT(sizeof(MbRectHarm_t)    == 16U, rect_harm);
 MB_STATIC_ASSERT(sizeof(MbRectOpMode_t)  ==  8U, rect_op_mode);
 MB_STATIC_ASSERT(sizeof(MbRectExpert_t)  == 33U, rect_expert);
-MB_STATIC_ASSERT(sizeof(MbParams_t)      == MB_TOTAL_REGS, params_total); /* 2000 */
 
 #undef MB_STATIC_ASSERT
 #endif /* __TMS320C28XX__ */

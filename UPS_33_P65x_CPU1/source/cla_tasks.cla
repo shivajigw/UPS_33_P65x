@@ -75,6 +75,9 @@ const uint16_t cla_wdg_miss_thresh = (uint16_t)CLA_WDG_TIMEOUT_CYCLES;
  *===========================================================================*/
 __interrupt void Cla1Task1(void)
 {
+    /* Capture CPUTIMER2 count at task start (counts down at 200 MHz)          */
+    uint32_t cla_t_start = HWREG(CPUTIMER2_BASE);  /* TIM reg offset = 0x0 */
+
     /* -------------------------------------------------------------------
      * Step 1: Fast DC Bus Overvoltage Check – per capacitor (split sensing)
      * Read both rail result registers directly (CLA has direct peripheral access).
@@ -157,6 +160,9 @@ __interrupt void Cla1Task1(void)
      * ------------------------------------------------------------------ */
     cla_task1_count++;
     ClaToCpuData.cla_task1_count = cla_task1_count;
+
+    /* Capture end time and write execution cycle count to CPU message RAM     */
+    ClaToCpuData.cla_exec_cycles = cla_t_start - HWREG(CPUTIMER2_BASE);  /* TIM reg offset = 0x0 */
 }
 
 /*============================================================================
@@ -180,4 +186,5 @@ __interrupt void Cla1Task8(void)
     ClaToCpuData.wdg_trip_flag     = 0U;
     ClaToCpuData.cla_task1_count   = 0UL;
     ClaToCpuData.cla_wdg_miss_count= 0UL;
+    ClaToCpuData.cla_exec_cycles   = 0UL;
 }

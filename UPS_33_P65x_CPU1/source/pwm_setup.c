@@ -4,7 +4,7 @@
  * EPWM module configuration for all UPS power stages.
  *
  * All PWMs: up-down count (centre-aligned), TBCLK = SYSCLK = 200 MHz.
- * Period = CPU_FREQ_HZ / (2 × Fsw). Default Fsw = 8 kHz → Period = 12500.
+ * Period = CPU_FREQ_HZ / (2 × Fsw). Default Fsw = 6.4 kHz → Period = 15625.
  *
  * Topology: 3-level NPC (each phase: T1, T2, T3=complement of T2, T4=complement of T1)
  *   T1/T3 on one EPWM module (A=T1, B=T3 with independent dead time).
@@ -25,20 +25,41 @@
  *   EPWM11 (GPIO69/70): Inverter V   T2/T4          pin 134/135
  *   EPWM12 (GPIO22/23): Inverter W   T1/T3          pin 11/21
  *   EPWM13 (GPIO24/25): Inverter W   T2/T4          pin 159/153
- *   EPWM15 (GPIO28/29): Buck/Boost   T1/T2          pin 74/73
- *   EPWM16 (GPIO52/55): Buck/Boost   T4/T3          pin 96/100
+ *   EPWM15 (GPIO28/29): Buck/Boost leg 1  A=master,B=complement  pin 74/73
+ *   EPWM16 (GPIO52/55): Buck/Boost leg 2  A=master,B=complement  pin 96/100
+ *     Bidirectional synchronous half-bridge: A is the permanent
+ *     compare-driven master, B is always its hardware dead-band
+ *     complement (never reconfigured). BuckBoost_Step() writes duty for
+ *     buck or (1-duty) for boost to the SAME compare-A register, so one
+ *     leg serves both directions -- ported from UPS_Rect_P65x_BB_Refractor's
+ *     HAL_BB_PWMDuty(), which superseded that project's own earlier
+ *     two-independent-channel scheme. A mandatory one-tick DEAD state
+ *     (BB_HW_STATE_DEAD, both outputs forced low via the trip-zone OST
+ *     force) guards every buck<->boost handover. See
+ *     EPWM_ConfigBuckBoost() and BbHwState_t (ups_control.h).
  *   EPWM17 (GPIO67/68): DC Balancer  T1/T2          pin 132/133
  *   EPWM18 (GPIO104/105): Fan Speed PWM             pin 147/106
  *
- * ADC trigger: EPWM1 SOCA at CTR=0 AND CTR=PRD (double-update = 2×Fsw).
- *              EPWM8 SOCA at CTR=0 (inverter sync, same rate).
+ * ADC/ISR trigger: EPWM1 SOCA/INT at CTR=PRD always, PLUS CTR=0 when Fsw is
+ *              at or below PWM_SINGLE_UPDATE_THRESHOLD_HZ (10 kHz) --
+ *              double-update (2×Fsw) for the Si band (≤6.4 kHz), single-
+ *              update (1×Fsw) for the SiC band (12-20 kHz). See
+ *              EPWM1_SetUpdateMode()/PWM_IsSingleUpdateMode() below and the
+ *              mode-aware dispatch in ISR_EPWM1 (main_cpu1.c).
+ *              EPWM8 SOCA at CTR=0 (inverter sync, same rate as EPWM1 ISR).
  *
  * Trip zones:
  *   - CBC: stage-local CMPSS trips routed through dedicated EPWM XBAR lines
  *          and armed on DCAEVT2, following the proven AHF separation between
- *          current limiting and hard shutdown paths.
- *   - OST: global fast DC-OV routed on a separate one-shot trip line.
- *          DSAT and software hard faults also use OST.
+ *          current limiting and hard shutdown paths. Each TRIPn line now
+ *          carries BOTH the high (positive-half OC) and low (negative-half
+ *          OC) comparator outputs for every bridge-current channel on that
+ *          line, OR'd together by the X-BAR.
+ *   - OST: software/DSAT hard faults force a one-shot trip via
+ *          EPWM_TZ_FORCE_EVENT_OST (PWM_ForceOST(), PWM_DisableInverter(),
+ *          etc.). There is no hardware-sourced OST line (OSHT5/XBAR_TRIP5
+ *          is retired -- DC-bus-OV fast protection is a CLA software check
+ *          reading ADCA10/ADCB10 directly; see adc_setup.c CMPSS_Setup()).
  ******************************************************************************/
 
 #include "../include/F28P65x_Device.h"
@@ -54,29 +75,85 @@ static void PWM_SetupXBAR(void)
     XBAR_disableEPWMMux(XBAR_TRIP4, 0xFFFFFFFFUL);
     XBAR_disableEPWMMux(XBAR_TRIP5, 0xFFFFFFFFUL);
 
-    /* TRIP1: Rectifier bridge OC, all three phases. */
+    /* TRIP1: Rectifier bridge OC, all three phases, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX02_CMPSS2_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX03_CMPSS2_CTRIPL);
     XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX14_CMPSS8_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX15_CMPSS8_CTRIPL);
     XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX60_CMPSS10_CTRIPH);
-    XBAR_enableEPWMMux(XBAR_TRIP1, XBAR_MUX02 | XBAR_MUX14 | XBAR_MUX60);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX61_CMPSS10_CTRIPL);
+    XBAR_enableEPWMMux(XBAR_TRIP1, XBAR_MUX02 | XBAR_MUX03 | XBAR_MUX14 |
+                                   XBAR_MUX15 | XBAR_MUX60 | XBAR_MUX61);
 
-    /* TRIP2: Inverter bridge OC, all three phases. */
+    /* TRIP2: Inverter bridge OC, all three phases, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX12_CMPSS7_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX13_CMPSS7_CTRIPL);
     XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX58_CMPSS9_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX59_CMPSS9_CTRIPL);
     XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX62_CMPSS11_CTRIPH);
-    XBAR_enableEPWMMux(XBAR_TRIP2, XBAR_MUX12 | XBAR_MUX58 | XBAR_MUX62);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX63_CMPSS11_CTRIPL);
+    XBAR_enableEPWMMux(XBAR_TRIP2, XBAR_MUX12 | XBAR_MUX13 | XBAR_MUX58 |
+                                   XBAR_MUX59 | XBAR_MUX62 | XBAR_MUX63);
 
-    /* TRIP3: Buck-boost bridge OC. */
+    /* TRIP3: Buck-boost bridge OC, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP3, XBAR_EPWM_MUX08_CMPSS5_CTRIPH);
-    XBAR_enableEPWMMux(XBAR_TRIP3, XBAR_MUX08);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP3, XBAR_EPWM_MUX09_CMPSS5_CTRIPL);
+    XBAR_enableEPWMMux(XBAR_TRIP3, XBAR_MUX08 | XBAR_MUX09);
 
-    /* TRIP4: DC balancer bridge OC. */
+    /* TRIP4: DC balancer bridge OC, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP4, XBAR_EPWM_MUX06_CMPSS4_CTRIPH);
-    XBAR_enableEPWMMux(XBAR_TRIP4, XBAR_MUX06);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP4, XBAR_EPWM_MUX07_CMPSS4_CTRIPL);
+    XBAR_enableEPWMMux(XBAR_TRIP4, XBAR_MUX06 | XBAR_MUX07);
 
-    /* TRIP5: Fast DC over-voltage from CMPSS8 low comparator -> global OST. */
-    XBAR_setEPWMMuxConfig(XBAR_TRIP5, XBAR_EPWM_MUX15_CMPSS8_CTRIPL);
-    XBAR_enableEPWMMux(XBAR_TRIP5, XBAR_MUX15);
+    /* TRIP5 retired: CMPSS8's low comparator moved to TRIP1 above (it is
+     * physically wired to ADCA8, the Rectifier-R current pin, not ADCA10).
+     * Nothing else feeds TRIP5/OSHT5; it stays disabled from the sweep
+     * above. DC-bus-OV fast protection is the CLA Task1 software check. */
+}
+
+/*============================================================================
+ * EPWM1 single/double-update mode select.
+ * Double-update (ZRO|PRD, 2×Fsw) for Fsw <= PWM_SINGLE_UPDATE_THRESHOLD_HZ,
+ * single-update (PRD only, 1×Fsw) above it. Keeps the worst-case control-
+ * ISR period at ~50 µs at both band edges instead of letting double-update
+ * run all the way to 20 kHz (25 µs, below ISR_EPWM1's own documented
+ * budget). See system_params.h's PWM_SINGLE_UPDATE_THRESHOLD_HZ comment.
+ *===========================================================================*/
+static uint16_t s_pwm_single_update = 0U;
+
+static void EPWM1_SetUpdateMode(uint32_t sw_freq_hz)
+{
+    s_pwm_single_update = (sw_freq_hz > (uint32_t)PWM_SINGLE_UPDATE_THRESHOLD_HZ) ? 1U : 0U;
+
+    HWREGH(EPWM1_BASE + EPWM_O_ETSOCAMIXEN) =
+        s_pwm_single_update ? EPWM_ETSOCAMIXEN_PRD
+                            : (EPWM_ETSOCAMIXEN_ZRO | EPWM_ETSOCAMIXEN_PRD);
+    HWREGH(EPWM1_BASE + EPWM_O_ETINTMIXEN) =
+        s_pwm_single_update ? EPWM_ETINTMIXEN_PRD
+                            : (EPWM_ETINTMIXEN_ZRO | EPWM_ETINTMIXEN_PRD);
+}
+
+uint16_t PWM_IsSingleUpdateMode(void)
+{
+    return s_pwm_single_update;
+}
+
+/*============================================================================
+ * PWM_GetIsrRateHz()  –  Live ISR_EPWM1 call rate (Hz): 2×Fsw in double-
+ * update mode, 1×Fsw in single-update mode. Single source of truth for
+ * every ms-to-ticks conversion that runs on an ISR_EPWM1-rate counter
+ * (e.g. protection_cpu1.c's soft-OC/slow-DC-OV debounce limits) -- those
+ * must not hard-code SAMP_FREQ_DEFAULT_HZ, since both Fsw and the update
+ * mode are runtime-variable.
+ *===========================================================================*/
+uint32_t PWM_GetIsrRateHz(void)
+{
+    uint32_t period = (uint32_t)EPWM_getTimeBasePeriod(EPWM1_BASE);
+    uint32_t rate;
+    if(period == 0UL) { return 0UL; }
+    rate = CPU_FREQ_HZ / period;
+    if(s_pwm_single_update) { rate /= 2UL; }
+    return rate;
 }
 
 /*============================================================================
@@ -136,18 +213,19 @@ static void EPWM_ConfigPowerLeg(uint32_t base, uint16_t period, uint16_t dt_cnt,
         EPWM_enableADCTrigger(base, EPWM_SOC_A);
         EPWM_setADCTriggerSource(base, EPWM_SOC_A,
             EPWM_SOC_TBCTR_ETSOCAMIX);
-        HWREGH(base + EPWM_O_ETSOCAMIXEN) =
-            EPWM_ETSOCAMIXEN_ZRO | EPWM_ETSOCAMIXEN_PRD;
+        /* ETSOCAMIXEN bits set by EPWM1_SetUpdateMode() below (double- vs
+         * single-update, from this init-time period). */
         EPWM_setADCTriggerEventPrescale(base, EPWM_SOC_A, 1U);
     }
 
     if(en_int)
     {
-        /* Use ETINTMIX mode to fire at both CTR=0 and CTR=PRD → 2×Fsw.
-         * This mirrors the ETSOCAMIX pattern used for ADC triggering.      */
+        /* Use ETINTMIX mode; ETINTMIXEN bits set by EPWM1_SetUpdateMode()
+         * below -- fires at both CTR=0 and CTR=PRD (2×Fsw, double-update)
+         * or CTR=PRD only (1×Fsw, single-update) depending on Fsw. This
+         * mirrors the ETSOCAMIX pattern used for ADC triggering.           */
         EPWM_setInterruptSource(base, EPWM_INT_TBCTR_ETINTMIX);
-        HWREGH(base + EPWM_O_ETINTMIXEN) =
-            EPWM_ETINTMIXEN_ZRO | EPWM_ETINTMIXEN_PRD;
+        EPWM1_SetUpdateMode(CPU_FREQ_HZ / (2UL * (uint32_t)period));
         EPWM_setInterruptEventCount(base, 1U);
         EPWM_enableInterrupt(base);
     }
@@ -166,8 +244,7 @@ static void EPWM_ConfigPowerLeg(uint32_t base, uint16_t period, uint16_t dt_cnt,
                                  EPWM_TZ_FLAG_DCAEVT2 |
                                  EPWM_TZ_FLAG_OST |
                                  EPWM_TZ_INTERRUPT);
-    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_DCAEVT2 |
-                                     EPWM_TZ_SIGNAL_OSHT5);
+    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_DCAEVT2);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZA, EPWM_TZ_ACTION_LOW);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZB, EPWM_TZ_ACTION_LOW);
     EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO);
@@ -222,8 +299,91 @@ static void EPWM_ConfigDcBalancer(uint32_t base, uint16_t period,
                                  EPWM_TZ_FLAG_DCAEVT2 |
                                  EPWM_TZ_FLAG_OST |
                                  EPWM_TZ_INTERRUPT);
-    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_DCAEVT2 |
-                                     EPWM_TZ_SIGNAL_OSHT5);
+    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_DCAEVT2);
+    EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZA, EPWM_TZ_ACTION_LOW);
+    EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZB, EPWM_TZ_ACTION_LOW);
+    EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO);
+    EPWM_forceTripZoneEvent(base, EPWM_TZ_FORCE_EVENT_OST);
+}
+
+/*============================================================================
+ * INTERNAL HELPER: configure one buck-boost EPWM module.
+ *
+ * Real dead-band complementary leg -- channel A is the permanent
+ * compare-driven master; channel B is always its hardware dead-band
+ * complement, never reconfigured between modes. BuckBoost_Step() drives
+ * bidirectional buck/boost by choosing which value to write to compare-A
+ * (duty for buck, 1-duty for boost) so the SAME physical half-bridge
+ * serves both directions with dead-time protection always in place --
+ * ported from UPS_Rect_P65x_BB_Refractor's HAL_BB_PWMDuty() (device_init.h),
+ * which explicitly superseded that project's own earlier two-independent-
+ * channel scheme (kept there only as "#if 0 BB_OLD_SEPARATE_MODE").
+ *
+ * Both channels default to continuous-force LOW here (BB_HW_STATE_DEAD);
+ * BuckBoost_Step() releases the force once a direction is committed, and
+ * re-asserts it for one tick on every buck<->boost handover.
+ *===========================================================================*/
+static void EPWM_ConfigBuckBoost(uint32_t base, uint16_t period, uint16_t dt_cnt,
+                                 EPWM_DigitalCompareTripInput cbc_tripin)
+{
+    EPWM_setPeriodLoadMode(base, EPWM_PERIOD_SHADOW_LOAD);
+    EPWM_setTimeBasePeriod(base, period);
+    EPWM_setTimeBaseCounter(base, 0U);
+    EPWM_setTimeBaseCounterMode(base, EPWM_COUNTER_MODE_UP_DOWN);
+    EPWM_setClockPrescaler(base, EPWM_CLOCK_DIVIDER_1, EPWM_HSCLOCK_DIVIDER_1);
+    EPWM_setSyncInPulseSource(base, EPWM_SYNC_IN_PULSE_SRC_SYNCOUT_EPWM1);
+    EPWM_setPhaseShift(base, 0U);
+    EPWM_enablePhaseShiftLoad(base);
+
+    EPWM_setCounterCompareValue(base, EPWM_COUNTER_COMPARE_A, 0U);
+    EPWM_setCounterCompareShadowLoadMode(base, EPWM_COUNTER_COMPARE_A,
+        EPWM_COMP_LOAD_ON_CNTR_ZERO_PERIOD);
+
+    /* Channel A: compare-driven master. */
+    EPWM_setActionQualifierAction(base, EPWM_AQ_OUTPUT_A,
+        EPWM_AQ_OUTPUT_HIGH, EPWM_AQ_OUTPUT_ON_TIMEBASE_DOWN_CMPA);
+    EPWM_setActionQualifierAction(base, EPWM_AQ_OUTPUT_A,
+        EPWM_AQ_OUTPUT_LOW, EPWM_AQ_OUTPUT_ON_TIMEBASE_UP_CMPA);
+
+    /* Channel B: dead-band-derived complement of A -- same mechanism as
+     * every other leg in this project (EPWM_ConfigPowerLeg()). */
+    EPWM_setDeadBandControlShadowLoadMode(base, EPWM_DB_LOAD_ON_CNTR_ZERO);
+    EPWM_setRisingEdgeDelayCountShadowLoadMode(base, EPWM_RED_LOAD_ON_CNTR_PERIOD);
+    EPWM_setFallingEdgeDelayCountShadowLoadMode(base, EPWM_FED_LOAD_ON_CNTR_ZERO);
+    EPWM_setRisingEdgeDeadBandDelayInput(base, EPWM_DB_INPUT_EPWMA);
+    EPWM_setFallingEdgeDeadBandDelayInput(base, EPWM_DB_INPUT_EPWMA);
+    EPWM_setDeadBandDelayMode(base, EPWM_DB_RED, true);
+    EPWM_setDeadBandDelayMode(base, EPWM_DB_FED, true);
+    EPWM_setDeadBandDelayPolarity(base, EPWM_DB_RED, EPWM_DB_POLARITY_ACTIVE_HIGH);
+    EPWM_setDeadBandDelayPolarity(base, EPWM_DB_FED, EPWM_DB_POLARITY_ACTIVE_LOW);
+    EPWM_setRisingEdgeDelayCount(base, dt_cnt);
+    EPWM_setFallingEdgeDelayCount(base, dt_cnt);
+    EPWM_setDeadBandCounterClock(base, EPWM_DB_COUNTER_CLOCK_FULL_CYCLE);
+
+    /* Trip zone: CMPSS-5 OC (both halves, see adc_setup.c CMPSS_Setup()).
+     * This is also the mechanism BuckBoost_Step() uses for BB_HW_STATE_DEAD
+     * (EPWM_TZ_FORCE_EVENT_OST / EPWM_clearTripZoneFlag(...OST)) -- trip-
+     * zone action sits downstream of dead-band and forces TZA+TZB low
+     * directly, unlike continuous AQ software force: with dead-band
+     * deriving B entirely from A's signal (EPWM_DB_INPUT_EPWMA on both
+     * edges, as below), forcing only A low via AQCSFRC would make B --
+     * A's hardware complement -- go *high*, not low. The
+     * EPWM_forceTripZoneEvent() call at the end of this function starts
+     * the module in that same forced-safe state, matching every other
+     * leg (EPWM_ConfigPowerLeg()) and BB_HW_STATE_DEAD's default. */
+    EPWM_selectDigitalCompareTripInput(base, cbc_tripin,
+        EPWM_DC_TYPE_DCAH);
+    EPWM_setTripZoneDigitalCompareEventCondition(base, EPWM_TZ_DC_OUTPUT_A2,
+        EPWM_TZ_EVENT_DCXH_HIGH);
+    EPWM_setDigitalCompareEventSource(base, EPWM_DC_MODULE_A, EPWM_DC_EVENT_2,
+        EPWM_DC_EVENT_SOURCE_ORIG_SIGNAL);
+    EPWM_setDigitalCompareEventSyncMode(base, EPWM_DC_MODULE_A, EPWM_DC_EVENT_2,
+        EPWM_DC_EVENT_INPUT_NOT_SYNCED);
+    EPWM_clearTripZoneFlag(base, EPWM_TZ_FLAG_CBC |
+                                 EPWM_TZ_FLAG_DCAEVT2 |
+                                 EPWM_TZ_FLAG_OST |
+                                 EPWM_TZ_INTERRUPT);
+    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_DCAEVT2);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZA, EPWM_TZ_ACTION_LOW);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZB, EPWM_TZ_ACTION_LOW);
     EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO);
@@ -321,15 +481,15 @@ void PWM_Setup(void)
                         EPWM_DC_TRIP_TRIPIN2);
 
     /* -------------------------------------------------------------------
-     * BUCK-BOOST  –  3-level DC-DC
+     * BUCK-BOOST  –  3-level DC-DC. Dead-band complementary leg (A=master,
+     * B=hardware complement) driven bidirectionally -- see
+     * EPWM_ConfigBuckBoost() and BuckBoost_Step()'s BB_HW_STATE_* machine.
      * ------------------------------------------------------------------ */
-    /* EPWM15: Buck/Boost T1(GPIO28 pin74) / T2(GPIO29 pin73) */
-    EPWM_ConfigPowerLeg(EPWM15_BASE, period, dt_bb, 0U, 0U, 0U,
-                        EPWM_DC_TRIP_TRIPIN3);
+    /* EPWM15: Buck/Boost leg 1 -- A(GPIO28 pin74) master, B(GPIO29 pin73) complement */
+    EPWM_ConfigBuckBoost(EPWM15_BASE, period, dt_bb, EPWM_DC_TRIP_TRIPIN3);
 
-    /* EPWM16: Buck/Boost T4(GPIO52 pin96) / T3(GPIO55 pin100) */
-    EPWM_ConfigPowerLeg(EPWM16_BASE, period, dt_bb, 0U, 0U, 0U,
-                        EPWM_DC_TRIP_TRIPIN3);
+    /* EPWM16: Buck/Boost leg 2 -- A(GPIO52 pin96) master, B(GPIO55 pin100) complement */
+    EPWM_ConfigBuckBoost(EPWM16_BASE, period, dt_bb, EPWM_DC_TRIP_TRIPIN3);
 
     /* -------------------------------------------------------------------
      * DC BALANCER
@@ -403,6 +563,10 @@ void PWM_SetFrequency(uint32_t sw_freq_hz)
     {
         EPWM_setTimeBasePeriod(bases[i], period);
     }
+
+    /* Re-select EPWM1's double-/single-update ADC/ISR trigger for the new
+     * Fsw -- see EPWM1_SetUpdateMode()'s header comment. */
+    EPWM1_SetUpdateMode(sw_freq_hz);
 }
 
 void PWM_SetRectifierTiming(uint32_t sw_freq_hz, uint16_t dead_band_ns)
@@ -424,7 +588,10 @@ void PWM_SetRectifierTiming(uint32_t sw_freq_hz, uint16_t dead_band_ns)
 
     if(dead_band_ns > 0U)
     {
-        dt_cnt = (uint16_t)(dead_band_ns * (CPU_FREQ_MHZ / 1000U));
+        /* Multiply by CPU_FREQ_MHZ (200) BEFORE dividing by 1000U -- the
+         * reverse order integer-truncates to 0, silently disabling dead
+         * time. See the matching fix in system_params.h's DEADTIME_*_CNT. */
+        dt_cnt = (uint16_t)(((uint32_t)dead_band_ns * CPU_FREQ_MHZ) / 1000U);
     }
 
     for(i = 0U; i < sizeof(bases)/sizeof(bases[0]); i++)

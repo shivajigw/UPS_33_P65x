@@ -14,8 +14,10 @@
  *   Harmonic compensation: ADALINE (Adaptive Linear Neuron) for orders
  *     3,5,7,11,13 — frequency-adaptive, Ts-independent.
  *
- * Called from ISR_EPWM1 at 2×Fsw (variable, tracks switching frequency).
- * p->Ts is updated each call from the EPWM8 period register.
+ * Called from ISR_EPWM1 every call: 2×Fsw in double-update mode
+ * (Fsw <= 10 kHz), 1×Fsw in single-update mode (Fsw > 10 kHz) -- see
+ * PWM_IsSingleUpdateMode(). p->Ts is updated each call from the EPWM8
+ * period register, doubled in single-update mode (Inverter_Step()).
  *
  * Bypass synchronisation:
  *   When bypass_sync_req = 1, a phase-lock loop drives output frequency to
@@ -36,10 +38,15 @@
 #include "../include/system_params.h"
 #include "../include/cla_shared.h"
 #include "../include/ups_control.h"
+#include "../include/parallel_sync.h"
 #include <math.h>
 #include <string.h>
 
 extern CpuAdcShadow_t g_adc_shadow;
+/* 50/60 Hz auto-sensing: bypass_pll.omega_nom needs to track whichever
+ * nominal the rectifier detects on its own AC input (bypass normally
+ * shares that same source). See Rectifier_DetectGridNominal(). */
+extern RectifierCtrl_t g_rect;
 
 #define PI_F     3.14159265f
 #define TWO_PI_F (2.0f * PI_F)
@@ -259,7 +266,17 @@ static void SogiPll_Update(SogiPll_t *pll, float va, float vb, float vc, float t
 
     if(pll->islanded)
     {
-        SogiPll_IslandedRun(pll, ts);
+        if(ParallelSync_IsLocked())
+        {
+            /* No bypass/grid reference available -- track the parallel bus
+             * master's fundamental frequency/phase instead of free-running
+             * at nominal, so paralleled units share a common output phase. */
+            ParallelSync_DriveIslandedPll(pll, ts);
+        }
+        else
+        {
+            SogiPll_IslandedRun(pll, ts);
+        }
         pll->stage = 1U;
         return;
     }
@@ -475,6 +492,17 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
     p->iw_pi.kp = kp_i;  p->iw_pi.ki = ki_i;
     p->iw_pi.out_min = -1.0f; p->iw_pi.out_max = 1.0f;
 
+    /* Grid-export current loop (test_mode==3): same BW/gains as the current
+     * loop above, output range matches gv_pos_id_pi's (it feeds the same
+     * vcmd_pos_dq.d/q slot -- see Inverter_Step()). */
+    p->gi_id_pi.kp = kp_i;  p->gi_id_pi.ki = ki_i;
+    p->gi_id_pi.out_min = -1.0f; p->gi_id_pi.out_max = 1.0f;
+    p->gi_iq_pi = p->gi_id_pi;
+    p->active_pwr_ref_kW          = 0.0f;
+    p->active_pwr_ref_target_kW   = 0.0f;
+    p->reactive_pwr_ref_kvar      = 0.0f;
+    p->reactive_pwr_ref_target_kvar = 0.0f;
+
     /* ADALINE harmonic compensator slots (active: 3,5,7,11,13).
      * μ is frequency-independent — no retuning needed when Fsw changes.
      * Lower orders get higher learning rates (they carry more energy).      */
@@ -524,16 +552,63 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
 }
 
 /* ============================================================================
- * Inverter_Step()  –  Called in ISR_EPWM1 at 2×Fsw (variable sampling rate)
+ * Inverter_RescaleGains()
+ * All the ki gains above (and the bypass SOGI-PLL's pi.ki/slew_rate, which
+ * SogiPll_Init() also derives linearly from the ts it was passed) are
+ * frozen at whatever p->Ts was when Inverter_Init() ran -- always the
+ * compiled default, since a custom Fsw is only applied later
+ * (PWM_SetRectifierTiming(), main_cpu1.c), after Init() has already run.
+ * Call this once, right after that happens, to rescale every affected ki
+ * (and the PLL's slew_rate) by (Ts_new/Ts_default) -- a no-op at the
+ * compiled default (ratio = 1), proportional at any other Fsw. kp stays
+ * fixed (not Ts-dependent); Modbus-settable parameters are untouched
+ * (Inverter_ApplyParams() owns those).
+ * ========================================================================== */
+void Inverter_RescaleGains(InverterCtrl_t *p)
+{
+    float ts_default = 1.0f / (2.0f * (float)SW_FREQ_DEFAULT_HZ);
+    float ts_new = (float)EPWM_getTimeBasePeriod(EPWM8_BASE) / (float)CPU_FREQ_HZ;
+    float ratio;
+    if(PWM_IsSingleUpdateMode()) { ts_new *= 2.0f; }
+    ratio = ts_new / ts_default;
+
+    p->vu_pi.ki *= ratio;  p->vv_pi.ki *= ratio;  p->vw_pi.ki *= ratio;
+    p->iu_pi.ki *= ratio;  p->iv_pi.ki *= ratio;  p->iw_pi.ki *= ratio;
+    p->gv_pos_id_pi.ki *= ratio;  p->gv_pos_iq_pi.ki *= ratio;
+    p->gv_neg_id_pi.ki *= ratio;  p->gv_neg_iq_pi.ki *= ratio;
+    p->gi_id_pi.ki *= ratio;  p->gi_iq_pi.ki *= ratio;
+    p->sync_pi.ki *= ratio;
+    p->bypass_pll.pi.ki     *= ratio;
+    p->bypass_pll.slew_rate *= ratio;
+}
+
+/* ============================================================================
+ * Inverter_Step()  –  Called in ISR_EPWM1 every call (2×Fsw double-update,
+ * or 1×Fsw single-update above 10 kHz -- see PWM_IsSingleUpdateMode())
  * ========================================================================== */
 void Inverter_Step(InverterCtrl_t *p)
 {
     /* -------------------------------------------------------------------
      * Step 0: Update sample period from EPWM8 period register.
-     * EPWM period count = CPU_FREQ / (2×Fsw)  →  Ts = period / CPU_FREQ.
+     * EPWM period count = CPU_FREQ / (2×Fsw)  →  period/CPU_FREQ = 1/(2×Fsw)
+     * = the time between ISR_EPWM1 calls in double-update mode (fires at
+     * both CTR=0 and CTR=PRD). Inverter_Step() runs every ISR call, so in
+     * single-update mode (CTR=PRD only, Fsw > 10 kHz -- see
+     * PWM_IsSingleUpdateMode()) the real inter-call time doubles to 1/Fsw;
+     * without the ×2 here this loop's ki scaling and the bypass SOGI-PLL
+     * (SogiPll_Update() below) would silently run on half the real Ts.
      * This automatically tracks any Fsw change applied by PWM_SetFrequency().
      * ------------------------------------------------------------------ */
     p->Ts = (float)EPWM_getTimeBasePeriod(EPWM8_BASE) / (float)CPU_FREQ_HZ;
+    if(PWM_IsSingleUpdateMode())
+    {
+        p->Ts *= 2.0f;
+    }
+
+    /* Parallel-unit bus sync status, for telemetry/Modbus visibility. */
+    p->parallel_sync_locked = ParallelSync_IsLocked();
+    p->parallel_steck_ok    = ParallelSync_IsCableConnected();
+    p->parallel_carrier_ok  = ParallelSync_IsCarrierSignalOk();
 
     /* -------------------------------------------------------------------
      * Step 1: Read ADC results
@@ -553,6 +628,11 @@ void Inverter_Step(InverterCtrl_t *p)
     p->vinv_V.a   = g_adc_shadow.vinv_u_V;
     p->vinv_V.b   = g_adc_shadow.vinv_v_V;
     p->vinv_V.c   = g_adc_shadow.vinv_w_V;
+
+    /* 50/60 Hz auto-sensing: keep the bypass PLL's nominal in step with
+     * whatever the rectifier has detected on its own AC input (defaults to
+     * GRID_FREQ_NOM_HZ/50 Hz until the rectifier completes detection). */
+    p->bypass_pll.omega_nom = TWO_PI_F * g_rect.grid_freq_nom_hz;
 
     /* Continuous bypass PLL:
      * Matches UPS_Inv SOGI-PLL behaviour by tracking bypass when available
@@ -628,18 +708,116 @@ void Inverter_Step(InverterCtrl_t *p)
         p->filt_iout_pos_q += 0.1f * (p->iout_dq_pos_A.q - p->filt_iout_pos_q);
         p->filt_iout_neg_d += 0.1f * (p->iout_dq_neg_A.d - p->filt_iout_neg_d);
         p->filt_iout_neg_q += 0.1f * (p->iout_dq_neg_A.q - p->filt_iout_neg_q);
+        /* Output (PCC) voltage, filtered -- grid-export mode's power calc/
+         * feedforward reference point (as opposed to filt_vinv_*, which is
+         * the inverter-bridge-internal voltage). */
+        p->filt_vout_pos_d += 0.02f * (p->vout_dq_pos_V.d - p->filt_vout_pos_d);
+        p->filt_vout_pos_q += 0.02f * (p->vout_dq_pos_V.q - p->filt_vout_pos_q);
     }
+    /* A8: VFF gain soft ramp-in (0.0001 pu/sample).
+     * Inverter_Enable() resets vff_gain to 0; Inverter_ApplyParams() sets
+     * vff_target.  The ramp prevents a voltage step on first enable.          */
+#define VFF_RAMP_RATE  0.0001f
+    if(p->vff_gain < p->vff_target)
+    {
+        p->vff_gain += VFF_RAMP_RATE;
+        if(p->vff_gain > p->vff_target) { p->vff_gain = p->vff_target; }
+    }
+    else if(p->vff_gain > p->vff_target)
+    {
+        p->vff_gain -= VFF_RAMP_RATE;
+        if(p->vff_gain < p->vff_target) { p->vff_gain = p->vff_target; }
+    }
+
+    /* A9: Reactive power reference ramp (0.00001 pu/sample).
+     * Prevents a step change in Q setpoint from causing an output voltage bump.
+     * q_ref_V = q_ref_pu × vout_ref_amp_V applied as q-axis voltage reference. */
+#define Q_REF_RAMP_RATE  0.00001f
+    if(p->q_ref_pu < p->q_ref_target_pu)
+    {
+        p->q_ref_pu += Q_REF_RAMP_RATE;
+        if(p->q_ref_pu > p->q_ref_target_pu) { p->q_ref_pu = p->q_ref_target_pu; }
+    }
+    else if(p->q_ref_pu > p->q_ref_target_pu)
+    {
+        p->q_ref_pu -= Q_REF_RAMP_RATE;
+        if(p->q_ref_pu < p->q_ref_target_pu) { p->q_ref_pu = p->q_ref_target_pu; }
+    }
+
+    /* Grid-export power reference ramps (test_mode==3), same rate/pattern
+     * as the Q ramp above -- avoids a step change in exported power. */
+#define PWR_REF_RAMP_RATE_KW    0.001f
+#define PWR_REF_RAMP_RATE_KVAR  0.001f
+    if(p->active_pwr_ref_kW < p->active_pwr_ref_target_kW)
+    {
+        p->active_pwr_ref_kW += PWR_REF_RAMP_RATE_KW;
+        if(p->active_pwr_ref_kW > p->active_pwr_ref_target_kW) { p->active_pwr_ref_kW = p->active_pwr_ref_target_kW; }
+    }
+    else if(p->active_pwr_ref_kW > p->active_pwr_ref_target_kW)
+    {
+        p->active_pwr_ref_kW -= PWR_REF_RAMP_RATE_KW;
+        if(p->active_pwr_ref_kW < p->active_pwr_ref_target_kW) { p->active_pwr_ref_kW = p->active_pwr_ref_target_kW; }
+    }
+    if(p->reactive_pwr_ref_kvar < p->reactive_pwr_ref_target_kvar)
+    {
+        p->reactive_pwr_ref_kvar += PWR_REF_RAMP_RATE_KVAR;
+        if(p->reactive_pwr_ref_kvar > p->reactive_pwr_ref_target_kvar) { p->reactive_pwr_ref_kvar = p->reactive_pwr_ref_target_kvar; }
+    }
+    else if(p->reactive_pwr_ref_kvar > p->reactive_pwr_ref_target_kvar)
+    {
+        p->reactive_pwr_ref_kvar -= PWR_REF_RAMP_RATE_KVAR;
+        if(p->reactive_pwr_ref_kvar < p->reactive_pwr_ref_target_kvar) { p->reactive_pwr_ref_kvar = p->reactive_pwr_ref_target_kvar; }
+    }
+
     /* UPS_Inv-style positive/negative sequence dq voltage control */
     {
         float ref_amp = p->vout_ref_amp_V + p->bypass_vtrack_V;
         if(ref_amp < 1.0f) { ref_amp = 1.0f; }
         float ref_norm = (p->vout_ref_amp_V > 1.0f) ? (ref_amp / p->vout_ref_amp_V) : 0.0f;
+        float q_ref_V  = p->q_ref_pu * p->vout_ref_amp_V;  /* A9 */
         Vec3ph_t mod_abc;
 
-        p->vcmd_pos_dq.d = PI_Step(&p->gv_pos_id_pi, ref_amp - p->filt_vinv_pos_d);
-        p->vcmd_pos_dq.q = PI_Step(&p->gv_pos_iq_pi, 0.0f - p->filt_vinv_pos_q);
-        p->vcmd_neg_dq.d = PI_Step(&p->gv_neg_id_pi, 0.0f - p->filt_vinv_neg_d);
-        p->vcmd_neg_dq.q = PI_Step(&p->gv_neg_iq_pi, 0.0f - p->filt_vinv_neg_q);
+        if(p->test_mode == 3U)
+        {
+            /* Grid-tied active/reactive power export (ref UPS_Inv_P65x's
+             * do_grid_Export(), TEST_MODE==3). Replaces the voltage loop
+             * with a current loop driven by power setpoints: filt_vout_pos_d
+             * is the PCC voltage (amplitude-invariant DQ, hence the 1.5x
+             * for real power); GRID_EXPORT_VFF_GAIN/sign convention are
+             * NOT bench-validated -- see system_params.h's comment on
+             * GRID_EXPORT_VFF_GAIN and verify export direction/magnitude
+             * on hardware before trusting this. BypassTransferStep() skips
+             * itself entirely in this mode (main_cpu1.c). */
+            float vd_pcc = (p->filt_vout_pos_d > 1.0f) ? p->filt_vout_pos_d : 1.0f;
+            float p_ref_W  = p->active_pwr_ref_kW * 1000.0f;
+            float q_ref_VAR = p->reactive_pwr_ref_kvar * 1000.0f;
+            float id_ref_A =  p_ref_W  / (1.5f * vd_pcc);
+            float iq_ref_A = -q_ref_VAR / (1.5f * vd_pcc);
+
+            p->vcmd_pos_dq.d = PI_Step(&p->gi_id_pi, id_ref_A - p->filt_iout_pos_d)
+                               - p->filt_vout_pos_d * (float)GRID_EXPORT_VFF_GAIN;
+            p->vcmd_pos_dq.q = PI_Step(&p->gi_iq_pi, iq_ref_A - p->filt_iout_pos_q)
+                               - p->filt_vout_pos_q * (float)GRID_EXPORT_VFF_GAIN;
+            p->vcmd_neg_dq.d = 0.0f;
+            p->vcmd_neg_dq.q = 0.0f;
+        }
+        else if(p->open_loop)
+        {
+            /* Open-loop voltage drive (ref UPS_Inv_P65x TEST_MODE==2):
+             * command the reference amplitude directly, no feedback.
+             * Composable with test_mode==1. */
+            p->vcmd_pos_dq.d = ref_amp;
+            p->vcmd_pos_dq.q = q_ref_V;
+            p->vcmd_neg_dq.d = 0.0f;
+            p->vcmd_neg_dq.q = 0.0f;
+        }
+        else
+        {
+            p->vcmd_pos_dq.d = PI_Step(&p->gv_pos_id_pi, ref_amp - p->filt_vinv_pos_d);
+            p->vcmd_pos_dq.q = PI_Step(&p->gv_pos_iq_pi, q_ref_V - p->filt_vinv_pos_q); /* A9 */
+            p->vcmd_neg_dq.d = PI_Step(&p->gv_neg_id_pi, 0.0f - p->filt_vinv_neg_d);
+            p->vcmd_neg_dq.q = PI_Step(&p->gv_neg_iq_pi, 0.0f - p->filt_vinv_neg_q);
+        }
 
         p->vcmd_pos_dq.d += (p->line_drop_gain * p->filt_iout_pos_d) + (p->vff_gain * ref_norm);
         p->vcmd_pos_dq.q += (p->line_drop_gain * p->filt_iout_pos_q);
@@ -786,8 +964,12 @@ void Inverter_AdaptiveStep(InverterCtrl_t *p)
  * ========================================================================== */
 void Inverter_Enable(InverterCtrl_t *p)
 {
-    p->enabled = 1U;
-    GPIO_writePin(10U, 0U);    /* Clear Inv Block output (pin1)               */
+    p->enabled  = 1U;
+    p->vff_gain = 0.0f;   /* A8: restart soft ramp each enable */
+    p->q_ref_pu = 0.0f;   /* A9: restart Q ramp each enable    */
+    p->active_pwr_ref_kW     = 0.0f;  /* Restart grid-export power ramps  */
+    p->reactive_pwr_ref_kvar = 0.0f;  /* each enable, same as q_ref_pu    */
+    GPIO_writePin(INV_BLOCK, 0U);    /* Clear Inv Block output (pin1) */
     PWM_EnableInverter();
 }
 
@@ -795,13 +977,15 @@ void Inverter_Disable(InverterCtrl_t *p)
 {
     p->enabled = 0U;
     PWM_DisableInverter();
-    GPIO_writePin(10U, 1U);    /* Assert Inv Block (pin1)                     */
+    GPIO_writePin(INV_BLOCK, 1U);    /* Assert Inv Block (pin1) */
     p->vu_pi.integrator = 0.0f;
     p->vv_pi.integrator = 0.0f;
     p->vw_pi.integrator = 0.0f;
     p->iu_pi.integrator = 0.0f;
     p->iv_pi.integrator = 0.0f;
     p->iw_pi.integrator = 0.0f;
+    p->gi_id_pi.integrator = 0.0f;
+    p->gi_iq_pi.integrator = 0.0f;
     p->sync_pi.integrator = 0.0f;
     SogiPll_Init(&p->bypass_pll, TWO_PI_F * GRID_FREQ_NOM_HZ, p->Ts);
 }
@@ -839,6 +1023,50 @@ static uint16_t s_sync_lock_count = 0U;
 
 void Inverter_BypassSyncStep(InverterCtrl_t *p)
 {
+    /* A5: Per-phase IIR voltage difference filtering (α=0.98, TC ≈ 25 ms at 16 kHz).
+     * Runs unconditionally — BypassTransferStep reads these fields at 1 ms rate.
+     * Converts peak-to-peak delta to RMS equivalent (×0.707) for a consistent
+     * comparison against the retransfer_v_diff_V threshold (set in Vrms).       */
+#define SYNC_FILT_ALPHA  0.98f
+    {
+        float inst_u = fabsf(p->vout_peak_u_V - p->vbyp_peak_r_V) * 0.70710678f;
+        float inst_v = fabsf(p->vout_peak_v_V - p->vbyp_peak_y_V) * 0.70710678f;
+        float inst_w = fabsf(p->vout_peak_w_V - p->vbyp_peak_b_V) * 0.70710678f;
+        p->sync_filt_diff_u_V = SYNC_FILT_ALPHA * p->sync_filt_diff_u_V +
+                                (1.0f - SYNC_FILT_ALPHA) * inst_u;
+        p->sync_filt_diff_v_V = SYNC_FILT_ALPHA * p->sync_filt_diff_v_V +
+                                (1.0f - SYNC_FILT_ALPHA) * inst_v;
+        p->sync_filt_diff_w_V = SYNC_FILT_ALPHA * p->sync_filt_diff_w_V +
+                                (1.0f - SYNC_FILT_ALPHA) * inst_w;
+    }
+
+    /* A4: Bypass phase reversal detection.
+     * Tracks the angular progression of the bypass positive-sequence vector
+     * each sample.  Normal (ABC) sequence: theta advances → delta_theta > 0.
+     * Reversed (ACB) sequence: theta retreats → delta_theta < 0.
+     * Gate: 0.02–1.0 rad/sample window rejects noise and full-cycle wraps.
+     * Counter range −300..100: set flag at +100 (100-sample confirm),
+     * clear flag at −300 (400-sample clear after set).                         */
+    {
+        static float s_bypass_theta_prev = 0.0f;
+        float theta_inst = atan2f(p->bypass_pll.v_beta_pos, p->bypass_pll.v_alpha_pos);
+        float delta = theta_inst - s_bypass_theta_prev;
+        if(delta >  PI_F) { delta -= TWO_PI_F; }
+        if(delta < -PI_F) { delta += TWO_PI_F; }
+        s_bypass_theta_prev = theta_inst;
+
+        if(delta < -0.02f && delta > -1.0f)
+        {
+            if(p->phase_rev_count < 100) { p->phase_rev_count++; }
+        }
+        else if(delta > 0.02f)
+        {
+            if(p->phase_rev_count > -300) { p->phase_rev_count--; }
+        }
+        if(p->phase_rev_count >= 100)  { p->bypass_phase_reversed = 1U; }
+        if(p->phase_rev_count <= -300) { p->bypass_phase_reversed = 0U; }
+    }
+
     if(!p->bypass_sync_req) { return; }
 
     /* In UPS_Inv the modulation angle is already driven from the tracking PLL,
@@ -933,7 +1161,7 @@ void Inverter_ApplyParams(InverterCtrl_t *p, const volatile Cpu2ToCpu1_t *par)
         p->vout_ref_amp_V = par->inv_voltage_ref_V * 1.41421356f;
     }
 
-    if(par->inv_g_vff >= 0.0f)         { p->vff_gain = par->inv_g_vff; }
+    if(par->inv_g_vff >= 0.0f)         { p->vff_target = par->inv_g_vff; } /* A8: ramp to new target */
     if(par->inv_g_hc >= 0.0f)          { p->harm_gain = par->inv_g_hc; }
     if(par->inv_g_delta_i >= 0.0f)     { p->share_delta_gain = par->inv_g_delta_i; }
     if(par->inv_g_invc >= 0.0f)        { p->invc_gain = par->inv_g_invc; }
@@ -972,4 +1200,26 @@ void Inverter_ApplyParams(InverterCtrl_t *p, const volatile Cpu2ToCpu1_t *par)
 
     /* --- Harmonic compensation per-harmonic enable bitfield -------------- */
     p->harm_enable = par->inv_harm_enable & HARM_ENABLE_MASK_DEFAULT;
+
+    /* --- Test mode / open loop (unconditional -- 0 is a valid, meaningful
+     * value for both, unlike the ">0 means apply" params above). ----------
+     * test_mode: 0=normal, 1=forced bench start, 3=grid-tied power export.
+     * open_loop: independent flag, composable with either test_mode value.
+     * See InverterCtrl_t's own comment (ups_control.h) and Inverter_Step(). */
+    p->test_mode = par->inv_test_mode;
+    p->open_loop = par->inv_open_loop;
+    p->active_pwr_ref_target_kW     = par->inv_active_pwr_ref_kW;
+    p->reactive_pwr_ref_target_kvar = par->inv_reactive_pwr_ref_kvar;
+
+    /* --- E_mu: Uniform ADALINE learning rate for all harmonic orders ------ */
+    if(par->inv_harm_mu > 0.0f && par->inv_harm_mu < 1.0f)
+    {
+        uint16_t i;
+        for(i = 0U; i < HARM_NUM_ORDERS; i++)
+        {
+            p->harm_u[i].mu = par->inv_harm_mu;
+            p->harm_v[i].mu = par->inv_harm_mu;
+            p->harm_w[i].mu = par->inv_harm_mu;
+        }
+    }
 }

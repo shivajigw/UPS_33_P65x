@@ -2,51 +2,27 @@
  * modbus_rtu.c
  * TMS320F28P650DK8  –  UPS_33_P65x  CPU2
  * Modbus RTU Slave – SCIB (GPIO14 TX pin6, GPIO11 RX pin2, GPIO51 DE pin95)
- * Baud rate: 9600 / 19200 / 38400 (Modbus-settable, default 19200)
+ * Baud rate: 38400 (fixed at MB_Init() call site in main_cpu2.c; 9600/19200
+ * are also supported by SCI_SetupPort() below but not Modbus-settable --
+ * there is no holding register or FRAM field for it today, just this
+ * compile-time choice)
  * RS-485 direction: GPIO51 (1=TX, 0=RX)
+ *
+ * Architecture (follows AHF_P65x modbus_rtu.c pattern):
+ *   MB_Init()      – one-shot init: configure SCIB, zero state
+ *   MB_RxTick()    – called from ISR_CPU2_TIMER0 every 1 ms; drains RX FIFO,
+ *                    maintains silence/timeout counters, handles TX shift-reg
+ *                    drain and RS-485 turnaround, sets frame_ready
+ *   MB_Task()      – called from background loop; feeds TX FIFO (non-blocking)
+ *                    and dispatches completed frames to per-FC handlers
  *
  * Register map:
  * ─────────────────────────────────────────────────────────────────────────────
- * Holding Registers (0x03 read, 0x06/0x10 write):
- *   0x0000: UPS Start/Stop command (1=start, 0=stop)
- *   0x0001: Bypass command (1=bypass)
- *   0x0002: Fault reset command (1=reset, auto-clears)
- *   0x0003: DC bus voltage reference (V × 10, e.g. 8000 = 800.0 V)
- *   0x0004: DC bus mode (0=fixed, 1=variable)
- *   0x0005: Switching frequency (Hz, 5000–10000)
- *   0x0006: Battery charge current reference (A × 10)
- *   0x0007: Battery charge voltage reference (V × 10)
- *   0x0008: Battery test DOD (% × 10)
- *   0x0009: DC OV slow threshold (V × 10)
- *   0x000A: DC OV slow delay (ms)
- *   0x000B–0x001F: Reserved
- *   0x0020–0x002F: Baud rate, address, misc config (stored in FRAM)
+ * Holding Registers (FC03 read, FC06/FC10 write):
+ *   0x0000–0x07CF: Advanced settings map (see modbus_regs.h).
  *
- * Input Registers (0x04 read only):
- *   0x0000: Sequencer state
- *   0x0001: CPU1 fault flags low word
- *   0x0002: CPU1 fault flags high word
- *   0x0003: CPU2 fault flags low word
- *   0x0004: Output voltage U RMS (V × 10)
- *   0x0005: Output voltage V RMS (V × 10)
- *   0x0006: Output voltage W RMS (V × 10)
- *   0x0007: Output current U RMS (A × 10)
- *   0x0008: Output current V RMS (A × 10)
- *   0x0009: Output current W RMS (A × 10)
- *   0x000A: Input voltage R RMS (V × 10)
- *   0x000B: Input voltage Y RMS (V × 10)
- *   0x000C: Input voltage B RMS (V × 10)
- *   0x000D: DC bus voltage (V × 10)
- *   0x000E: Battery voltage (V × 10)
- *   0x000F: Battery current (A × 10, signed)
- *   0x0010: Battery SOC (% × 10)
- *   0x0011: Output active power (kW × 100)
- *   0x0012: Output apparent power (kVA × 100)
- *   0x0013: Output power factor (× 1000)
- *   0x0014: Output load (% × 10)
- *   0x0015: Grid frequency (Hz × 100)
- *   0x0016: Max temperature (°C × 10)
- *   0x0017: Max temperature channel
+ * Input Registers (FC04 read only):
+ *   Live UPS metering – see MbMeterRegs_t in modbus_regs.h
  * ─────────────────────────────────────────────────────────────────────────────
  ******************************************************************************/
 
@@ -54,18 +30,96 @@
 #include "../include/modbus_regs.h"
 #include "../include/ups_metering.h"
 #include "../include/ipc_shared.h"
+#include "../include/rtc_ds1390.h"
 #include <string.h>
 
-/* Central Modbus parameter store — defined here, extern'd in fram.c and others */
-MbParams_t g_mb_params;
+extern volatile uint16_t g_cpu2_util_pct10;
+
+/* Individual holding-register group globals — defined here, extern'd via modbus_regs.h.
+ * No padding arrays: MB_RegPtr() handles the 100-register block alignment in software.
+ * Total RAM: ~451 words vs 2000 words for the old MbParams_t union (saves ~1549 words). */
+MbIdentity_t    g_mb_identity;
+MbVersion_t     g_mb_version;
+MbInvNominal_t  g_mb_inv_nominal;
+MbInvUser_t     g_mb_inv_user;
+MbInvCal_t      g_mb_inv_cal;
+MbInvOffCal_t   g_mb_inv_off_cal;
+MbInvAlarm_t    g_mb_inv_alarm;
+MbInvHarm_t     g_mb_inv_harm;
+MbInvPid_t      g_mb_inv_pid;
+MbOpMode_t      g_mb_op_mode;
+MbInvExpert_t   g_mb_inv_expert;
+MbRectNominal_t g_mb_rect_nominal;
+MbRectUser_t    g_mb_rect_user;
+MbRectCal_t     g_mb_rect_cal;
+MbRectAdcCal_t  g_mb_rect_adc_cal;
+MbRectAlarm_t   g_mb_rect_alarm;
+MbRectHarm_t    g_mb_rect_harm;
+MbRectPid_t     g_mb_rect_pid;
+MbRectOpMode_t  g_mb_rect_op_mode;
+MbRectExpert_t  g_mb_rect_expert;
+
+/*============================================================================
+ * MB_RegPtr() — map a Modbus holding register address to its storage location.
+ *
+ * Each 100-register block contains one group struct starting at offset 0 within
+ * the block.  Addresses past the struct's sizeof() within the same block return
+ * NULL (gap / reserved).  On read, NULL → 0.  On write, NULL → silently ignored.
+ *
+ * C28x note: sizeof() returns word (16-bit) count; uint16_t* arithmetic is
+ * word-based, so the offset arithmetic is correct without any byte/word scaling.
+ *===========================================================================*/
+uint16_t *MB_RegPtr(uint16_t addr)
+{
+    uint16_t off;
+    if      (addr <  100U)
+    {
+        off = addr;
+        if(off < (uint16_t)sizeof(MbIdentity_t)) { return (uint16_t*)&g_mb_identity + off; }
+        /* Compatibility for monitor maps generated while MB_BASE_IDENTITY was 0x0005. */
+        if((addr >= 5U) && (addr < 8U))          { return (uint16_t*)&g_mb_identity + (addr - 5U); }
+    }
+    else if (addr <  200U) { off = addr - 100U; if(off < (uint16_t)sizeof(MbVersion_t))     return (uint16_t*)&g_mb_version     + off; }
+    else if (addr <  300U) { off = addr - 200U; if(off < (uint16_t)sizeof(MbInvNominal_t))  return (uint16_t*)&g_mb_inv_nominal + off; }
+    else if (addr <  400U) { off = addr - 300U; if(off < (uint16_t)sizeof(MbInvUser_t))     return (uint16_t*)&g_mb_inv_user    + off; }
+    else if (addr <  500U) { off = addr - 400U; if(off < (uint16_t)sizeof(MbInvCal_t))      return (uint16_t*)&g_mb_inv_cal     + off; }
+    else if (addr <  600U) { off = addr - 500U; if(off < (uint16_t)sizeof(MbInvOffCal_t))   return (uint16_t*)&g_mb_inv_off_cal + off; }
+    else if (addr <  700U) { off = addr - 600U; if(off < (uint16_t)sizeof(MbInvAlarm_t))    return (uint16_t*)&g_mb_inv_alarm   + off; }
+    else if (addr <  800U) { off = addr - 700U; if(off < (uint16_t)sizeof(MbInvHarm_t))     return (uint16_t*)&g_mb_inv_harm    + off; }
+    else if (addr <  900U) { off = addr - 800U; if(off < (uint16_t)sizeof(MbInvPid_t))      return (uint16_t*)&g_mb_inv_pid     + off; }
+    else if (addr < 1000U) { off = addr - 900U; if(off < (uint16_t)sizeof(MbOpMode_t))      return (uint16_t*)&g_mb_op_mode     + off; }
+    else if (addr < 1100U) { off = addr -1000U; if(off < (uint16_t)sizeof(MbInvExpert_t))   return (uint16_t*)&g_mb_inv_expert  + off; }
+    else if (addr < 1200U) { off = addr -1100U; if(off < (uint16_t)sizeof(MbRectNominal_t)) return (uint16_t*)&g_mb_rect_nominal+ off; }
+    else if (addr < 1300U) { off = addr -1200U; if(off < (uint16_t)sizeof(MbRectUser_t))    return (uint16_t*)&g_mb_rect_user   + off; }
+    else if (addr < 1400U) { off = addr -1300U; if(off < (uint16_t)sizeof(MbRectCal_t))     return (uint16_t*)&g_mb_rect_cal    + off; }
+    else if (addr < 1500U) { off = addr -1400U; if(off < (uint16_t)sizeof(MbRectAdcCal_t))  return (uint16_t*)&g_mb_rect_adc_cal+ off; }
+    else if (addr < 1600U) { off = addr -1500U; if(off < (uint16_t)sizeof(MbRectAlarm_t))   return (uint16_t*)&g_mb_rect_alarm  + off; }
+    else if (addr < 1700U) { off = addr -1600U; if(off < (uint16_t)sizeof(MbRectHarm_t))    return (uint16_t*)&g_mb_rect_harm   + off; }
+    else if (addr < 1800U) { off = addr -1700U; if(off < (uint16_t)sizeof(MbRectPid_t))     return (uint16_t*)&g_mb_rect_pid    + off; }
+    else if (addr < 1900U) { off = addr -1800U; if(off < (uint16_t)sizeof(MbRectOpMode_t))  return (uint16_t*)&g_mb_rect_op_mode+ off; }
+    else if (addr < 2000U) { off = addr -1900U; if(off < (uint16_t)sizeof(MbRectExpert_t))  return (uint16_t*)&g_mb_rect_expert + off; }
+    return NULL;
+}
 
 /*============================================================================
  * MODBUS PROTOCOL CONSTANTS
  *===========================================================================*/
 #define MB_SLAVE_ADDR_DEFAULT   1U
-#define MB_BAUD_DEFAULT         19200U
-#define MB_RX_SILENCE_TICKS     35U    /* 3.5 char times at 19200 baud, 1ms tick */
-#define MB_RX_TIMEOUT_TICKS     1000U  /* 1 s frame timeout */
+#define MB_SLAVE_ADDR_MIN       1U
+#define MB_SLAVE_ADDR_MAX       247U
+#define MB_BAUD_DEFAULT         38400UL   /* Matches MB_Init() in main_cpu2.c */
+
+/* Silence gap: 3.5 char times at lowest supported baud -- stays safe at any
+ * higher baud too, since the required gap only gets shorter.
+ *   9600  baud: 3.5 × (10 /  9600) ≈ 3.65 ms → 5 ticks (5 ms) is safe.
+ *   19200 baud: 3.5 × (10 / 19200) ≈ 1.82 ms → 3 ticks (3 ms) is safe.
+ *   38400 baud: 3.5 × (10 / 38400) ≈ 0.91 ms → 2 ticks (2 ms) is safe.
+ * Use 5 ticks so the same value works across the whole 9600-38400 range.    */
+#define MB_RX_SILENCE_TICKS     5U
+/* Incomplete-frame watchdog: discard partial frame after 1 s.                */
+#define MB_RX_TIMEOUT_TICKS     1000U
+/* Echo-flush guard: discard RS-485 echo bytes for N ms after TX complete.    */
+#define MB_TX_GUARD_TICKS       4U
 #define MB_MAX_PDU              256U
 
 /* Function codes */
@@ -74,38 +128,138 @@ MbParams_t g_mb_params;
 #define MB_FC_WRITE_SINGLE_REG  0x06U
 #define MB_FC_WRITE_MULTI_REGS  0x10U
 
-/* Holding register count */
-#define MB_HOLD_REG_COUNT       48U
-#define MB_INPUT_REG_COUNT      MB_METER_TOTAL_REGS
+/* Exception codes */
+#define MB_EX_ILLEGAL_FUNC      0x01U
+#define MB_EX_ILLEGAL_ADDR      0x02U
+#define MB_EX_ILLEGAL_VALUE     0x03U
+#define MB_EX_SLAVE_FAILURE     0x04U
+
+#define MB_REG_RUN_CMD          0U
+#define MB_REG_BYPASS_CMD       1U
+#define MB_REG_RESET_CMD        2U
+
+/* Register counts */
+#define MB_HOLD_REG_COUNT       MB_HOLD_TOTAL_REGS
+#define MB_INPUT_REG_COUNT      MB_METER_TOTAL_REGS /* input register count   */
+#define MB_MAX_READ_REGS        125U
+#define MB_MAX_WRITE_REGS       123U
+#define MB_DC_TOTAL_DISPLAY_MAX_V   1800.0f
+#define MB_DC_RAIL_DISPLAY_MAX_V    900.0f
+#define MB_BATT_DISPLAY_MAX_V       700.0f
 
 /*============================================================================
- * MODULE STATE
+ * MODBUS SLAVE STATE OBJECT
+ * Encapsulates all communication state for one slave port.
  *===========================================================================*/
-static uint8_t  s_slave_addr   = MB_SLAVE_ADDR_DEFAULT;
-static uint8_t  s_rx_buf[MB_MAX_PDU];
-static uint8_t  s_tx_buf[MB_MAX_PDU];
-static uint16_t s_rx_len       = 0U;
-static uint16_t s_silence_cnt  = 0U;
-static uint16_t s_frame_ready  = 0U;
-static uint16_t s_hold_regs[MB_HOLD_REG_COUNT];
-static uint16_t s_input_regs[MB_INPUT_REG_COUNT];
+typedef struct
+{
+    uint8_t  slave_addr;
+    uint8_t  rx_buf[MB_MAX_PDU];
+    uint8_t  tx_buf[MB_MAX_PDU];
+    uint16_t rx_len;
+    uint16_t tx_len;
+    uint16_t tx_ptr;
+    volatile uint16_t frame_ready;    /* ISR: 1 when silence gap detected     */
+    volatile uint16_t tx_active;      /* 1 = draining tx_buf into SCI FIFO   */
+    volatile uint16_t tx_shift_wait;  /* 1 = FIFO empty, waiting shift reg   */
+    uint16_t rx_silence;              /* ticks since last byte received       */
+    uint16_t rx_timeout;              /* ticks since first byte of frame      */
+    uint16_t tx_guard;                /* ticks to flush echo after TX done   */
+    uint32_t rx_frame_count;
+    uint32_t crc_error_count;
+    uint32_t exception_count;
+    uint32_t sci_error_count;
+} MBSlave_t;
 
-/* Extern references */
+static MBSlave_t s_mb;
+static uint16_t  s_input_regs[MB_INPUT_REG_COUNT];
+static uint8_t   s_req_slave_addr;
+
+static inline void MB_TxEnable(void)
+{
+    GPIO_writePin(51U, 1U);
+}
+static inline void MB_RxEnable(void)
+{
+    GPIO_writePin(51U, 0U);
+}
+
+/*============================================================================
+ * EXTERN REFERENCES
+ *===========================================================================*/
 extern MeteringData_t    g_meter;
 extern SequencerState_t  g_seq_state;
 extern volatile uint32_t g_cpu2_fault_flags;
+extern volatile uint16_t g_cpu2_util_pct10;
 extern volatile Cpu1ToCpu2_t Cpu1ToCpu2Data;
 extern volatile Cpu2ToCpu1_t Cpu2ToCpu1Data;
 extern volatile uint16_t g_pending_cmd;
-
-/* Sequencer command functions (defined in sequencer.c) */
+extern void PublishCpu2ParamsFromModbus(void);
+extern void AutoOffset_TriggerFromModbus(uint16_t start_reg, uint16_t count);
 extern void Seq_SetStartCmd(void);
 extern void Seq_SetStopCmd(void);
 extern void Seq_SetBypassCmd(void);
 extern void Seq_SetResetCmd(void);
+extern uint16_t FRAM_ReadParamReg(uint16_t reg_addr);
+extern uint16_t FRAM_WriteParamRange(uint16_t start_reg, uint16_t count);
 
 /*============================================================================
- * HELPER: CRC-16 (Modbus polynomial 0xA001)
+ * FORWARD DECLARATIONS
+ *===========================================================================*/
+static uint16_t MB_ExpectedRxLen(void)
+{
+    uint8_t fc;
+
+    if(s_mb.rx_len < 2U)
+    {
+        return 0U;
+    }
+
+    fc = s_mb.rx_buf[1];
+    if((fc == MB_FC_READ_HOLD_REGS) ||
+       (fc == MB_FC_READ_INPUT_REGS) ||
+       (fc == MB_FC_WRITE_SINGLE_REG))
+    {
+        return 8U;
+    }
+
+    if(fc == MB_FC_WRITE_MULTI_REGS)
+    {
+        if(s_mb.rx_len >= 7U)
+        {
+            return (uint16_t)(9U + (uint16_t)s_mb.rx_buf[6]);
+        }
+        return 0U;
+    }
+
+    return 0U;
+}
+static void MB_ProcessFrame(void);
+static uint16_t MB_ExpectedRxLen(void);
+static void MB_SendResponse(uint16_t len);
+static void MB_SendException(uint8_t func, uint8_t exc);
+static uint16_t MB_IsValidSlaveAddr(uint16_t addr);
+static uint16_t MB_CanonicalRegAddr(uint16_t addr);
+static void MB_FC03_ReadHolding(void);
+static void MB_FC04_ReadInput(void);
+static void MB_FC06_WriteSingle(void);
+static void MB_FC10_WriteMultiple(void);
+static uint16_t MB_IsAcceptedSlave(uint8_t addr);
+static uint16_t MB_IsRtcRange(uint16_t start_reg, uint16_t count);
+static uint16_t MB_IsHoldingRange(uint16_t start_reg, uint16_t count);
+static uint16_t MB_ToU16_Scaled_U(float value, float scale);
+static uint16_t MB_ToU16_0p1_U(float value);
+static uint16_t MB_ToU16_0p1_U_Max(float value, float max_value);
+static uint16_t MB_ToS16_0p1(float value);
+static uint16_t MB_ToS16_1(float value);
+static uint16_t MB_CommitRangeToFram(uint16_t start_reg, uint16_t count);
+static void MB_RestoreRangeFromFram(uint16_t start_reg, uint16_t count);
+static uint16_t MB_RangeIncludesAutoOffsetReg(uint16_t start_reg, uint16_t count);
+static uint16_t MB_IsSeqCommandReg(uint16_t reg_addr);
+static void MB_ApplySeqCommand(uint16_t reg_addr, uint16_t value);
+
+/*============================================================================
+ * MB_CRC16() — Modbus CRC (polynomial 0xA001)
  *===========================================================================*/
 static uint16_t MB_CRC16(const uint8_t *buf, uint16_t len)
 {
@@ -123,10 +277,186 @@ static uint16_t MB_CRC16(const uint8_t *buf, uint16_t len)
     return crc;
 }
 
+static uint16_t MB_IsAcceptedSlave(uint8_t addr)
+{
+    if(addr == s_mb.slave_addr)
+    {
+        return 1U;
+    }
+    return 0U;
+}
+
+static uint16_t MB_IsValidSlaveAddr(uint16_t addr)
+{
+    return ((addr >= MB_SLAVE_ADDR_MIN) && (addr <= MB_SLAVE_ADDR_MAX)) ? 1U : 0U;
+}
+
+static uint16_t MB_CanonicalRegAddr(uint16_t addr)
+{
+    /* Legacy UPS monitor maps used compact addresses before the firmware moved
+     * settings to 100-register group blocks. Keep the inverter slave-ID control alive. */
+    if(addr == 11U)
+    {
+        return MB_REG_INV_MODBUS_ID;
+    }
+
+    return addr;
+}
+
+static uint16_t MB_IsRtcRange(uint16_t start_reg, uint16_t count)
+{
+    uint32_t end_reg = (uint32_t)start_reg + (uint32_t)count;
+
+    return ((count != 0U) &&
+            ((uint32_t)start_reg >= (uint32_t)MB_RTC_BASE) &&
+            (end_reg <= ((uint32_t)MB_RTC_BASE + (uint32_t)MB_RTC_REG_COUNT))) ? 1U : 0U;
+}
+
+static uint16_t MB_IsHoldingRange(uint16_t start_reg, uint16_t count)
+{
+    return ((((uint32_t)start_reg + (uint32_t)count) <= (uint32_t)MB_TOTAL_REGS) ||
+            (MB_IsRtcRange(start_reg, count) != 0U)) ? 1U : 0U;
+}
+
+static uint16_t MB_ToU16_0p1_U(float value)
+{
+    return MB_ToU16_Scaled_U(value, 10.0f);
+}
+
+static uint16_t MB_ToU16_Scaled_U(float value, float scale)
+{
+    float scaled;
+    if(!(value > 0.0f))
+    {
+        return 0U;
+    }
+
+    scaled = value * scale;
+    if(scaled > 65535.0f)
+    {
+        return 65535U;
+    }
+
+    return (uint16_t)scaled;
+}
+
+static uint16_t MB_ToU16_0p1_U_Max(float value, float max_value)
+{
+    if(value < 0.0f)
+    {
+        return 0U;
+    }
+    if(value > max_value)
+    {
+        value = max_value;
+    }
+
+    return MB_ToU16_0p1_U(value);
+}
+
+static uint16_t MB_ToS16_0p1(float value)
+{
+    float scaled = value * 10.0f;
+
+    if(scaled > 32767.0f)
+    {
+        return 32767U;
+    }
+    if(scaled < -32768.0f)
+    {
+        return 0x8000U;
+    }
+
+    return (uint16_t)((int16_t)scaled);
+}
+
+static uint16_t MB_ToS16_1(float value)
+{
+    if(value > 32767.0f)
+    {
+        return 32767U;
+    }
+    if(value < -32768.0f)
+    {
+        return 0x8000U;
+    }
+
+    return (uint16_t)((int16_t)value);
+}
+
+static uint16_t MB_CommitRangeToFram(uint16_t start_reg, uint16_t count)
+{
+    return (FRAM_WriteParamRange(MB_CanonicalRegAddr(start_reg), count) != 0U) ? 1U : 0U;
+}
+
+static void MB_RestoreRangeFromFram(uint16_t start_reg, uint16_t count)
+{
+    uint16_t i;
+
+    for(i = 0U; i < count; i++)
+    {
+        uint16_t addr = start_reg + i;
+        uint16_t canonical_addr = MB_CanonicalRegAddr(addr);
+        uint16_t *ptr = MB_RegPtr(canonical_addr);
+        if(ptr)
+        {
+            *ptr = FRAM_ReadParamReg(canonical_addr);
+        }
+    }
+}
+
+static uint16_t MB_RangeIncludesAutoOffsetReg(uint16_t start_reg, uint16_t count)
+{
+    uint32_t end_reg = (uint32_t)start_reg + (uint32_t)count;
+
+    if(count == 0U)
+    {
+        return 0U;
+    }
+
+    if(((uint32_t)start_reg <= (uint32_t)MB_REG_INV_AUTO_OFFSET_CAL) &&
+       (end_reg > (uint32_t)MB_REG_INV_AUTO_OFFSET_CAL))
+    {
+        return 1U;
+    }
+
+    if(((uint32_t)start_reg <= (uint32_t)MB_REG_RECT_AUTO_OFFSET_CAL) &&
+       (end_reg > (uint32_t)MB_REG_RECT_AUTO_OFFSET_CAL))
+    {
+        return 1U;
+    }
+
+    return 0U;
+}
+
+static uint16_t MB_IsSeqCommandReg(uint16_t reg_addr)
+{
+    return ((reg_addr == MB_REG_RUN_CMD) ||
+            (reg_addr == MB_REG_BYPASS_CMD) ||
+            (reg_addr == MB_REG_RESET_CMD)) ? 1U : 0U;
+}
+
+static void MB_ApplySeqCommand(uint16_t reg_addr, uint16_t value)
+{
+    if(reg_addr == MB_REG_RUN_CMD)
+    {
+        if(value != 0U) { Seq_SetStartCmd(); }
+        else           { Seq_SetStopCmd();  }
+    }
+    else if((reg_addr == MB_REG_BYPASS_CMD) && (value != 0U))
+    {
+        Seq_SetBypassCmd();
+    }
+    else if((reg_addr == MB_REG_RESET_CMD) && (value != 0U))
+    {
+        Seq_SetResetCmd();
+    }
+}
+
 /*============================================================================
- * HELPER: Update input registers from live metering data
+ * MB_UpdateInputRegs() — snapshot live metering into the input register array
  *===========================================================================*/
-static void MB_UpdateInputRegs(void)
+void MB_UpdateInputRegs(void)
 {
     MbMeterRegs_t *m = (MbMeterRegs_t *)s_input_regs;
     uint16_t pwm_enable = 0U;
@@ -152,18 +482,17 @@ static void MB_UpdateInputRegs(void)
     m->vin_r_rms      = (uint16_t)(g_meter.vin_r_rms_V * 10.0f);
     m->vin_y_rms      = (uint16_t)(g_meter.vin_y_rms_V * 10.0f);
     m->vin_b_rms      = (uint16_t)(g_meter.vin_b_rms_V * 10.0f);
-    m->vdc_total      = (uint16_t)(g_meter.vdc_total_V * 10.0f);
-    m->vbatt          = (uint16_t)(g_meter.vbatt_V * 10.0f);
-    m->ibatt          = (uint16_t)((int16_t)(g_meter.ibatt_A * 10.0f));
+    m->vdc_total      = MB_ToU16_0p1_U_Max(g_meter.vdc_total_V, MB_DC_TOTAL_DISPLAY_MAX_V);
+    m->vbatt          = MB_ToU16_0p1_U_Max(g_meter.vbatt_V, MB_BATT_DISPLAY_MAX_V);
+    m->ibatt          = MB_ToS16_0p1(g_meter.ibatt_A);
     m->batt_soc_pct   = (uint16_t)(g_meter.batt_soc_pct * 10.0f);
-    m->pout_total_kW  = (int16_t)(g_meter.pout_total_kW * 100.0f);
-    m->sout_total_kVA = (uint16_t)(g_meter.sout_total_kVA * 100.0f);
-    m->pout_pf        = (int16_t)(g_meter.pout_pf * 1000.0f);
-    m->pout_load_pct  = (uint16_t)(g_meter.pout_load_pct * 10.0f);
-    m->grid_freq_hz   = (uint16_t)(g_meter.grid_freq_hz * 100.0f);
+    m->pout_total_kW  = MB_ToU16_Scaled_U(g_meter.pout_total_kW, 100.0f);
+    m->sout_total_kVA = MB_ToU16_Scaled_U(g_meter.sout_total_kVA, 100.0f);
+    m->pout_pf        = MB_ToU16_Scaled_U(g_meter.pout_pf, 1000.0f);
+    m->pout_load_pct  = MB_ToU16_Scaled_U(g_meter.pout_load_pct, 10.0f);
+    m->input_freq_hz  = MB_ToU16_Scaled_U(g_meter.grid_freq_hz, 100.0f);
     m->temp_max       = (uint16_t)(g_meter.temp_max_c * 10.0f);
     m->temp_max_ch    = g_meter.temp_max_ch;
-
     m->cpu1_status_lo = (uint16_t)(Cpu1ToCpu2Data.status_flags & 0xFFFFUL);
     m->cpu1_status_hi = (uint16_t)(Cpu1ToCpu2Data.status_flags >> 16U);
     m->pwm_enable     = pwm_enable;
@@ -173,202 +502,653 @@ static void MB_UpdateInputRegs(void)
     m->vbypass_r_rms  = (uint16_t)(g_meter.vbypass_r_rms_V * 10.0f);
     m->vbypass_y_rms  = (uint16_t)(g_meter.vbypass_y_rms_V * 10.0f);
     m->vbypass_b_rms  = (uint16_t)(g_meter.vbypass_b_rms_V * 10.0f);
-    m->vdc_pos        = (uint16_t)(g_meter.vdc_pos_V * 10.0f);
-    m->vdc_neg        = (uint16_t)(g_meter.vdc_neg_V * 10.0f);
-    m->batt_power_kW  = (uint16_t)((int16_t)(g_meter.batt_power_kW * 100.0f));
+    m->vdc_pos        = MB_ToU16_0p1_U_Max(g_meter.vdc_pos_V, MB_DC_RAIL_DISPLAY_MAX_V);
+    m->vdc_neg        = MB_ToU16_0p1_U_Max(g_meter.vdc_neg_V, MB_DC_RAIL_DISPLAY_MAX_V);
+    m->batt_power_kW  = MB_ToS16_1(g_meter.batt_power_kW * 100.0f);
     m->iout_avg_rms   = (uint16_t)(g_meter.iout_avg_rms_A * 10.0f);
     m->iin_r_rms      = (uint16_t)(g_meter.iin_r_rms_A * 10.0f);
     m->iin_y_rms      = (uint16_t)(g_meter.iin_y_rms_A * 10.0f);
     m->iin_b_rms      = (uint16_t)(g_meter.iin_b_rms_A * 10.0f);
-    m->pout_u_kW      = (int16_t)(g_meter.pout_u_kW * 100.0f);
-    m->pout_v_kW      = (int16_t)(g_meter.pout_v_kW * 100.0f);
-    m->pout_w_kW      = (int16_t)(g_meter.pout_w_kW * 100.0f);
-    m->qout_total_kVAR = (uint16_t)(g_meter.qout_total_kVAR * 100.0f);
-    m->pin_total_kW   = (int16_t)(g_meter.pin_total_kW * 100.0f);
-    m->efficiency_pct = (uint16_t)(g_meter.efficiency_pct * 10.0f);
-    m->output_freq_hz = (uint16_t)(g_meter.output_freq_hz * 100.0f);
-    m->bypass_freq_hz = (uint16_t)(g_meter.bypass_freq_hz * 100.0f);
+    m->pout_u_kW      = MB_ToU16_Scaled_U(g_meter.pout_u_kW, 100.0f);
+    m->pout_v_kW      = MB_ToU16_Scaled_U(g_meter.pout_v_kW, 100.0f);
+    m->pout_w_kW      = MB_ToU16_Scaled_U(g_meter.pout_w_kW, 100.0f);
+    m->qout_total_kVAR = MB_ToU16_Scaled_U(g_meter.qout_total_kVAR, 100.0f);
+    m->pin_total_kW   = MB_ToU16_Scaled_U(g_meter.pin_total_kW, 100.0f);
+    m->efficiency_pct = MB_ToU16_Scaled_U(g_meter.efficiency_pct, 10.0f);
+    m->output_freq_hz = MB_ToU16_Scaled_U(g_meter.output_freq_hz, 100.0f);
+    m->bypass_freq_hz = MB_ToU16_Scaled_U(g_meter.bypass_freq_hz, 100.0f);
 
     for(ch = 0U; ch < 16U; ch++)
     {
-        m->temp_ch[ch] = (uint16_t)(g_meter.temp_c[ch] * 10.0f);
+        m->temp_ch[ch] = MB_ToU16_Scaled_U(g_meter.temp_c[ch], 10.0f);
+    }
+
+    m->reserved_0040      = 0U;
+    m->ibypass_r_rms      = MB_ToU16_0p1_U(g_meter.ibypass_r_rms_A);
+    m->ibypass_y_rms      = MB_ToU16_0p1_U(g_meter.ibypass_y_rms_A);
+    m->ibypass_b_rms      = MB_ToU16_0p1_U(g_meter.ibypass_b_rms_A);
+    m->vinv_u_rms         = MB_ToU16_0p1_U(g_meter.vinv_u_rms_V);
+    m->vinv_v_rms         = MB_ToU16_0p1_U(g_meter.vinv_v_rms_V);
+    m->vinv_w_rms         = MB_ToU16_0p1_U(g_meter.vinv_w_rms_V);
+    m->ibridge_inv_u_rms  = MB_ToU16_0p1_U(g_meter.ibridge_inv_u_rms_A);
+    m->ibridge_inv_v_rms  = MB_ToU16_0p1_U(g_meter.ibridge_inv_v_rms_A);
+    m->ibridge_inv_w_rms  = MB_ToU16_0p1_U(g_meter.ibridge_inv_w_rms_A);
+    m->ibridge_rect_r_rms = MB_ToU16_0p1_U(g_meter.ibridge_rect_r_rms_A);
+    m->ibridge_rect_y_rms = MB_ToU16_0p1_U(g_meter.ibridge_rect_y_rms_A);
+    m->ibridge_rect_b_rms = MB_ToU16_0p1_U(g_meter.ibridge_rect_b_rms_A);
+    m->cpu1_utilization   = Cpu1ToCpu2Data.cpu1_isr_util_pct10;
+    m->cpu2_utilization   = g_cpu2_util_pct10;
+    m->cla_utilization    = Cpu1ToCpu2Data.cla_util_pct10;
+    m->cpu1_fault_lo2     = (uint16_t)(Cpu1ToCpu2Data.fault_flags_ext & 0xFFFFUL);
+    m->cpu1_fault_hi2     = (uint16_t)(Cpu1ToCpu2Data.fault_flags_ext >> 16U);
+}
+
+/*============================================================================
+ * SCI_SetupPort() — configure one SCI peripheral for Modbus RTU 8N1.
+ * Uses DEVICE_SYSCLK_FREQ/4 for LSPCLK (50 MHz at 200 MHz sysclk).
+ *===========================================================================*/
+void SCI_SetupPort(uint32_t sci_base, uint32_t baud, uint8_t use_rs485,
+                   uint16_t rs485_dir_pin)
+{
+    SCI_setConfig(sci_base,
+                  (uint32_t)(DEVICE_SYSCLK_FREQ / 4U),
+                  baud,
+                  SCI_CONFIG_WLEN_8 | SCI_CONFIG_STOP_ONE | SCI_CONFIG_PAR_NONE);
+    SCI_enableFIFO(sci_base);
+    SCI_setFIFOInterruptLevel(sci_base, SCI_FIFO_TX0, SCI_FIFO_RX1);
+    SCI_resetRxFIFO(sci_base);
+    SCI_resetTxFIFO(sci_base);
+    SCI_resetChannels(sci_base);
+    SCI_enableModule(sci_base);
+    if(use_rs485)
+    {
+        GPIO_writePin(rs485_dir_pin, 0U);   /* default: receive */
     }
 }
 
 /*============================================================================
- * MB_Init()
+ * MB_Init() — one-time init: zero state, configure SCIB for Modbus.
+ * Called from main() before FRAM_LoadParams() so default holding regs are
+ * available before the FRAM load overwrites them.
  *===========================================================================*/
-void MB_Init(void)
+void MB_Init(uint8_t addr, uint32_t baud)
 {
-    memset(s_rx_buf,    0, sizeof(s_rx_buf));
-    memset(s_tx_buf,    0, sizeof(s_tx_buf));
-    memset(s_hold_regs, 0, sizeof(s_hold_regs));
+    memset(&s_mb,        0, sizeof(s_mb));
+    memset(s_input_regs, 0, sizeof(s_input_regs));
 
-    /* Load default holding register values */
-    s_hold_regs[3]  = 8000U;    /* DC bus ref: 800.0 V × 10 */
-    s_hold_regs[4]  = 0U;       /* Fixed mode */
-    s_hold_regs[5]  = 8000U;    /* Switching freq 8000 Hz */
-    s_hold_regs[6]  = 100U;     /* Charge current 10.0 A × 10 */
-    s_hold_regs[7]  = 5520U;    /* Charge voltage 552.0 V × 10 */
-    s_hold_regs[8]  = 800U;     /* DOD 80.0 % × 10 */
-    s_hold_regs[9]  = 8500U;    /* OV slow 850.0 V × 10 */
-    s_hold_regs[10] = 10U;      /* OV slow delay 10 ms */
+    s_mb.slave_addr = (uint8_t)((MB_IsValidSlaveAddr(addr) != 0U) ? addr : MB_SLAVE_ADDR_DEFAULT);
 
-    /* Configure SCIB for RS-485 Modbus */
-    SCI_setConfig(SCIB_BASE, LSPCLK_HZ, MB_BAUD_DEFAULT,
-                  SCI_CONFIG_WLEN_8 | SCI_CONFIG_STOP_ONE | SCI_CONFIG_PAR_NONE);
-    SCI_enableModule(SCIB_BASE);
-    SCI_enableFIFO(SCIB_BASE);
-    SCI_resetRxFIFO(SCIB_BASE);
-    SCI_resetTxFIFO(SCIB_BASE);
+    SCI_SetupPort(SCIB_BASE, baud, 1U, 51U);
 
-    s_rx_len      = 0U;
-    s_silence_cnt = 0U;
-    s_frame_ready = 0U;
+    MB_RxEnable();   /* RS-485 default: receive */
+}
+
+/*============================================================================
+ * RESPONSE HELPERS
+ *===========================================================================*/
+
+/* MB_SendResponse() — append CRC to tx_buf and arm the TX engine.
+ * MB_Task() drains bytes into the SCI FIFO on subsequent background calls.  */
+static void MB_SendResponse(uint16_t len)
+{
+    uint16_t crc = MB_CRC16(s_mb.tx_buf, len);
+
+    s_mb.tx_buf[len]      = (uint8_t)(crc & 0xFFU);
+    s_mb.tx_buf[len + 1U] = (uint8_t)(crc >> 8U);
+    s_mb.tx_len  = len + 2U;
+    s_mb.tx_ptr  = 0U;
+    MB_TxEnable();
+    s_mb.tx_active = 1U;
+}
+
+/* MB_SendException() — send standard Modbus exception response.             */
+static void MB_SendException(uint8_t func, uint8_t exc)
+{
+    s_mb.tx_buf[0] = s_req_slave_addr;
+    s_mb.tx_buf[1] = (uint8_t)(func | 0x80U);
+    s_mb.tx_buf[2] = exc;
+    MB_SendResponse(3U);
+    s_mb.exception_count++;
+}
+
+/*============================================================================
+ * FC03 — Read Holding Registers
+ *===========================================================================*/
+static void MB_FC03_ReadHolding(void)
+{
+    uint16_t reg_addr = ((uint16_t)s_mb.rx_buf[2] << 8U) | s_mb.rx_buf[3];
+    uint16_t reg_cnt  = ((uint16_t)s_mb.rx_buf[4] << 8U) | s_mb.rx_buf[5];
+    uint16_t tx_len;
+    uint16_t i;
+
+    if((reg_cnt == 0U) || (reg_cnt > MB_MAX_READ_REGS) ||
+       (MB_IsHoldingRange(reg_addr, reg_cnt) == 0U))
+    {
+        MB_SendException(MB_FC_READ_HOLD_REGS, MB_EX_ILLEGAL_ADDR);
+        return;
+    }
+
+    s_mb.tx_buf[0] = s_req_slave_addr;
+    s_mb.tx_buf[1] = MB_FC_READ_HOLD_REGS;
+    s_mb.tx_buf[2] = (uint8_t)(reg_cnt * 2U);
+    tx_len = 3U;
+
+    for(i = 0U; i < reg_cnt; i++)
+    {
+        uint16_t  addr = reg_addr + i;
+        uint16_t canonical_addr = MB_CanonicalRegAddr(addr);
+        uint16_t *ptr  = MB_RegPtr(canonical_addr);
+        uint16_t  val;
+        if(MB_IsRtcRange(addr, 1U) != 0U)
+        {
+            if(MB_RTC_ReadRegister(addr, &val) == 0U)
+            {
+                val = 0U;
+            }
+        }
+        else
+        {
+            val = ptr ? FRAM_ReadParamReg(canonical_addr) : 0U;
+        }
+
+        s_mb.tx_buf[tx_len++] = (uint8_t)(val >> 8U);
+        s_mb.tx_buf[tx_len++] = (uint8_t)(val & 0xFFU);
+    }
+    MB_SendResponse(tx_len);
+}
+
+/*============================================================================
+ * FC04 — Read Input Registers (live metering)
+ *===========================================================================*/
+static void MB_FC04_ReadInput(void)
+{
+    uint16_t reg_addr = ((uint16_t)s_mb.rx_buf[2] << 8U) | s_mb.rx_buf[3];
+    uint16_t reg_cnt  = ((uint16_t)s_mb.rx_buf[4] << 8U) | s_mb.rx_buf[5];
+    uint16_t tx_len;
+    uint16_t i;
+
+    if((reg_cnt == 0U) || (reg_cnt > MB_MAX_READ_REGS) ||
+       ((uint32_t)reg_addr + (uint32_t)reg_cnt > (uint32_t)MB_INPUT_REG_COUNT))
+    {
+        MB_SendException(MB_FC_READ_INPUT_REGS, MB_EX_ILLEGAL_ADDR);
+        return;
+    }
+
+    MB_UpdateInputRegs();
+
+    s_mb.tx_buf[0] = s_req_slave_addr;
+    s_mb.tx_buf[1] = MB_FC_READ_INPUT_REGS;
+    s_mb.tx_buf[2] = (uint8_t)(reg_cnt * 2U);
+    tx_len = 3U;
+
+    for(i = 0U; i < reg_cnt; i++)
+    {
+        uint16_t val = s_input_regs[reg_addr + i];
+        s_mb.tx_buf[tx_len++] = (uint8_t)(val >> 8U);
+        s_mb.tx_buf[tx_len++] = (uint8_t)(val & 0xFFU);
+    }
+    MB_SendResponse(tx_len);
+}
+
+/*============================================================================
+ * FC06 — Write Single Holding Register
+ *===========================================================================*/
+
+
+ static void MB_FC06_WriteSingle(void)
+{
+    uint16_t reg_addr = ((uint16_t)s_mb.rx_buf[2] << 8U) | s_mb.rx_buf[3];
+    uint16_t val      = ((uint16_t)s_mb.rx_buf[4] << 8U) | s_mb.rx_buf[5];
+
+    if(MB_IsHoldingRange(reg_addr, 1U) == 0U)
+    {
+        MB_SendException(MB_FC_WRITE_SINGLE_REG, MB_EX_ILLEGAL_ADDR);
+        return;
+    }
+
+    if(MB_IsRtcRange(reg_addr, 1U) != 0U)
+    {
+        if(MB_RTC_WriteRegisters(reg_addr, 1U, &val) == 0U)
+        {
+            MB_SendException(MB_FC_WRITE_SINGLE_REG, MB_EX_SLAVE_FAILURE);
+            return;
+        }
+
+        memcpy(s_mb.tx_buf, s_mb.rx_buf, 6U);
+        MB_SendResponse(6U);
+        return;
+    }
+
+    if(MB_IsSeqCommandReg(reg_addr) != 0U)
+    {
+        MB_ApplySeqCommand(reg_addr, val);
+        g_pending_cmd = 1U;
+
+        memcpy(s_mb.tx_buf, s_mb.rx_buf, 6U);
+        MB_SendResponse(6U);
+        return;
+    }
+    {
+        uint16_t *ptr = MB_RegPtr(MB_CanonicalRegAddr(reg_addr));
+        if(ptr)
+        {
+            *ptr = val;
+        }
+        else
+        {
+            MB_SendException(MB_FC_WRITE_SINGLE_REG, MB_EX_ILLEGAL_ADDR);
+            return;
+        }
+    }
+
+    if(MB_CommitRangeToFram(reg_addr, 1U) == 0U)
+    {
+        MB_RestoreRangeFromFram(reg_addr, 1U);
+        PublishCpu2ParamsFromModbus();
+        MB_SendException(MB_FC_WRITE_SINGLE_REG, MB_EX_SLAVE_FAILURE);
+        return;
+    }
+
+    PublishCpu2ParamsFromModbus();
+    IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
+    if(MB_RangeIncludesAutoOffsetReg(reg_addr, 1U) != 0U)
+    {
+        AutoOffset_TriggerFromModbus(reg_addr, 1U);
+    }
+    g_pending_cmd     = 1U;
+
+    // Echo-back: copy request bytes to response (Modbus standard)
+    memcpy(s_mb.tx_buf, s_mb.rx_buf, 6U);
+    MB_SendResponse(6U);
+}
+
+/*============================================================================
+ * FC10 (0x10) — Write Multiple Holding Registers
+ *===========================================================================*/
+/*============================================================================
+ * FC10 (0x10) — Write Multiple Holding Registers
+ *===========================================================================*/
+static void MB_FC10_WriteMultiple(void)
+{
+    uint16_t reg_addr;
+    uint16_t reg_cnt;
+    uint16_t byte_cnt;
+    uint16_t i;
+
+    /*
+     * FC10 request format:
+     *
+     * rx_buf[0] = Slave address
+     * rx_buf[1] = Function code 0x10
+     * rx_buf[2] = Start address HI
+     * rx_buf[3] = Start address LO
+     * rx_buf[4] = Register count HI
+     * rx_buf[5] = Register count LO
+     * rx_buf[6] = Byte count
+     * rx_buf[7] = Register 0 HI
+     * rx_buf[8] = Register 0 LO
+     * ...
+     * Last two bytes = CRC
+     */
+
+    reg_addr = ((uint16_t)s_mb.rx_buf[2] << 8U) |
+               (uint16_t)s_mb.rx_buf[3];
+
+    reg_cnt  = ((uint16_t)s_mb.rx_buf[4] << 8U) |
+               (uint16_t)s_mb.rx_buf[5];
+
+    /*----------------------------------------------------------------------
+     * Validate register address/count
+     *--------------------------------------------------------------------*/
+    if((reg_cnt == 0U) ||
+       (reg_cnt > MB_MAX_WRITE_REGS) ||
+       (MB_IsHoldingRange(reg_addr, reg_cnt) == 0U))
+    {
+        MB_SendException(MB_FC_WRITE_MULTI_REGS,
+                         MB_EX_ILLEGAL_ADDR);
+        return;
+    }
+
+
+    /*----------------------------------------------------------------------
+     * Minimum FC10 request:
+     *
+     * Slave + FC + Addr(2) + Count(2) + ByteCount + CRC(2)
+     * = 9 bytes minimum
+     *--------------------------------------------------------------------*/
+    if(s_mb.rx_len < 9U)
+    {
+        MB_SendException(MB_FC_WRITE_MULTI_REGS,
+                         MB_EX_ILLEGAL_VALUE);
+        return;
+    }
+
+
+    /*----------------------------------------------------------------------
+     * Check byte count
+     *--------------------------------------------------------------------*/
+    byte_cnt = (uint16_t)s_mb.rx_buf[6];
+
+    if((byte_cnt != (uint16_t)(reg_cnt * 2U)) ||
+       (s_mb.rx_len != (uint16_t)(9U + byte_cnt)))
+    {
+        MB_SendException(MB_FC_WRITE_MULTI_REGS,
+                         MB_EX_ILLEGAL_VALUE);
+        return;
+    }
+
+    if(MB_IsRtcRange(reg_addr, reg_cnt) != 0U)
+    {
+        uint16_t values[MB_RTC_REG_COUNT];
+
+        for(i = 0U; i < reg_cnt; i++)
+        {
+            uint16_t idx = 7U + (uint16_t)(i * 2U);
+            values[i] = ((uint16_t)s_mb.rx_buf[idx] << 8U) |
+                         (uint16_t)s_mb.rx_buf[idx + 1U];
+        }
+
+        if(MB_RTC_WriteRegisters(reg_addr, reg_cnt, values) == 0U)
+        {
+            MB_SendException(MB_FC_WRITE_MULTI_REGS, MB_EX_SLAVE_FAILURE);
+            return;
+        }
+
+        s_mb.tx_buf[0] = s_req_slave_addr;
+        s_mb.tx_buf[1] = MB_FC_WRITE_MULTI_REGS;
+        s_mb.tx_buf[2] = (uint8_t)(reg_addr >> 8U);
+        s_mb.tx_buf[3] = (uint8_t)(reg_addr & 0x00FFU);
+        s_mb.tx_buf[4] = (uint8_t)(reg_cnt >> 8U);
+        s_mb.tx_buf[5] = (uint8_t)(reg_cnt & 0x00FFU);
+        MB_SendResponse(6U);
+        return;
+    }
+
+
+    /*======================================================================
+     * FIRST:
+     * Copy all received register values into RAM.
+     *
+     * This MUST happen before MB_ApplyRtcSetTime().
+     *====================================================================*/
+    for(i = 0U; i < reg_cnt; i++)
+    {
+        uint16_t idx;
+        uint16_t addr;
+        uint16_t val;
+        uint16_t canonical_addr;
+        uint16_t *ptr;
+
+        idx  = 7U + (uint16_t)(i * 2U);
+        addr = reg_addr + i;
+
+        /*
+         * Modbus register data is MSB first.
+         */
+        val = ((uint16_t)s_mb.rx_buf[idx] << 8U) |
+               (uint16_t)s_mb.rx_buf[idx + 1U];
+
+        canonical_addr = MB_CanonicalRegAddr(addr);
+
+        ptr = MB_RegPtr(canonical_addr);
+
+        if(ptr == (uint16_t *)0)
+        {
+            MB_SendException(MB_FC_WRITE_MULTI_REGS,
+                             MB_EX_ILLEGAL_ADDR);
+            return;
+        }
+
+        /*
+         * Store received value into RAM register.
+         */
+        *ptr = val;
+    }
+
+
+    /*======================================================================
+     * Normal parameter registers
+     *
+     *====================================================================*/
+
+    /*
+     * Save normal configuration parameters into FRAM.
+     */
+    if(MB_CommitRangeToFram(reg_addr, reg_cnt) == 0U)
+    {
+        /*
+         * FRAM write failed.
+         * Restore original RAM values from FRAM.
+         */
+        MB_RestoreRangeFromFram(reg_addr, reg_cnt);
+
+        PublishCpu2ParamsFromModbus();
+
+        MB_SendException(MB_FC_WRITE_MULTI_REGS,
+                         MB_EX_SLAVE_FAILURE);
+        return;
+    }
+
+
+    /*
+     * Publish new parameters to CPU2/control code.
+     */
+    PublishCpu2ParamsFromModbus();
+    IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
+
+
+    /*
+     * Handle ADC auto-offset command if this register
+     * range contains the trigger register.
+     */
+    if(MB_RangeIncludesAutoOffsetReg(reg_addr, reg_cnt) != 0U)
+    {
+        AutoOffset_TriggerFromModbus(reg_addr,
+                                    reg_cnt);
+    }
+
+
+    g_pending_cmd = 1U;
+
+
+    /*======================================================================
+     * Send normal FC10 response
+     *====================================================================*/
+    s_mb.tx_buf[0] = s_req_slave_addr;
+    s_mb.tx_buf[1] = MB_FC_WRITE_MULTI_REGS;
+
+    s_mb.tx_buf[2] = (uint8_t)(reg_addr >> 8U);
+    s_mb.tx_buf[3] = (uint8_t)(reg_addr & 0x00FFU);
+
+    s_mb.tx_buf[4] = (uint8_t)(reg_cnt >> 8U);
+    s_mb.tx_buf[5] = (uint8_t)(reg_cnt & 0x00FFU);
+
+    MB_SendResponse(6U);
+}
+/*============================================================================
+ * MB_ProcessFrame() — dispatch a validated frame to its FC handler.
+ *===========================================================================*/
+static void MB_ProcessFrame(void)
+{
+    uint8_t fc = s_mb.rx_buf[1];
+
+    switch(fc)
+    {
+        case MB_FC_READ_HOLD_REGS:   MB_FC03_ReadHolding();   break;
+        case MB_FC_READ_INPUT_REGS:  MB_FC04_ReadInput();     break;
+        case MB_FC_WRITE_SINGLE_REG: MB_FC06_WriteSingle();   break;
+        case MB_FC_WRITE_MULTI_REGS: MB_FC10_WriteMultiple(); break;
+        default:
+            MB_SendException(fc, MB_EX_ILLEGAL_FUNC);
+            break;
+    }
 }
 
 /*============================================================================
  * MB_RxTick()  –  Called from ISR_CPU2_TIMER0 every 1 ms
- * Reads available bytes from SCIB FIFO; detects frame end via silence gap.
+ *
+ * Handles three phases:
+ *  1. TX shift-register drain:  polls SCI_isTransmitterBusy, releases DE pin,
+ *                               starts echo-flush guard period.
+ *  2. Echo-flush guard:         discards RS-485 echo bytes for MB_TX_GUARD_TICKS.
+ *  3. RX receive:               drains FIFO, detects silence gap, sets frame_ready.
  *===========================================================================*/
+#pragma CODE_SECTION(MB_RxTick, ".TI.ramfunc")
 void MB_RxTick(void)
 {
-    /* Drain SCIB RX FIFO */
-    while(SCI_getRxFIFOStatus(SCIB_BASE) != SCI_FIFO_RX0)
+
+    /* ── Phase 1: wait for shift register to empty after FIFO drained           */
+    if(s_mb.tx_shift_wait)
     {
-        if(s_rx_len < (uint16_t)MB_MAX_PDU)
+        if(SCI_isTransmitterBusy(SCIB_BASE))
+            return;   /* Shift register still active — check again next tick   */
+        MB_RxEnable();
+        s_mb.tx_shift_wait = 0U;
+        s_mb.tx_guard      = MB_TX_GUARD_TICKS;
+        return;
+    }
+
+    /* ── Phase 2: echo-flush guard — discard any RS-485 echo bytes             */
+    if(s_mb.tx_guard > 0U)
+    {
+        SCI_resetRxFIFO(SCIB_BASE);
+        SCI_clearInterruptStatus(SCIB_BASE, SCI_INT_RXFF);
+        s_mb.rx_len     = 0U;
+        s_mb.rx_silence = 0U;
+        s_mb.rx_timeout = 0U;
+        s_mb.tx_guard--;
+        return;
+    }
+
+    /* Skip RX while FIFO is being drained by MB_Task                          */
+    if(s_mb.tx_active) return;
+
+    /* MB_Task has not yet consumed the last complete frame                    */
+    if(s_mb.frame_ready) return;
+
+    /* ── Incomplete-frame watchdog                                              */
+    if(s_mb.rx_len > 0U)
+    {
+        if(++s_mb.rx_timeout >= MB_RX_TIMEOUT_TICKS)
         {
-            s_rx_buf[s_rx_len++] = (uint8_t)(SCI_readCharNonBlocking(SCIB_BASE) & 0xFFU);
+            SCI_resetRxFIFO(SCIB_BASE);
+            SCI_clearInterruptStatus(SCIB_BASE, SCI_INT_RXFF);
+            s_mb.rx_len     = 0U;
+            s_mb.rx_silence = 0U;
+            s_mb.rx_timeout = 0U;
+            return;
+        }
+    }
+    else
+    {
+        s_mb.rx_timeout = 0U;
+    }
+
+    /* ── Drain SCIB RX FIFO                                                    */
+    while((SCI_getRxFIFOStatus(SCIB_BASE) != SCI_FIFO_RX0) &&
+          (s_mb.rx_len < MB_MAX_PDU))
+    {
+        uint16_t rxst   = SCI_getRxStatus(SCIB_BASE);
+        uint16_t rxbyte = SCI_readCharNonBlocking(SCIB_BASE);
+
+        if(rxst & SCI_RXSTATUS_ERROR)
+        {
+            s_mb.sci_error_count++;
+            SCI_performSoftwareReset(SCIB_BASE);
+            SCI_resetRxFIFO(SCIB_BASE);
+            SCI_resetTxFIFO(SCIB_BASE);
+            SCI_resetChannels(SCIB_BASE);
+            SCI_enableModule(SCIB_BASE);
+            MB_RxEnable();
+            s_mb.rx_len     = 0U;
+            s_mb.rx_silence = 0U;
+            s_mb.rx_timeout = 0U;
+            return;
+        }
+
+        s_mb.rx_buf[s_mb.rx_len++] = (uint8_t)(rxbyte & 0xFFU);
+        s_mb.rx_silence = 0U;   /* Reset silence counter on each received byte */
+    }
+    SCI_clearInterruptStatus(SCIB_BASE, SCI_INT_RXFF);
+
+    /* Mark common Modbus request frames complete by length. This keeps SCIB
+     * responsive even if the 1 ms timer cadence is disturbed. */
+    {
+        uint16_t expected_len = MB_ExpectedRxLen();
+        if((expected_len != 0U) && (s_mb.rx_len >= expected_len))
+        {
+            s_mb.frame_ready = 1U;
+            return;
+        }
+    }
+
+    /* Silence fallback for unsupported/partial frames. */
+    if(s_mb.rx_len >= 6U)
+    {
+        if(++s_mb.rx_silence >= MB_RX_SILENCE_TICKS)
+        {
+            s_mb.frame_ready = 1U;
+        }
+    }}
+
+/*============================================================================
+ * MB_Task()  –  Called from the background loop
+ *
+ * Stage 1 (TX): Feed bytes from tx_buf into the SCI FIFO non-blocking.
+ *               Returns early when FIFO full; resumes on next call.
+ *               When all bytes queued, arms the shift-register drain in
+ *               MB_RxTick() (sets tx_shift_wait).
+ *
+ * Stage 2 (RX): Process a completed frame when MB_RxTick() sets frame_ready.
+ *               Validates address and CRC, dispatches to MB_ProcessFrame().
+ *===========================================================================*/
+void MB_Task(void)
+{
+
+    /* ── Stage 1: drain tx_buf into SCI TX FIFO (non-blocking)                 */
+    if(s_mb.tx_active)
+    {
+        while(s_mb.tx_ptr < s_mb.tx_len)
+        {
+            if(SCI_getTxFIFOStatus(SCIB_BASE) == SCI_FIFO_TX16)
+                return;   /* FIFO full — resume next MB_Task call */
+            SCI_writeCharNonBlocking(SCIB_BASE, s_mb.tx_buf[s_mb.tx_ptr++]);
+        }
+        /* All bytes queued into FIFO — transition to shift-register drain     */
+        s_mb.tx_active     = 0U;
+        s_mb.tx_shift_wait = 1U;
+        return;
+    }
+
+    /* Shift-register drain is handled in MB_RxTick; wait for it to clear     */
+    if(s_mb.tx_shift_wait) return;
+
+    /* ── Stage 2: process frame flagged by MB_RxTick()                         */
+    if(!s_mb.frame_ready)
+        return;
+
+    /* Validate: minimum frame size (addr+fc+data+crc = 6 bytes) and address  */
+    if((s_mb.rx_len >= 6U) && (MB_IsAcceptedSlave(s_mb.rx_buf[0]) != 0U))
+    {
+        uint16_t crc_rx   = (uint16_t)s_mb.rx_buf[s_mb.rx_len - 2U] |
+                           ((uint16_t)s_mb.rx_buf[s_mb.rx_len - 1U] << 8U);
+        uint16_t crc_calc = MB_CRC16(s_mb.rx_buf, s_mb.rx_len - 2U);
+
+        if(crc_rx == crc_calc)
+        {
+            s_req_slave_addr = s_mb.rx_buf[0];
+            s_mb.rx_frame_count++;
+            MB_ProcessFrame();   /* may set tx_active via MB_SendResponse     */
         }
         else
         {
-            (void)SCI_readCharNonBlocking(SCIB_BASE);   /* Discard overflow  */
-        }
-        s_silence_cnt = 0U;
-    }
-
-    /* Silence gap detection */
-    if(s_rx_len > 0U)
-    {
-        s_silence_cnt++;
-        if(s_silence_cnt >= MB_RX_SILENCE_TICKS)
-        {
-            s_frame_ready = 1U;
-            s_silence_cnt = 0U;
+            s_mb.crc_error_count++;
         }
     }
-}
 
-/*============================================================================
- * MB_ProcessFrame()  –  Called from background loop
- * Validates and responds to a complete Modbus frame.
- *===========================================================================*/
-void MB_ProcessFrame(void)
-{
-    if(!s_frame_ready) { return; }
-    s_frame_ready = 0U;
-
-    uint16_t len = s_rx_len;
-    s_rx_len = 0U;
-
-    /* Minimum frame: addr(1) + fc(1) + data(min 2) + crc(2) = 6 bytes */
-    if(len < 6U) { return; }
-
-    /* Check slave address */
-    if(s_rx_buf[0] != s_slave_addr) { return; }
-
-    /* Verify CRC */
-    uint16_t rx_crc = ((uint16_t)s_rx_buf[len-1U] << 8U) | s_rx_buf[len-2U];
-    uint16_t calc_crc = MB_CRC16(s_rx_buf, len - 2U);
-    if(rx_crc != calc_crc) { return; }
-
-    uint8_t  fc      = s_rx_buf[1];
-    uint16_t reg_addr = ((uint16_t)s_rx_buf[2] << 8U) | s_rx_buf[3];
-    uint16_t reg_cnt  = ((uint16_t)s_rx_buf[4] << 8U) | s_rx_buf[5];
-    uint16_t tx_len   = 0U;
-
-    MB_UpdateInputRegs();
-
-    switch(fc)
-    {
-        case MB_FC_READ_INPUT_REGS:
-        {
-            if(reg_addr + reg_cnt > (uint16_t)MB_INPUT_REG_COUNT) { return; }
-            s_tx_buf[0] = s_slave_addr;
-            s_tx_buf[1] = fc;
-            s_tx_buf[2] = (uint8_t)(reg_cnt * 2U);
-            tx_len = 3U;
-            uint16_t i;
-            for(i = 0U; i < reg_cnt; i++)
-            {
-                s_tx_buf[tx_len++] = (uint8_t)(s_input_regs[reg_addr + i] >> 8U);
-                s_tx_buf[tx_len++] = (uint8_t)(s_input_regs[reg_addr + i] & 0xFFU);
-            }
-            break;
-        }
-
-        case MB_FC_READ_HOLD_REGS:
-        {
-            if(reg_addr + reg_cnt > (uint16_t)MB_HOLD_REG_COUNT) { return; }
-            s_tx_buf[0] = s_slave_addr;
-            s_tx_buf[1] = fc;
-            s_tx_buf[2] = (uint8_t)(reg_cnt * 2U);
-            tx_len = 3U;
-            uint16_t i;
-            for(i = 0U; i < reg_cnt; i++)
-            {
-                s_tx_buf[tx_len++] = (uint8_t)(s_hold_regs[reg_addr + i] >> 8U);
-                s_tx_buf[tx_len++] = (uint8_t)(s_hold_regs[reg_addr + i] & 0xFFU);
-            }
-            break;
-        }
-
-        case MB_FC_WRITE_SINGLE_REG:
-        {
-            uint16_t val = ((uint16_t)s_rx_buf[4] << 8U) | s_rx_buf[5];
-            if(reg_addr >= (uint16_t)MB_HOLD_REG_COUNT) { return; }
-            s_hold_regs[reg_addr] = val;
-            /* Act on write */
-            if(reg_addr == 0U) {
-                if(val == 1U) Seq_SetStartCmd();
-                else          Seq_SetStopCmd();
-            }
-            if(reg_addr == 1U && val == 1U)  Seq_SetBypassCmd();
-            if(reg_addr == 2U && val == 1U)  Seq_SetResetCmd();
-            if(reg_addr == 3U) {
-                Cpu2ToCpu1Data.vdc_ref_V = (float)val * 0.1f;
-                g_pending_cmd = 1U;
-            }
-            if(reg_addr == 5U) {
-                Cpu2ToCpu1Data.sw_freq_hz = (float)val;
-                g_pending_cmd = 1U;
-            }
-            /* Echo back single register write */
-            memcpy(s_tx_buf, s_rx_buf, 6U);
-            tx_len = 6U;
-            break;
-        }
-
-        default:
-            return;   /* Unsupported function code – no response              */
-    }
-
-    if(tx_len == 0U) { return; }
-
-    /* Append CRC and transmit */
-    uint16_t resp_crc = MB_CRC16(s_tx_buf, tx_len);
-    s_tx_buf[tx_len++] = (uint8_t)(resp_crc & 0xFFU);
-    s_tx_buf[tx_len++] = (uint8_t)(resp_crc >> 8U);
-
-    /* Assert RS-485 TX direction */
-    GPIO_writePin(51U, 1U);
-
-    uint16_t i;
-    for(i = 0U; i < tx_len; i++)
-    {
-        SCI_writeCharBlockingFIFO(SCIB_BASE, s_tx_buf[i]);
-    }
-    /* Wait for TX complete then release bus */
-    while(SCI_getTxFIFOStatus(SCIB_BASE) != SCI_FIFO_TX0) {}
-    GPIO_writePin(51U, 0U);   /* RX mode */
+    /* Reset RX state — MB_RxTick can start collecting the next frame         */
+    s_mb.frame_ready = 0U;
+    s_mb.rx_len      = 0U;
+    s_mb.rx_silence  = 0U;
+    s_mb.rx_timeout  = 0U;
 }

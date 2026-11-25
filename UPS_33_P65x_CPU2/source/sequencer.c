@@ -55,6 +55,8 @@ static uint16_t s_stop_cmd       = 0U;     /* Stop command                   */
 static uint16_t s_bypass_cmd     = 0U;     /* Manual bypass command          */
 static uint16_t s_reset_cmd      = 0U;     /* Fault reset command            */
 
+extern volatile uint16_t g_pending_cmd;
+
 /* GPIO helpers for contactors (CPU1 owns these GPIOs; CPU2 must IPC command) */
 /* These direct GPIO calls are valid only if CPU2 takes ownership; else use IPC */
 static inline void InputContactor_Close(void)   { GPIO_writePin(86U, 1U); }
@@ -92,6 +94,15 @@ void Seq_Step(SequencerState_t *state,
               const Cpu1ToCpu2_t   *cpu1,
               Cpu2ToCpu1_t         *cmd)
 {
+    cmd->cmd_start_inverter  = 0U;
+    cmd->cmd_stop_inverter   = 0U;
+    cmd->cmd_start_rectifier = 0U;
+    cmd->cmd_stop_rectifier  = 0U;
+    cmd->cmd_start_bb        = 0U;
+    cmd->cmd_stop_bb         = 0U;
+    cmd->cmd_fault_reset     = 0U;
+    cmd->cmd_emergency_stop  = 0U;
+
     s_state_timer_ms++;
 
     SequencerState_t next_state = *state;
@@ -113,7 +124,6 @@ void Seq_Step(SequencerState_t *state,
          * IDLE: Wait for start command
          * ------------------------------------------------------------- */
         case SEQ_IDLE:
-            s_start_cmd = 0U;  /* Ignore stale start while in idle            */
             if(s_start_cmd)
             {
                 s_start_cmd = 0U;
@@ -124,6 +134,7 @@ void Seq_Step(SequencerState_t *state,
                 /* Command CPU1 to start rectifier */
                 cmd->cmd_start_rectifier = 1U;
                 cmd->vdc_ref_V           = 800.0f;   /* Default reference     */
+                g_pending_cmd = 1U;
                 next_state = SEQ_RECT_STARTING;
                 s_state_timer_ms = 0U;
             }
@@ -149,7 +160,7 @@ void Seq_Step(SequencerState_t *state,
                 s_state_timer_ms = 0U;
             }
             /* Fault from CPU1 */
-            if(cpu1->fault_flags)
+            if(cpu1->fault_flags || cpu1->fault_flags_ext)
             {
                 next_state = SEQ_FAULT;
                 s_state_timer_ms = 0U;
@@ -163,6 +174,7 @@ void Seq_Step(SequencerState_t *state,
             if(s_state_timer_ms > 100U)   /* Settle 100ms */
             {
                 cmd->cmd_start_inverter = 1U;
+                g_pending_cmd = 1U;
                 next_state = SEQ_INV_STARTING;
                 s_state_timer_ms = 0U;
             }
@@ -181,6 +193,7 @@ void Seq_Step(SequencerState_t *state,
                 cmd->cmd_start_bb            = 1U;
                 cmd->batt_chg_curr_ref_A     = 10.0f;   /* Default charge current */
                 cmd->batt_chg_volt_ref_V     = 552.0f;  /* CV charge voltage      */
+                g_pending_cmd = 1U;
                 next_state = SEQ_NORMAL;
                 s_state_timer_ms = 0U;
             }
@@ -189,7 +202,7 @@ void Seq_Step(SequencerState_t *state,
                 next_state = SEQ_FAULT;
                 s_state_timer_ms = 0U;
             }
-            if(cpu1->fault_flags) { next_state = SEQ_FAULT; }
+            if(cpu1->fault_flags || cpu1->fault_flags_ext) { next_state = SEQ_FAULT; }
             break;
 
         /* ---------------------------------------------------------------
@@ -202,11 +215,12 @@ void Seq_Step(SequencerState_t *state,
             {
                 /* Mains lost – inverter continues from battery */
                 cmd->cmd_stop_rectifier = 1U;
+                g_pending_cmd = 1U;
                 next_state = SEQ_BATT_MODE;
                 s_state_timer_ms = 0U;
             }
             /* CPU1 hardware fault */
-            if(cpu1->fault_flags)
+            if(cpu1->fault_flags || cpu1->fault_flags_ext)
             {
                 next_state = SEQ_FAULT;
                 s_state_timer_ms = 0U;
@@ -246,10 +260,11 @@ void Seq_Step(SequencerState_t *state,
             if(m->vin_avg_rms_V > INPUT_VOLT_PRESENT_V && s_state_timer_ms > 2000U)
             {
                 cmd->cmd_start_rectifier = 1U;
+                g_pending_cmd = 1U;
                 next_state = SEQ_RECT_STARTING;
                 s_state_timer_ms = 0U;
             }
-            if(cpu1->fault_flags) { next_state = SEQ_FAULT; }
+            if(cpu1->fault_flags || cpu1->fault_flags_ext) { next_state = SEQ_FAULT; }
             if(s_stop_cmd)        { s_stop_cmd = 0U; next_state = SEQ_SHUTDOWN; }
             break;
 
@@ -319,7 +334,7 @@ void Seq_Step(SequencerState_t *state,
             {
                 next_state = SEQ_BATT_MODE;  /* SOC recovered                */
             }
-            if(cpu1->fault_flags) { next_state = SEQ_FAULT; }
+            if(cpu1->fault_flags || cpu1->fault_flags_ext) { next_state = SEQ_FAULT; }
             break;
 
         /* ---------------------------------------------------------------
@@ -336,17 +351,20 @@ void Seq_Step(SequencerState_t *state,
             {
                 /* Phase 2: Stop inverter                                    */
                 cmd->cmd_stop_inverter = 1U;
+                g_pending_cmd = 1U;
             }
             else if(s_state_timer_ms < 3000U)
             {
                 /* Phase 3: Stop rectifier                                   */
                 cmd->cmd_stop_rectifier = 1U;
                 InputContactor_Open();
+                g_pending_cmd = 1U;
             }
             else
             {
                 /* Phase 4: Stop buck-boost                                  */
                 cmd->cmd_stop_bb = 1U;
+                g_pending_cmd = 1U;
                 next_state = SEQ_IDLE;
                 s_state_timer_ms = 0U;
             }
@@ -357,6 +375,7 @@ void Seq_Step(SequencerState_t *state,
          * ------------------------------------------------------------- */
         case SEQ_FAULT:
             cmd->cmd_emergency_stop = 1U;
+            g_pending_cmd = 1U;
             OutputContactor_Open();
             InputContactor_Open();
             STSW_Open();
@@ -365,6 +384,7 @@ void Seq_Step(SequencerState_t *state,
                 s_reset_cmd = 0U;
                 cmd->cmd_fault_reset    = 1U;
                 cmd->cmd_emergency_stop = 0U;
+                g_pending_cmd = 1U;
                 next_state = SEQ_IDLE;
                 s_state_timer_ms = 0U;
             }
@@ -385,13 +405,4 @@ void Seq_Step(SequencerState_t *state,
         IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_SEQ_STATE);
     }
 
-    /* Clear one-shot command flags after sending */
-    cmd->cmd_start_inverter  = 0U;
-    cmd->cmd_stop_inverter   = 0U;
-    cmd->cmd_start_rectifier = 0U;
-    cmd->cmd_stop_rectifier  = 0U;
-    cmd->cmd_start_bb        = 0U;
-    cmd->cmd_stop_bb         = 0U;
-    cmd->cmd_fault_reset     = 0U;
-    cmd->cmd_emergency_stop  = 0U;
 }

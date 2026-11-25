@@ -7,7 +7,7 @@
  *   .TI.ramfunc  LOAD flash → RUN RAMD0  (0x00C000, 16 KB, PAGE 0)
  *   Cla1Prog     LOAD flash → RUN RAMLS8_9_CLA (0x004000, PAGE 0)
  *   .text scatter-loads across FLASH_BANK0 | FLASH_BANK1
- *   Data sections in PAGE 1 RAMLS / RAMD / RAMGS regions
+ *   Data sections in PAGE 1 RAMLS / RAMGS regions
  *   IPC message RAMs: CPU1TOCPU2RAM / CPU2TOCPU1RAM
  *
  * CPU1 owns FLASH_BANK0 (0x080000) and FLASH_BANK1 (0x0A0000).
@@ -39,13 +39,13 @@ PAGE 1:  /* Data space */
     RAMLS0LS1LS2    : origin = 0x008000, length = 0x001800  /* 6 KB             */
 
     /* LS3-LS7: CPU-only local shared RAM                                       */
-    RAMLS3          : origin = 0x009800, length = 0x000800  /* 2 KB – stack     */
-    RAMLS4          : origin = 0x00A000, length = 0x000800  /* 2 KB             */
+    RAMLS3LS4       : origin = 0x009800, length = 0x001000  /* 4 KB – stack     */
     RAMLS5          : origin = 0x00A800, length = 0x000800  /* 2 KB             */
     RAMLS6          : origin = 0x00B000, length = 0x000800  /* 2 KB             */
     RAMLS7          : origin = 0x00B800, length = 0x000800  /* 2 KB             */
 
-    /* D-RAM banks (RAMD0 used as PAGE 0 ramfunc, remaining for data)          */
+    /* D-RAM banks D2-D5 are released to CPU2 by CPU1 at startup. RAMD0 stays
+     * CPU1-owned for ramfunc execution.                                        */
     RAMD2           : origin = 0x01A000, length = 0x002000  /* 8 KB             */
     RAMD3           : origin = 0x01C000, length = 0x002000  /* 8 KB             */
     RAMD4           : origin = 0x01E000, length = 0x002000  /* 8 KB             */
@@ -133,18 +133,20 @@ SECTIONS
    /* -------------------------------------------------------------------------
     * CPU1 data sections
     * ---------------------------------------------------------------------- */
-   .stack              : > RAMLS3,        PAGE = 1
-   .bss                : > RAMD2,         PAGE = 1
-   .data               : > RAMD2,         PAGE = 1
-   .sysmem             : > RAMD2,         PAGE = 1
-   .esysmem            : > RAMD2,         PAGE = 1
-   .rect_ctrl          : > RAMD2,         PAGE = 1  /* RectifierCtrl_t state    */
-   .inv_ctrl           : > RAMD3,         PAGE = 1  /* InverterCtrl_t state     */
-   .bb_ctrl            : > RAMD4,         PAGE = 1  /* BuckBoostCtrl_t state    */
-   .dcbal_ctrl         : > RAMD4,         PAGE = 1  /* DcBalancerCtrl_t state   */
-   .prot_data          : > RAMD5,         PAGE = 1  /* Protection state         */
-   .fan_data           : > RAMD5,         PAGE = 1  /* FanCtrl_t state + temps  */
-   .pwm_data           : > RAMGS0,        PAGE = 1  /* PWM duty/period buffers  */
-   .adc_data           : > RAMGS1,        PAGE = 1  /* ADC raw + scaled buffers */
-   .cio                : > RAMGS2,        PAGE = 1
+   .stack              : > RAMLS3LS4,     PAGE = 1
+   .rect_ctrl          : > RAMGS0,        PAGE = 1  /* RectifierCtrl_t state    */
+   .inv_ctrl           : > RAMGS1,        PAGE = 1  /* InverterCtrl_t state     */
+   .bb_ctrl            : > RAMGS2,        PAGE = 1  /* BuckBoostCtrl_t state    */
+   .dcbal_ctrl         : > RAMGS2,        PAGE = 1  /* DcBalancerCtrl_t state   */
+   .prot_data          : > RAMGS3,        PAGE = 1  /* Protection state         */
+   .fan_data           : > RAMGS3,        PAGE = 1  /* FanCtrl_t state + temps  */
+   .pwm_data           : > RAMGS4,        PAGE = 1  /* PWM duty/period buffers  */
+   .adc_data           : > RAMLS5,        PAGE = 1  /* ADC raw + scaled buffers */
+   .cio                : > RAMM1,         PAGE = 1
+   .sysmem             : > RAMLS6,        PAGE = 1
+   .esysmem            : > RAMLS7,        PAGE = 1
+   .bss                : >> RAMGS4 | RAMLS5 | RAMLS6 | RAMLS7,
+                          PAGE = 1
+   .data               : >> RAMGS4 | RAMLS5 | RAMLS6 | RAMLS7,
+                          PAGE = 1
 }

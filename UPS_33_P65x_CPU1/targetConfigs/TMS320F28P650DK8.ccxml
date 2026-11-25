@@ -16,6 +16,9 @@
                         <subpath id="Subpath_1">
                             <property Type="numericfield" Value="0x11" desc="Port Number_0" id="Port Number"/>
                         </subpath>
+                        <subpath id="Subpath_0">
+                            <cpu XML_version="1.2" id="C28xx_CPU1" HW_revision="1.0" isa="TMS320C28xx" desc="C28xx_CPU1" description="C28xxCPU"/>
+                        </subpath>
                     </router>
                 </device>
             </platform>

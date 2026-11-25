@@ -41,6 +41,8 @@
 
 /* External ADC shadow (written by CLA Task1) */
 extern CpuAdcShadow_t g_adc_shadow;
+/* B9: Direct access to inverter output current (replaces CAN feedforward) */
+extern InverterCtrl_t g_inv;
 
 #define PI_F     3.14159265f
 #define TWO_PI_F (2.0f * PI_F)
@@ -123,6 +125,14 @@ static void DQ_PosNeg_To_ABC_Rect(const VecDQ_t *pos, const VecDQ_t *neg,
     abc->c = -0.5f * alpha - 0.8660254f * beta;
 }
 
+static uint32_t RectMsToTicks(uint16_t delay_ms)
+{
+    uint32_t ticks;
+    if(delay_ms == 0U) { return 1UL; }
+    ticks = (uint32_t)delay_ms * ((uint32_t)SAMP_FREQ_DEFAULT_HZ / 1000UL);
+    return (ticks == 0UL) ? 1UL : ticks;
+}
+
 /* ============================================================================
  * Rectifier_Init()
  * ========================================================================== */
@@ -134,9 +144,24 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     p->vdc_variable_mode = 0U;    /* Fixed DC bus by default                  */
     p->input_uv_V      = (float)INPUT_UV_TRIP_V;
     p->input_ov_V      = (float)INPUT_OV_TRIP_V;
-    p->input_freq_min_hz = 49.0f;
-    p->input_freq_max_hz = 51.0f;
+    /* Broad by default (matches the SPLL's 45-65 Hz clamp below) so EITHER
+     * a 50 Hz or 60 Hz grid can qualify on first acquisition --
+     * Rectifier_DetectGridNominal() narrows this to a tight +-1 Hz window
+     * around whichever nominal gets classified, unless input_freq_min/max
+     * have been set to a custom value via Modbus. */
+    p->input_freq_min_hz = 45.0f;
+    p->input_freq_max_hz = 65.0f;
+    p->input_freq_window_custom = 0U;
+    p->input_ok_V      = (float)INPUT_UV_TRIP_V + 10.0f;
+    p->input_ok_delay_ms = 5000U;
+    p->input_fail_delay_ms = 100U;
+    p->fast_mains_fail_V = (float)INPUT_UV_TRIP_V;
+    p->fast_mains_fail_delay_ms = 1U;
+    p->fast_mains_ov_V = (float)INPUT_OV_TRIP_V;
     p->vff_gain        = 1.0f;
+    p->vff_target      = 1.0f;   /* B4: ramp target initialised to same value  */
+    p->dvdt_ff_gain    = 0.0f;   /* B1: disabled until set via params          */
+    p->vbus_dvdt_deadband_V = 5.0f; /* B1: 5 V deadband before integrator decay*/
     p->harm_gain       = 1.0f;
     p->ctrl_gain       = 1.0f;
     p->zero_seq_gain   = 0.0f;
@@ -180,12 +205,16 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     p->id_neg_pi = p->id_pi;
     p->iq_neg_pi = p->iq_pi;
 
-    /* SPLL PI: tuned for ~5 Hz phase-lock bandwidth                         */
+    /* SPLL PI: tuned for ~5 Hz phase-lock bandwidth.
+     * Clamp widened to 45-65 Hz so the PLL can physically track either a
+     * 50 Hz or 60 Hz grid -- see Rectifier_DetectGridNominal() for the
+     * tight acceptance window snapped around whichever is detected. */
     p->spll_pi.kp     = 100.0f;
     p->spll_pi.ki     = 1000.0f;
     p->spll_pi.out_min = TWO_PI_F * 45.0f;   /* ω at 45 Hz                  */
-    p->spll_pi.out_max = TWO_PI_F * 55.0f;   /* ω at 55 Hz                  */
+    p->spll_pi.out_max = TWO_PI_F * 65.0f;   /* ω at 65 Hz                  */
     p->spll_omega      = TWO_PI_F * GRID_FREQ_NOM_HZ;
+    p->grid_freq_nom_hz = GRID_FREQ_NOM_HZ;  /* Default until auto-detected */
 
     /* ADALINE harmonic current compensator slots — active: 3,5,7,11,13. */
     uint16_t orders[HARM_NUM_ORDERS] = {3U, 5U, 7U, 9U, 11U, 13U};
@@ -201,6 +230,36 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
         p->harm_b[i].W_sin = 0.0f;       p->harm_b[i].W_cos = 0.0f;
     }
     p->harm_enable = HARM_ENABLE_MASK_DEFAULT;
+}
+
+/* ============================================================================
+ * Rectifier_RescaleGains()
+ * Rectifier_Init() sets vdc_pi/id_pi/iq_pi/spll_pi.ki as literal constants
+ * correct at Ts = 1/SW_FREQ_DEFAULT_HZ (Rectifier_Step runs once per Fsw
+ * cycle). Those constants are only ever set once, at boot -- but a custom
+ * Fsw is applied later (PWM_SetRectifierTiming(), main_cpu1.c), after
+ * Rectifier_Init() has already run, so the ki values would otherwise stay
+ * frozen at the default-Fsw tuning forever. Call this once, right after
+ * PWM_SetRectifierTiming() actually changes Fsw, to rescale every affected
+ * ki by (Ts_new/Ts_default) -- preserves today's tuning exactly at the
+ * compiled default (ratio = 1) and scales it proportionally at any other
+ * Fsw, keeping the same effective closed-loop bandwidth. Does not touch
+ * kp (a per-call proportional gain, not Ts-dependent) or any Modbus-
+ * settable parameter (Rectifier_ApplyParams() owns those).
+ * ========================================================================== */
+void Rectifier_RescaleGains(RectifierCtrl_t *p)
+{
+    float ts_default = 1.0f / (float)SW_FREQ_DEFAULT_HZ;
+    float ts_new = 2.0f * (float)EPWM_getTimeBasePeriod(EPWM1_BASE)
+                        / (float)CPU_FREQ_HZ;
+    float ratio = ts_new / ts_default;
+
+    p->vdc_pi.ki    *= ratio;
+    p->id_pi.ki     *= ratio;
+    p->iq_pi.ki     *= ratio;
+    p->id_neg_pi.ki *= ratio;
+    p->iq_neg_pi.ki *= ratio;
+    p->spll_pi.ki   *= ratio;
 }
 
 /* ============================================================================
@@ -250,6 +309,29 @@ void Rectifier_Step(RectifierCtrl_t *p)
     p->spll_angle += p->spll_omega * ts_sw;
     if(p->spll_angle > 2.0f * 3.14159265f) { p->spll_angle -= 2.0f * 3.14159265f; }
 
+    /* -------------------------------------------------------------------
+     * D3: Grid phase reversal detection — atan2 of input αβ vector
+     * Normal sequence: angle advances (delta > 0 each Fsw call).
+     * Reversed sequence: angle retreats (delta < 0 consistently).
+     * Asymmetric counter: +100 to confirm (12.5 ms @ 8 kHz), −300 to clear.
+     * ------------------------------------------------------------------ */
+    {
+        static float s_vin_theta_prev = 0.0f;
+        float theta_inst = atan2f(p->vin_ab_V.beta, p->vin_ab_V.alpha);
+        float delta = theta_inst - s_vin_theta_prev;
+        if(delta >  PI_F) { delta -= TWO_PI_F; }
+        if(delta < -PI_F) { delta += TWO_PI_F; }
+        s_vin_theta_prev = theta_inst;
+        /* Normal: delta > 0 (advancing). Reversed: delta < 0 */
+        if(delta < -0.02f && delta > -1.0f) {
+            if(p->input_phase_rev_count < 100) { p->input_phase_rev_count++; }
+        } else if(delta > 0.02f) {
+            if(p->input_phase_rev_count > -300) { p->input_phase_rev_count--; }
+        }
+        if(p->input_phase_rev_count >= 100)  { p->input_phase_reversed = 1U; }
+        if(p->input_phase_rev_count <= -300) { p->input_phase_reversed = 0U; }
+    }
+
     /* Lock detection is parameterised through the acceptable input window. */
     p->grid_locked = ((p->spll_freq_hz >= p->input_freq_min_hz) &&
                       (p->spll_freq_hz <= p->input_freq_max_hz)) ? 1U : 0U;
@@ -270,9 +352,86 @@ void Rectifier_Step(RectifierCtrl_t *p)
     }
     p->input_peak_V = sqrtf(p->vin_ab_V.alpha * p->vin_ab_V.alpha +
                             p->vin_ab_V.beta  * p->vin_ab_V.beta);
-    p->input_ok = (p->grid_locked &&
-                   (p->input_peak_V >= p->input_uv_V) &&
-                   (p->input_peak_V <= p->input_ov_V)) ? 1U : 0U;
+    {
+        uint16_t in_window = (p->grid_locked &&
+                              (p->input_peak_V >= p->input_uv_V) &&
+                              (p->input_peak_V <= p->input_ov_V)) ? 1U : 0U;
+        uint16_t ok_window = (p->grid_locked &&
+                              (p->input_peak_V >= p->input_ok_V) &&
+                              (p->input_peak_V <= p->input_ov_V)) ? 1U : 0U;
+
+        if((p->fast_mains_fail_V > 0.0f) &&
+           (p->input_peak_V <= p->fast_mains_fail_V))
+        {
+            p->fast_mains_fail_count++;
+            if(p->fast_mains_fail_count >= RectMsToTicks(p->fast_mains_fail_delay_ms))
+            {
+                p->input_ok = 0U;
+                p->input_fail_count = 0UL;
+                p->input_ok_count = 0UL;
+            }
+        }
+        else
+        {
+            p->fast_mains_fail_count = 0UL;
+        }
+
+        if((p->fast_mains_ov_V > 0.0f) &&
+           (p->input_peak_V >= p->fast_mains_ov_V))
+        {
+            p->fast_mains_ov_count++;
+            if(p->fast_mains_ov_count >= RectMsToTicks(p->fast_mains_fail_delay_ms))
+            {
+                p->input_ok = 0U;
+                p->input_fail_count = 0UL;
+                p->input_ok_count = 0UL;
+            }
+        }
+        else
+        {
+            p->fast_mains_ov_count = 0UL;
+        }
+
+        if(!in_window)
+        {
+            p->input_fail_count++;
+            if(p->input_fail_count >= RectMsToTicks(p->input_fail_delay_ms))
+            {
+                p->input_ok = 0U;
+                p->input_ok_count = 0UL;
+            }
+        }
+        else
+        {
+            p->input_fail_count = 0UL;
+        }
+
+        if(ok_window)
+        {
+            p->input_ok_count++;
+            if(p->input_ok_count >= RectMsToTicks(p->input_ok_delay_ms))
+            {
+                p->input_ok = 1U;
+            }
+        }
+        else
+        {
+            p->input_ok_count = 0UL;
+        }
+
+        /* test_mode==1: forced bench start -- force input_ok regardless of
+         * the detection above (ref UPS_Rect_P65x TEST_MODE's
+         * SW1.Input_Fail=0/Input_Volt.UV_Flag=0/OK_Flag=1 override). Only
+         * skips input qualification -- RECT_SEQ_PRECHARGE still requires
+         * the DC bus to actually charge. */
+        if(p->test_mode == 1U)
+        {
+            p->input_ok          = 1U;
+            p->input_fail_count  = 0UL;
+            p->fast_mains_fail_count = 0UL;
+            p->fast_mains_ov_count   = 0UL;
+        }
+    }
 
     /* -------------------------------------------------------------------
      * Step 4: Clarke + Park on input current, then EMAVG filter (α=0.9)
@@ -294,24 +453,44 @@ void Rectifier_Step(RectifierCtrl_t *p)
     /* -------------------------------------------------------------------
      * Step 5: Inner current loop (dq)
      * id_ref comes from outer DC bus loop (Rectifier_VdcStep, runs at Fsw)
-     * iq_ref = 0 for unity power factor
+     * B3: iq_ref from ramped reactive power reference (default 0 = unity PF)
      * Use EMAVG-filtered dq currents to reject switching ripple.
      * Feed-forward: add vd/vq to decouple (cross-coupling terms ωL·iq, ωL·id)
      * ------------------------------------------------------------------ */
     {
+        /* B3: Reactive power reference ramp (0.0001 pu/sample) */
+#define Q_RECT_RAMP_RATE  0.0001f
+        if(p->rect_q_ref_pu < p->rect_q_ref_target_pu)
+        {
+            p->rect_q_ref_pu += Q_RECT_RAMP_RATE;
+            if(p->rect_q_ref_pu > p->rect_q_ref_target_pu)
+            {
+                p->rect_q_ref_pu = p->rect_q_ref_target_pu;
+            }
+        }
+        else if(p->rect_q_ref_pu > p->rect_q_ref_target_pu)
+        {
+            p->rect_q_ref_pu -= Q_RECT_RAMP_RATE;
+            if(p->rect_q_ref_pu < p->rect_q_ref_target_pu)
+            {
+                p->rect_q_ref_pu = p->rect_q_ref_target_pu;
+            }
+        }
+        p->iq_ref_A = p->rect_q_ref_pu * p->rated_current_A;
+
+        /* DC midpoint balance correction added to iq reference */
         float iq_bias_limit = 0.25f * p->rated_current_A;
         float dc_imbalance_V = g_adc_shadow.vdc_pos_V - g_adc_shadow.vdc_neg_V;
-
-        p->iq_ref_A = 0.0f;
         if((p->zero_seq_gain > 0.0f) &&
            (p->rated_current_A > 0.0f) &&
            (p->vdc_meas_V > 50.0f))
         {
-            p->iq_ref_A = p->zero_seq_gain *
-                          (dc_imbalance_V / p->vdc_meas_V) *
-                          p->rated_current_A;
-            if(p->iq_ref_A > iq_bias_limit)  { p->iq_ref_A = iq_bias_limit; }
-            if(p->iq_ref_A < -iq_bias_limit) { p->iq_ref_A = -iq_bias_limit; }
+            float iq_seq = p->zero_seq_gain *
+                           (dc_imbalance_V / p->vdc_meas_V) *
+                           p->rated_current_A;
+            if(iq_seq > iq_bias_limit)  { iq_seq = iq_bias_limit; }
+            if(iq_seq < -iq_bias_limit) { iq_seq = -iq_bias_limit; }
+            p->iq_ref_A += iq_seq;
         }
     }
 
@@ -322,6 +501,19 @@ void Rectifier_Step(RectifierCtrl_t *p)
     float iq_err = p->iq_ref_A - p->iin_filt_q;
     float id_neg_err = p->id_neg_ref_A - p->iin_neg_filt_d;
     float iq_neg_err = p->iq_neg_ref_A - p->iin_neg_filt_q;
+
+    /* B4: VFF gain soft ramp (0.0001 pu/sample) */
+#define VFF_RECT_RAMP_RATE  0.0001f
+    if(p->vff_gain < p->vff_target)
+    {
+        p->vff_gain += VFF_RECT_RAMP_RATE;
+        if(p->vff_gain > p->vff_target) { p->vff_gain = p->vff_target; }
+    }
+    else if(p->vff_gain > p->vff_target)
+    {
+        p->vff_gain -= VFF_RECT_RAMP_RATE;
+        if(p->vff_gain < p->vff_target) { p->vff_gain = p->vff_target; }
+    }
 
     /* Feed-forward voltage (grid voltage in dq, normalised to Vdc/2)        */
     if(p->vdc_meas_V > 50.0f)
@@ -474,14 +666,26 @@ void Rectifier_AdaptiveStep(RectifierCtrl_t *p)
  * ========================================================================== */
 void Rectifier_VdcStep(RectifierCtrl_t *p)
 {
-    if(!p->enabled) { p->id_ref_A = 0.0f; return; }
+    if(!p->enabled) { p->id_ref_A = 0.0f; p->dvdt_ff = 0.0f; return; }
 
     p->vdc_meas_V = g_adc_shadow.vdc_total_V;
 
+    /* B1: DC bus dV/dt feedforward ---------------------------------------- */
+    float dvBus_dt = p->vdc_meas_V - p->vdc_prev_V;
+    p->vdc_prev_V = p->vdc_meas_V;
+    p->dvdt_ff = p->dvdt_ff_gain * dvBus_dt;
+
     float vdc_err = p->vdc_ref_V - p->vdc_meas_V;
 
+    /* B1: Decay integrator when bus is rising but still below reference.     *
+     * Prevents integrator wind-up fighting the dV/dt transient.             */
+    if((vdc_err > p->vbus_dvdt_deadband_V) && (dvBus_dt > 0.0f))
+    {
+        p->vdc_pi.integrator *= 0.95f;
+    }
+
     /* PI step — output is clamped by the parameterised current limits.      */
-    p->id_ref_A = PI_Step(&p->vdc_pi, vdc_err);
+    p->id_ref_A = PI_Step(&p->vdc_pi, vdc_err) - p->dvdt_ff;
 
     {
         float curr_limit = p->curr_ref_limit_A;
@@ -533,6 +737,19 @@ void Rectifier_VdcStep(RectifierCtrl_t *p)
         if(p->id_ref_A > import_limit_A)  { p->id_ref_A = import_limit_A; }
         if(p->id_ref_A < -export_limit_A) { p->id_ref_A = -export_limit_A; }
     }
+
+    /* B9: Inverter output current feedforward (direct variable, replaces CAN) *
+     * Anticipates DC bus load from inverter output; vin_dq_V.d uses previous  *
+     * sample (updated in Rectifier_Step which runs after VdcStep).             */
+    if(p->dc_ff_gain > 0.0f)
+    {
+        float vin_d = p->vin_dq_V.d;
+        if(vin_d < 50.0f) { vin_d = 50.0f; }  /* Guard divide-by-zero / low Vin */
+        float id_ff_A = g_inv.filt_iout_pos_d * p->dc_ff_gain
+                        * GRID_VOLTAGE_PEAK_V / vin_d;
+        p->id_ref_A += id_ff_A;
+    }
+
     /* Clamp id_ref to walk-in limit (positive current only on startup)        */
     if(p->id_ref_A > p->id_walkin_limit_A)
     {
@@ -551,6 +768,27 @@ void Rectifier_SetVdcRef(RectifierCtrl_t *p, float vdc_ref_V)
     }
 }
 
+/* ============================================================================
+ * Rectifier_DetectGridNominal()
+ * 50/60 Hz auto-sensing. By the time this is called, the SPLL has already
+ * held lock inside the broad 45-65 Hz band (p->spll_pi.out_min/out_max,
+ * see Rectifier_Init()) for the sequencer's grid-qualify duration, so
+ * p->spll_freq_hz is a settled estimate. 55 Hz is the midpoint between the
+ * two standards. Snaps to a tight +-1 Hz window unless the technician has
+ * already set a custom window via Modbus (input_freq_window_custom).
+ * ========================================================================== */
+void Rectifier_DetectGridNominal(RectifierCtrl_t *p)
+{
+    float nom = (p->spll_freq_hz >= 55.0f) ? 60.0f : 50.0f;
+    p->grid_freq_nom_hz = nom;
+
+    if(!p->input_freq_window_custom)
+    {
+        p->input_freq_min_hz = nom - 1.0f;
+        p->input_freq_max_hz = nom + 1.0f;
+    }
+}
+
 void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
                            const volatile Cpu2ToCpu1_t *par)
 {
@@ -559,7 +797,7 @@ void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
     {
         p->vdc_ref_V = par->rect_dc_voltage_ref_V;
     }
-    if(par->rect_g_vff > 0.0f)             { p->vff_gain = par->rect_g_vff; }
+    if(par->rect_g_vff > 0.0f)             { p->vff_target = par->rect_g_vff; } /* B4: ramp to new target */
     if(par->rect_g_hc > 0.0f)              { p->harm_gain = par->rect_g_hc; }
     if(par->rect_g_recc > 0.0f)            { p->ctrl_gain = par->rect_g_recc; }
     if(par->rect_g_iz > 0.0f)              { p->zero_seq_gain = par->rect_g_iz; }
@@ -574,9 +812,41 @@ void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
     if(par->rect_oc_delay_ms > 0U)         { p->oc_delay_ms = par->rect_oc_delay_ms; }
     if(par->input_uv_V > 0.0f)             { p->input_uv_V = par->input_uv_V; }
     if(par->input_ov_V > 0.0f)             { p->input_ov_V = par->input_ov_V; }
-    if(par->input_freq_min_hz > 0.0f)      { p->input_freq_min_hz = par->input_freq_min_hz; }
-    if(par->input_freq_max_hz > 0.0f)      { p->input_freq_max_hz = par->input_freq_max_hz; }
+    if(par->input_freq_min_hz > 0.0f)
+    {
+        p->input_freq_min_hz = par->input_freq_min_hz;
+        p->input_freq_window_custom = 1U;  /* Technician override -- stop
+                                             * auto-detection from touching it */
+    }
+    if(par->input_freq_max_hz > 0.0f)
+    {
+        p->input_freq_max_hz = par->input_freq_max_hz;
+        p->input_freq_window_custom = 1U;
+    }
+    if(par->input_ok_V > 0.0f)             { p->input_ok_V = par->input_ok_V; }
+    if(par->input_ok_delay_ms > 0U)        { p->input_ok_delay_ms = par->input_ok_delay_ms; }
+    if(par->input_fail_delay_ms > 0U)      { p->input_fail_delay_ms = par->input_fail_delay_ms; }
+    if(par->fast_mains_fail_V > 0.0f)      { p->fast_mains_fail_V = par->fast_mains_fail_V; }
+    if(par->fast_mains_fail_delay_ms > 0U) { p->fast_mains_fail_delay_ms = par->fast_mains_fail_delay_ms; }
+    if(par->fast_mains_ov_V > 0.0f)        { p->fast_mains_ov_V = par->fast_mains_ov_V; }
     p->harm_enable = par->rect_harm_enable & HARM_ENABLE_MASK_DEFAULT;
+
+    /* test_mode: unconditional -- 0 is a valid, meaningful value, unlike
+     * the ">0 means apply" params above. See RectifierCtrl_t's own
+     * comment (ups_control.h) and Rectifier_Step()/BuckBoost_Step(). */
+    p->test_mode = par->rect_test_mode;
+
+    /* --- E_mu: Uniform ADALINE learning rate for all harmonic orders ------ */
+    if(par->rect_harm_mu > 0.0f && par->rect_harm_mu < 1.0f)
+    {
+        uint16_t i;
+        for(i = 0U; i < HARM_NUM_ORDERS; i++)
+        {
+            p->harm_r[i].mu = par->rect_harm_mu;
+            p->harm_y[i].mu = par->rect_harm_mu;
+            p->harm_b[i].mu = par->rect_harm_mu;
+        }
+    }
 
     if(par->ip_i_pos_id_kp > 0.0f) { p->id_pi.kp = par->ip_i_pos_id_kp; }
     if(par->ip_i_pos_id_ki > 0.0f) { p->id_pi.ki = par->ip_i_pos_id_ki; }
@@ -626,8 +896,12 @@ void Rectifier_Enable(RectifierCtrl_t *p)
     p->id_walkin_limit_A = 0.0f;  /* Reset walk-in ramp on each enable        */
     p->iin_filt_d        = 0.0f;  /* Reset EMAVG filter state                 */
     p->iin_filt_q        = 0.0f;
+    p->vdc_prev_V        = p->vdc_meas_V;  /* B1: prevent derivative spike    */
+    p->dvdt_ff           = 0.0f;           /* B1: clear feedforward state      */
+    p->input_phase_rev_count = 0;          /* D3: reset phase reversal counter */
+    p->input_phase_reversed  = 0U;         /* D3: clear phase reversal flag    */
     p->enabled = 1U;
-    GPIO_writePin(66U, 0U);    /* Clear Rect Block output (pin112)            */
+    GPIO_writePin(RECT_BLOCK, 0U);   /* Clear Rect Block output (pin112) */
     PWM_EnableRectifier();
 }
 
@@ -637,7 +911,7 @@ void Rectifier_Disable(RectifierCtrl_t *p)
     p->input_ok = 0U;
     p->active_power_kW = 0.0f;
     PWM_DisableRectifier();
-    GPIO_writePin(66U, 1U);    /* Assert Rect Block (pin112)                  */
+    GPIO_writePin(RECT_BLOCK, 1U);   /* Assert Rect Block (pin112) */
     /* Reset integrators */
     p->id_pi.integrator = 0.0f;
     p->iq_pi.integrator = 0.0f;

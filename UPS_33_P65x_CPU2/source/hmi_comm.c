@@ -1,225 +1,956 @@
 /*******************************************************************************
  * hmi_comm.c
- * TMS320F28P650DK8  –  UPS_33_P65x  CPU2
- * HMI Communication – SCIA (GPIO12 TX pin4, GPIO13 RX pin5, GPIO53 DE pin97)
- * Protocol: Custom RS-485 ASCII or binary protocol for HMI display panel.
- * Baud rate: 115200 (HMI panel setting).
+ * TMS320F28P650DK8  -  UPS_33_P65x  CPU2
+ * HMI Modbus RTU Slave - SCIA (GPIO12 TX pin4, GPIO13 RX pin5, GPIO53 DE pin97)
+ * Baud rate: 38400, 8N1
  *
- * Frame format (binary, little-endian):
- *   [0x55][0xAA][LEN(1)][CMD(1)][PAYLOAD(LEN bytes)][CRC8(1)]
- *
- * Commands from HMI:
- *   0x01: Request status page
- *   0x02: Request metering page
- *   0x03: Request fault log
- *   0x10: Set time (sync RTC)
- *   0x20: Send control command (start/stop/reset)
- *
- * Response from UPS:
- *   0x81: Status page data
- *   0x82: Metering page data
- *   0x83: Fault log page
+ * Supported Modbus functions:
+ *   FC03: Read Holding Registers   - HMI setting parameters
+ *   FC04: Read Input Registers     - metering map from Input Regs tab
+ *   FC05: Write Single Coil        - command coils
+ *   FC06: Write Single Register    - HMI setting parameters
+ *   FC10: Write Multiple Registers - HMI setting parameters
  ******************************************************************************/
 
 #include "../include/F28P65x_Device.h"
+#include "../include/modbus_regs.h"
+#include "../include/rtc_ds1390.h"
 #include "../include/ups_metering.h"
+#include "../include/ipc_shared.h"
 #include <string.h>
 
-#define HMI_BAUD            115200U
-#define HMI_SOF1            0x55U
-#define HMI_SOF2            0xAAU
-#define HMI_MAX_PAYLOAD     128U
-#define HMI_FRAME_OVERHEAD  5U   /* SOF1+SOF2+LEN+CMD+CRC = 5 bytes */
+#define HMI_BAUD                 38400UL
+#define HMI_SLAVE_ADDR_DEFAULT   1U
+#define HMI_SLAVE_ADDR_MIN       1U
+#define HMI_SLAVE_ADDR_MAX       247U
+#define HMI_MAX_ADU              256U
+#define HMI_MAX_READ_REGS        125U
+#define HMI_MAX_WRITE_REGS       123U
+#define HMI_RX_SILENCE_TICKS     5U
+#define HMI_RX_TIMEOUT_TICKS     1000U
+#define HMI_TX_GUARD_TICKS       4U
+#define HMI_TX_DE_HOLD_TICKS     2U
 
-#define HMI_CMD_STATUS      0x01U
-#define HMI_CMD_METERING    0x02U
-#define HMI_CMD_FAULT_LOG   0x03U
-#define HMI_CMD_SET_TIME    0x10U
-#define HMI_CMD_CONTROL     0x20U
+#define HMI_FC_READ_HOLD_REGS    0x03U
+#define HMI_FC_READ_INPUT_REGS   0x04U
+#define HMI_FC_WRITE_SINGLE_COIL 0x05U
+#define HMI_FC_WRITE_SINGLE_REG  0x06U
+#define HMI_FC_WRITE_MULTI_REGS  0x10U
 
-#define HMI_RESP_STATUS     0x81U
-#define HMI_RESP_METERING   0x82U
-#define HMI_RESP_FAULT_LOG  0x83U
+#define HMI_EX_ILLEGAL_FUNC      0x01U
+#define HMI_EX_ILLEGAL_ADDR      0x02U
+#define HMI_EX_ILLEGAL_VALUE     0x03U
+#define HMI_EX_SLAVE_FAILURE     0x04U
+
+#define HMI_COIL_CMD_ON          0x0100U
+#define HMI_COIL_CMD_OFF         0x0101U
+#define HMI_COIL_CMD_FAULT_RESET 0x0102U
+#define HMI_COIL_CMD_COUNT       3U
+#define HMI_COIL_ON_VALUE        0xFF00U
+#define HMI_COIL_OFF_VALUE       0x0000U
+#define HMI_HOLD_REG_COUNT       MB_HOLD_TOTAL_REGS
+
+#define HMI_DC_TOTAL_DISPLAY_MAX_V   1800.0f
+#define HMI_DC_RAIL_DISPLAY_MAX_V    900.0f
+#define HMI_BATT_DISPLAY_MAX_V       700.0f
+
+
+/* Set CPU2_HMI_MONITOR_TEST_BITS_ENABLE to 1 only for UPS Monitor/HMI checks.
+ * These values override the CPU1 fault/status input registers exported by HMI. */
+#define CPU2_HMI_MONITOR_TEST_BITS_ENABLE   1U
+#define CPU2_HMI_MONITOR_TEST_STATUS_FLAGS  (CPU1_STATUS_INV_RUNNING | \
+                                             CPU1_STATUS_RECT_RUNNING | \
+                                             CPU1_STATUS_BB_RUNNING | \
+                                             CPU1_STATUS_BYPASS_SYNC | \
+                                             CPU1_STATUS_GRID_LOCKED | \
+                                             CPU1_STATUS_DC_BUS_OK | \
+                                             CPU1_STATUS_INV_OL_ALARM | \
+                                             CPU1_STATUS_BYP_UV | \
+                                             CPU1_STATUS_OUT_OV)
+#define CPU2_HMI_MONITOR_TEST_FAULT_FLAGS   (CPU1_FAULT_INV_OC | \
+                                             CPU1_FAULT_DSAT_INV_U | \
+                                             CPU1_FAULT_OUT_UV | \
+                                             CPU1_FAULT_INV_OL | \
+                                             CPU1_FAULT_RECT_CUR_IMBAL)
+
+#define HMI_RS485_GPIO_BIT       (1UL << (53U - 32U))
+
+static inline void HMI_TxEnable(void)
+{
+    HWREG(GPIODATA_BASE + GPIO_O_GPBSET) = HMI_RS485_GPIO_BIT;
+}
+
+static inline void HMI_RxEnable(void)
+{
+    HWREG(GPIODATA_BASE + GPIO_O_GPBCLEAR) = HMI_RS485_GPIO_BIT;
+}
 
 #pragma DATA_SECTION(s_hmi_tx_buf, ".hmi_buf")
-static uint8_t s_hmi_tx_buf[HMI_MAX_PAYLOAD + HMI_FRAME_OVERHEAD];
+static uint8_t s_hmi_tx_buf[HMI_MAX_ADU];
 
 #pragma DATA_SECTION(s_hmi_rx_buf, ".hmi_buf")
-static uint8_t s_hmi_rx_buf[HMI_MAX_PAYLOAD + HMI_FRAME_OVERHEAD];
+static uint8_t s_hmi_rx_buf[HMI_MAX_ADU];
 
-static uint16_t s_rx_idx      = 0U;
-static uint16_t s_rx_ready    = 0U;
+static uint16_t s_hmi_rx_len;
+static uint16_t s_hmi_tx_len;
+static uint16_t s_hmi_tx_ptr;
+static volatile uint16_t s_hmi_frame_ready;
+static volatile uint16_t s_hmi_tx_active;
+static volatile uint16_t s_hmi_tx_shift_wait;
+static uint16_t s_hmi_rx_silence;
+static uint16_t s_hmi_rx_timeout;
+static uint16_t s_hmi_tx_guard_ticks;
+static uint16_t s_hmi_tx_de_hold_ticks;
+static uint16_t s_hmi_input_regs[MB_METER_TOTAL_REGS];
+static uint16_t s_hmi_cmd_coils[HMI_COIL_CMD_COUNT];
+static uint8_t  s_req_slave_addr;
 
-extern MeteringData_t   g_meter;
-extern SequencerState_t g_seq_state;
+volatile uint32_t g_hmi_rx_frame_count;
+volatile uint32_t g_hmi_rx_byte_count;
+volatile uint32_t g_hmi_crc_error_count;
+volatile uint32_t g_hmi_sci_error_count;
+volatile uint32_t g_hmi_rx_extra_count;
+volatile uint32_t g_hmi_addr_miss_count;
+volatile uint32_t g_hmi_fc03_count;
+volatile uint32_t g_hmi_fc04_count;
+volatile uint16_t g_hmi_last_fc;
+volatile uint16_t g_hmi_last_reg_addr;
+volatile uint16_t g_hmi_last_reg_count;
 
-/* RTC sync callback (implemented in rtc_comm.c) */
-extern void RTC_SetTime(uint16_t year, uint8_t month, uint8_t day,
-                        uint8_t hour, uint8_t minute, uint8_t second);
+extern MeteringData_t    g_meter;
+extern SequencerState_t  g_seq_state;
+extern volatile uint32_t g_cpu2_fault_flags;
+extern volatile uint16_t g_cpu2_util_pct10;
+extern volatile Cpu1ToCpu2_t Cpu1ToCpu2Data;
+extern volatile uint16_t g_pending_cmd;
 
-/* Sequencer command callbacks */
+extern void PublishCpu2ParamsFromModbus(void);
+extern void Cpu2_OnHoldingRegsWritten(uint16_t start_reg, uint16_t count);
 extern void Seq_SetStartCmd(void);
 extern void Seq_SetStopCmd(void);
+extern void Seq_SetBypassCmd(void);
 extern void Seq_SetResetCmd(void);
+extern uint16_t FRAM_ReadParamReg(uint16_t reg_addr);
+extern uint16_t FRAM_WriteParamRange(uint16_t start_reg, uint16_t count);
 
-/*============================================================================
- * HMI_CRC8()
- *===========================================================================*/
-static uint8_t HMI_CRC8(const uint8_t *buf, uint16_t len)
+static uint16_t HMI_CRC16(const uint8_t *buf, uint16_t len);
+static uint16_t HMI_IsValidSlaveAddr(uint16_t addr);
+static uint8_t HMI_GetSlaveAddr(void);
+static uint16_t HMI_IsAcceptedSlave(uint8_t addr);
+static uint16_t HMI_CanonicalRegAddr(uint16_t addr);
+static uint16_t HMI_IsRtcRange(uint16_t start_reg, uint16_t count);
+static uint16_t HMI_IsHoldingRange(uint16_t start_reg, uint16_t count);
+static void HMI_ProcessFrame(void);
+static void HMI_SendResponse(uint16_t len);
+static void HMI_SendException(uint8_t func, uint8_t exc);
+static void HMI_FC03_ReadHolding(void);
+static void HMI_FC04_ReadInput(void);
+static void HMI_FC05_WriteSingleCoil(void);
+static void HMI_FC06_WriteSingle(void);
+static void HMI_FC10_WriteMultiple(void);
+static void HMI_UpdateInputRegs(void);
+void HMI_Task(void);
+static uint16_t HMI_ToU16Scaled_U(float value, float scale);
+static uint16_t HMI_ToU16_0p1_U(float value);
+static uint16_t HMI_ToU16_0p1_U_Max(float value, float max_value);
+static uint16_t HMI_ToS16Scaled(float value, float scale);
+static uint16_t HMI_CommitRangeToFram(uint16_t start_reg, uint16_t count);
+static void HMI_RestoreRangeFromFram(uint16_t start_reg, uint16_t count);
+static uint16_t HMI_IsSeqCommandCoil(uint16_t coil_addr);
+static void HMI_ApplySeqCommandCoil(uint16_t coil_addr, uint16_t value);
+static uint16_t HMI_CRC16(const uint8_t *buf, uint16_t len)
 {
-    uint8_t crc = 0x00U;
+    uint16_t crc = 0xFFFFU;
     uint16_t i, b;
+
     for(i = 0U; i < len; i++)
     {
-        crc ^= buf[i];
+        crc ^= (uint16_t)buf[i];
         for(b = 0U; b < 8U; b++)
         {
-            if(crc & 0x80U) { crc = (uint8_t)((crc << 1U) ^ 0x07U); }
-            else              { crc <<= 1U; }
+            if((crc & 0x0001U) != 0U) { crc = (crc >> 1U) ^ 0xA001U; }
+            else                      { crc >>= 1U; }
         }
     }
+
     return crc;
 }
 
-/*============================================================================
- * HMI_Init()
- *===========================================================================*/
+static uint16_t HMI_IsValidSlaveAddr(uint16_t addr)
+{
+    return ((addr >= HMI_SLAVE_ADDR_MIN) && (addr <= HMI_SLAVE_ADDR_MAX)) ? 1U : 0U;
+}
+
+static uint8_t HMI_GetSlaveAddr(void)
+{
+    uint16_t addr = g_mb_inv_nominal.modbus_id;
+
+    if(HMI_IsValidSlaveAddr(addr) == 0U)
+    {
+        addr = HMI_SLAVE_ADDR_DEFAULT;
+    }
+
+    return (uint8_t)addr;
+}
+
+static uint16_t HMI_IsAcceptedSlave(uint8_t addr)
+{
+    if((addr == HMI_GetSlaveAddr()) || (addr == HMI_SLAVE_ADDR_DEFAULT))
+    {
+        return 1U;
+    }
+
+    return (addr == 0U) ? 1U : 0U;
+}
+
+static uint16_t HMI_CanonicalRegAddr(uint16_t addr)
+{
+    if(addr == 11U)
+    {
+        return MB_REG_INV_MODBUS_ID;
+    }
+
+    return addr;
+}
+
+static uint16_t HMI_IsRtcRange(uint16_t start_reg, uint16_t count)
+{
+    uint32_t end_reg = (uint32_t)start_reg + (uint32_t)count;
+
+    return ((count != 0U) &&
+            ((uint32_t)start_reg >= (uint32_t)MB_RTC_BASE) &&
+            (end_reg <= ((uint32_t)MB_RTC_BASE + (uint32_t)MB_RTC_REG_COUNT))) ? 1U : 0U;
+}
+
+static uint16_t HMI_IsHoldingRange(uint16_t start_reg, uint16_t count)
+{
+    return ((((uint32_t)start_reg + (uint32_t)count) <= (uint32_t)MB_TOTAL_REGS) ||
+            (HMI_IsRtcRange(start_reg, count) != 0U)) ? 1U : 0U;
+}
+
+static uint16_t HMI_ToU16Scaled_U(float value, float scale)
+{
+    float scaled;
+
+    if(!(value > 0.0f))
+    {
+        return 0U;
+    }
+
+    scaled = value * scale;
+    if(scaled > 65535.0f)
+    {
+        return 65535U;
+    }
+
+    return (uint16_t)scaled;
+}
+
+static uint16_t HMI_ToU16_0p1_U(float value)
+{
+    return HMI_ToU16Scaled_U(value, 10.0f);
+}
+
+static uint16_t HMI_ToU16_0p1_U_Max(float value, float max_value)
+{
+    if(value < 0.0f)
+    {
+        return 0U;
+    }
+    if(value > max_value)
+    {
+        value = max_value;
+    }
+
+    return HMI_ToU16_0p1_U(value);
+}
+
+static uint16_t HMI_ToS16Scaled(float value, float scale)
+{
+    float scaled = value * scale;
+
+    if(scaled > 32767.0f)
+    {
+        return 32767U;
+    }
+    if(scaled < -32768.0f)
+    {
+        return 0x8000U;
+    }
+
+    return (uint16_t)((int16_t)scaled);
+}
+
+static uint16_t HMI_CommitRangeToFram(uint16_t start_reg, uint16_t count)
+{
+    return (FRAM_WriteParamRange(start_reg, count) != 0U) ? 1U : 0U;
+}
+
+static void HMI_RestoreRangeFromFram(uint16_t start_reg, uint16_t count)
+{
+    uint16_t i;
+
+    for(i = 0U; i < count; i++)
+    {
+        uint16_t addr = start_reg + i;
+        uint16_t canonical_addr = HMI_CanonicalRegAddr(addr);
+        uint16_t *ptr = MB_RegPtr(canonical_addr);
+        if(ptr)
+        {
+            *ptr = FRAM_ReadParamReg(canonical_addr);
+        }
+    }
+}
+
+static uint16_t HMI_IsSeqCommandCoil(uint16_t coil_addr)
+{
+    return ((coil_addr >= HMI_COIL_CMD_ON) &&
+            (coil_addr <= HMI_COIL_CMD_FAULT_RESET)) ? 1U : 0U;
+}
+
+static void HMI_ApplySeqCommandCoil(uint16_t coil_addr, uint16_t value)
+{
+    uint16_t coil_state = (value == HMI_COIL_ON_VALUE) ? 1U : 0U;
+    uint16_t coil_index = (uint16_t)(coil_addr - HMI_COIL_CMD_ON);
+    s_hmi_cmd_coils[coil_index] = coil_state;
+
+    if(value == HMI_COIL_OFF_VALUE)
+    {
+        return;
+    }
+
+    if(coil_addr == HMI_COIL_CMD_ON)
+    {
+        s_hmi_cmd_coils[HMI_COIL_CMD_OFF - HMI_COIL_CMD_ON] = 0U;
+        Seq_SetStartCmd();
+    }
+    else if(coil_addr == HMI_COIL_CMD_OFF)
+    {
+        s_hmi_cmd_coils[HMI_COIL_CMD_ON - HMI_COIL_CMD_ON] = 0U;
+        Seq_SetStopCmd();
+    }
+    else if(coil_addr == HMI_COIL_CMD_FAULT_RESET)
+    {
+        Seq_SetResetCmd();
+    }
+}
 void HMI_Init(void)
 {
     SCI_setConfig(SCIA_BASE, LSPCLK_HZ, HMI_BAUD,
                   SCI_CONFIG_WLEN_8 | SCI_CONFIG_STOP_ONE | SCI_CONFIG_PAR_NONE);
-    SCI_enableModule(SCIA_BASE);
     SCI_enableFIFO(SCIA_BASE);
+    SCI_setFIFOInterruptLevel(SCIA_BASE, SCI_FIFO_TX0, SCI_FIFO_RX1);
     SCI_resetRxFIFO(SCIA_BASE);
     SCI_resetTxFIFO(SCIA_BASE);
-    s_rx_idx   = 0U;
-    s_rx_ready = 0U;
+    SCI_resetChannels(SCIA_BASE);
+    SCI_enableModule(SCIA_BASE);
+
+    HMI_RxEnable();
+
+    s_hmi_rx_len = 0U;
+    s_hmi_tx_len = 0U;
+    s_hmi_tx_ptr = 0U;
+    s_hmi_frame_ready = 0U;
+    s_hmi_tx_active = 0U;
+    s_hmi_tx_shift_wait = 0U;
+    s_hmi_rx_silence = 0U;
+    s_hmi_rx_timeout = 0U;
+    s_hmi_tx_guard_ticks = 0U;
+    s_hmi_tx_de_hold_ticks = 0U;
+    memset(s_hmi_input_regs, 0, sizeof(s_hmi_input_regs));
+    memset(s_hmi_cmd_coils, 0, sizeof(s_hmi_cmd_coils));
+    g_hmi_rx_frame_count = 0UL;
+    g_hmi_rx_byte_count = 0UL;
+    g_hmi_crc_error_count = 0UL;
+    g_hmi_sci_error_count = 0UL;
+    g_hmi_rx_extra_count = 0UL;
+    g_hmi_addr_miss_count = 0UL;
+    g_hmi_fc03_count = 0UL;
+    g_hmi_fc04_count = 0UL;
+    g_hmi_last_fc = 0U;
+    g_hmi_last_reg_addr = 0U;
+    g_hmi_last_reg_count = 0U;
 }
 
-/*============================================================================
- * HMI_SendFrame()  –  Build and transmit a framed response
- *===========================================================================*/
-static void HMI_SendFrame(uint8_t cmd, const uint8_t *payload, uint16_t pay_len)
+static void HMI_SendResponse(uint16_t len)
 {
-    if(pay_len > HMI_MAX_PAYLOAD) { return; }
+    uint16_t crc = HMI_CRC16(s_hmi_tx_buf, len);
+
+    s_hmi_tx_buf[len]      = (uint8_t)(crc & 0xFFU);
+    s_hmi_tx_buf[len + 1U] = (uint8_t)(crc >> 8U);
+
+    s_hmi_tx_len = (uint16_t)(len + 2U);
+    s_hmi_tx_ptr = 0U;
+    s_hmi_tx_active = 1U;
+
+    HMI_TxEnable();
+}
+
+static void HMI_SendException(uint8_t func, uint8_t exc)
+{
+    if(s_req_slave_addr == 0U)
+    {
+        return;
+    }
+
+    s_hmi_tx_buf[0] = s_req_slave_addr;
+    s_hmi_tx_buf[1] = (uint8_t)(func | 0x80U);
+    s_hmi_tx_buf[2] = exc;
+    HMI_SendResponse(3U);
+}
+
+static void HMI_UpdateInputRegs(void)
+{
+    MbMeterRegs_t *m = (MbMeterRegs_t *)s_hmi_input_regs;
+    uint16_t pwm_enable = 0U;
+    uint32_t cpu1_fault_flags;
+    uint32_t cpu1_status_flags;
+    uint16_t ch;
+
+    memset(s_hmi_input_regs, 0, sizeof(s_hmi_input_regs));
+
+    if(Cpu1ToCpu2Data.pwm_inv_enabled)   { pwm_enable |= 0x0001U; }
+    if(Cpu1ToCpu2Data.pwm_rect_enabled)  { pwm_enable |= 0x0002U; }
+    if(Cpu1ToCpu2Data.pwm_bb_enabled)    { pwm_enable |= 0x0004U; }
+    if(Cpu1ToCpu2Data.pwm_dcbal_enabled) { pwm_enable |= 0x0008U; }
+
+#if CPU2_HMI_MONITOR_TEST_BITS_ENABLE
+    cpu1_fault_flags  = CPU2_HMI_MONITOR_TEST_FAULT_FLAGS;
+    cpu1_status_flags = CPU2_HMI_MONITOR_TEST_STATUS_FLAGS;
+#else
+    cpu1_fault_flags  = Cpu1ToCpu2Data.fault_flags;
+    cpu1_status_flags = Cpu1ToCpu2Data.status_flags;
+#endif
+
+    m->seq_state      = (uint16_t)g_seq_state;
+    m->cpu1_fault_lo  = (uint16_t)(cpu1_fault_flags & 0xFFFFUL);
+    m->cpu1_fault_hi  = (uint16_t)(cpu1_fault_flags >> 16U);
+    m->cpu2_fault_lo  = (uint16_t)(g_cpu2_fault_flags & 0xFFFFUL);
+    m->vout_u_rms     = (uint16_t)(g_meter.vout_u_rms_V * 10.0f);
+    m->vout_v_rms     = (uint16_t)(g_meter.vout_v_rms_V * 10.0f);
+    m->vout_w_rms     = (uint16_t)(g_meter.vout_w_rms_V * 10.0f);
+    m->iout_u_rms     = (uint16_t)(g_meter.iout_u_rms_A * 10.0f);
+    m->iout_v_rms     = (uint16_t)(g_meter.iout_v_rms_A * 10.0f);
+    m->iout_w_rms     = (uint16_t)(g_meter.iout_w_rms_A * 10.0f);
+    m->vin_r_rms      = (uint16_t)(g_meter.vin_r_rms_V * 10.0f);
+    m->vin_y_rms      = (uint16_t)(g_meter.vin_y_rms_V * 10.0f);
+    m->vin_b_rms      = (uint16_t)(g_meter.vin_b_rms_V * 10.0f);
+    m->vdc_total      = HMI_ToU16_0p1_U_Max(g_meter.vdc_total_V, HMI_DC_TOTAL_DISPLAY_MAX_V);
+    m->vbatt          = HMI_ToU16_0p1_U_Max(g_meter.vbatt_V, HMI_BATT_DISPLAY_MAX_V);
+    m->ibatt          = HMI_ToS16Scaled(g_meter.ibatt_A, 10.0f);
+    m->batt_soc_pct   = (uint16_t)(g_meter.batt_soc_pct * 10.0f);
+    m->pout_total_kW  = HMI_ToU16Scaled_U(g_meter.pout_total_kW, 100.0f);
+    m->sout_total_kVA = HMI_ToU16Scaled_U(g_meter.sout_total_kVA, 100.0f);
+    m->pout_pf        = HMI_ToU16Scaled_U(g_meter.pout_pf, 1000.0f);
+    m->pout_load_pct  = HMI_ToU16Scaled_U(g_meter.pout_load_pct, 10.0f);
+    m->input_freq_hz  = HMI_ToU16Scaled_U(g_meter.grid_freq_hz, 100.0f);
+    m->temp_max       = (uint16_t)(g_meter.temp_max_c * 10.0f);
+    m->temp_max_ch    = g_meter.temp_max_ch;
+    m->cpu1_status_lo = (uint16_t)(cpu1_status_flags & 0xFFFFUL);
+    m->cpu1_status_hi = (uint16_t)(cpu1_status_flags >> 16U);
+    m->pwm_enable     = pwm_enable;
+    m->vout_avg_rms   = (uint16_t)(g_meter.vout_avg_rms_V * 10.0f);
+    m->vout_unbal_pct = (uint16_t)(g_meter.vout_unbal_pct * 10.0f);
+    m->vin_avg_rms    = (uint16_t)(g_meter.vin_avg_rms_V * 10.0f);
+    m->vbypass_r_rms  = (uint16_t)(g_meter.vbypass_r_rms_V * 10.0f);
+    m->vbypass_y_rms  = (uint16_t)(g_meter.vbypass_y_rms_V * 10.0f);
+    m->vbypass_b_rms  = (uint16_t)(g_meter.vbypass_b_rms_V * 10.0f);
+    m->vdc_pos        = HMI_ToU16_0p1_U_Max(g_meter.vdc_pos_V, HMI_DC_RAIL_DISPLAY_MAX_V);
+    m->vdc_neg        = HMI_ToU16_0p1_U_Max(g_meter.vdc_neg_V, HMI_DC_RAIL_DISPLAY_MAX_V);
+    m->batt_power_kW  = HMI_ToS16Scaled(g_meter.batt_power_kW, 100.0f);
+    m->iout_avg_rms   = (uint16_t)(g_meter.iout_avg_rms_A * 10.0f);
+    m->iin_r_rms      = (uint16_t)(g_meter.iin_r_rms_A * 10.0f);
+    m->iin_y_rms      = (uint16_t)(g_meter.iin_y_rms_A * 10.0f);
+    m->iin_b_rms      = (uint16_t)(g_meter.iin_b_rms_A * 10.0f);
+    m->pout_u_kW      = HMI_ToU16Scaled_U(g_meter.pout_u_kW, 100.0f);
+    m->pout_v_kW      = HMI_ToU16Scaled_U(g_meter.pout_v_kW, 100.0f);
+    m->pout_w_kW      = HMI_ToU16Scaled_U(g_meter.pout_w_kW, 100.0f);
+    m->qout_total_kVAR = HMI_ToU16Scaled_U(g_meter.qout_total_kVAR, 100.0f);
+    m->pin_total_kW   = HMI_ToU16Scaled_U(g_meter.pin_total_kW, 100.0f);
+    m->efficiency_pct = HMI_ToU16Scaled_U(g_meter.efficiency_pct, 10.0f);
+    m->output_freq_hz = HMI_ToU16Scaled_U(g_meter.output_freq_hz, 100.0f);
+    m->bypass_freq_hz = HMI_ToU16Scaled_U(g_meter.bypass_freq_hz, 100.0f);
+
+    for(ch = 0U; ch < 16U; ch++)
+    {
+        m->temp_ch[ch] = HMI_ToU16Scaled_U(g_meter.temp_c[ch], 10.0f);
+    }
+
+    m->reserved_0040      = 0U;
+    m->ibypass_r_rms      = HMI_ToU16_0p1_U(g_meter.ibypass_r_rms_A);
+    m->ibypass_y_rms      = HMI_ToU16_0p1_U(g_meter.ibypass_y_rms_A);
+    m->ibypass_b_rms      = HMI_ToU16_0p1_U(g_meter.ibypass_b_rms_A);
+    m->vinv_u_rms         = HMI_ToU16_0p1_U(g_meter.vinv_u_rms_V);
+    m->vinv_v_rms         = HMI_ToU16_0p1_U(g_meter.vinv_v_rms_V);
+    m->vinv_w_rms         = HMI_ToU16_0p1_U(g_meter.vinv_w_rms_V);
+    m->ibridge_inv_u_rms  = HMI_ToU16_0p1_U(g_meter.ibridge_inv_u_rms_A);
+    m->ibridge_inv_v_rms  = HMI_ToU16_0p1_U(g_meter.ibridge_inv_v_rms_A);
+    m->ibridge_inv_w_rms  = HMI_ToU16_0p1_U(g_meter.ibridge_inv_w_rms_A);
+    m->ibridge_rect_r_rms = HMI_ToU16_0p1_U(g_meter.ibridge_rect_r_rms_A);
+    m->ibridge_rect_y_rms = HMI_ToU16_0p1_U(g_meter.ibridge_rect_y_rms_A);
+    m->ibridge_rect_b_rms = HMI_ToU16_0p1_U(g_meter.ibridge_rect_b_rms_A);
+    m->cpu1_utilization   = Cpu1ToCpu2Data.cpu1_isr_util_pct10;
+    m->cpu2_utilization   = g_cpu2_util_pct10;
+    m->cla_utilization    = Cpu1ToCpu2Data.cla_util_pct10;
+    m->cpu1_fault_lo2     = (uint16_t)(Cpu1ToCpu2Data.fault_flags_ext & 0xFFFFUL);
+    m->cpu1_fault_hi2     = (uint16_t)(Cpu1ToCpu2Data.fault_flags_ext >> 16U);
+}
+
+static void HMI_FC03_ReadHolding(void)
+{
+    uint16_t reg_addr = ((uint16_t)s_hmi_rx_buf[2] << 8U) | s_hmi_rx_buf[3];
+    uint16_t reg_cnt  = ((uint16_t)s_hmi_rx_buf[4] << 8U) | s_hmi_rx_buf[5];
+    uint16_t tx_len;
     uint16_t i;
-    s_hmi_tx_buf[0] = HMI_SOF1;
-    s_hmi_tx_buf[1] = HMI_SOF2;
-    s_hmi_tx_buf[2] = (uint8_t)pay_len;
-    s_hmi_tx_buf[3] = cmd;
-    for(i = 0U; i < pay_len; i++) { s_hmi_tx_buf[4U + i] = payload[i]; }
-    s_hmi_tx_buf[4U + pay_len] = HMI_CRC8(s_hmi_tx_buf, 4U + pay_len);
-    uint16_t total = 5U + pay_len;
 
-    GPIO_writePin(53U, 1U);   /* TX direction */
-    for(i = 0U; i < total; i++)
+    g_hmi_fc03_count++;
+    g_hmi_last_fc = HMI_FC_READ_HOLD_REGS;
+    g_hmi_last_reg_addr = reg_addr;
+    g_hmi_last_reg_count = reg_cnt;
+
+    if((reg_cnt == 0U) || (reg_cnt > HMI_MAX_READ_REGS) ||
+       (HMI_IsHoldingRange(reg_addr, reg_cnt) == 0U))
     {
-        SCI_writeCharBlockingFIFO(SCIA_BASE, s_hmi_tx_buf[i]);
+        HMI_SendException(HMI_FC_READ_HOLD_REGS, HMI_EX_ILLEGAL_ADDR);
+        return;
     }
-    while(SCI_getTxFIFOStatus(SCIA_BASE) != SCI_FIFO_TX0) {}
-    GPIO_writePin(53U, 0U);   /* RX direction */
-}
 
-/*============================================================================
- * HMI_SendStatus()  –  Pack and send current UPS status
- *===========================================================================*/
-static void HMI_SendStatus(void)
-{
-    uint8_t buf[20];
-    buf[0]  = (uint8_t)g_seq_state;
-    buf[1]  = (uint8_t)((uint16_t)(g_meter.vout_u_rms_V) >> 8U);
-    buf[2]  = (uint8_t)((uint16_t)(g_meter.vout_u_rms_V) & 0xFFU);
-    buf[3]  = (uint8_t)((uint16_t)(g_meter.vout_avg_rms_V) >> 8U);
-    buf[4]  = (uint8_t)((uint16_t)(g_meter.vout_avg_rms_V) & 0xFFU);
-    buf[5]  = (uint8_t)((uint16_t)(g_meter.pout_total_kW * 10.0f) >> 8U);
-    buf[6]  = (uint8_t)((uint16_t)(g_meter.pout_total_kW * 10.0f) & 0xFFU);
-    buf[7]  = (uint8_t)((uint16_t)(g_meter.pout_load_pct * 10.0f) >> 8U);
-    buf[8]  = (uint8_t)((uint16_t)(g_meter.pout_load_pct * 10.0f) & 0xFFU);
-    buf[9]  = (uint8_t)((uint16_t)(g_meter.batt_soc_pct * 10.0f) >> 8U);
-    buf[10] = (uint8_t)((uint16_t)(g_meter.batt_soc_pct * 10.0f) & 0xFFU);
-    buf[11] = (uint8_t)((uint16_t)(g_meter.vbatt_V) >> 8U);
-    buf[12] = (uint8_t)((uint16_t)(g_meter.vbatt_V) & 0xFFU);
-    buf[13] = (uint8_t)((uint16_t)(g_meter.vdc_total_V) >> 8U);
-    buf[14] = (uint8_t)((uint16_t)(g_meter.vdc_total_V) & 0xFFU);
-    buf[15] = (uint8_t)((uint16_t)(g_meter.temp_max_c * 10.0f) >> 8U);
-    buf[16] = (uint8_t)((uint16_t)(g_meter.temp_max_c * 10.0f) & 0xFFU);
-    buf[17] = (uint8_t)((uint16_t)(g_meter.grid_freq_hz * 100.0f) >> 8U);
-    buf[18] = (uint8_t)((uint16_t)(g_meter.grid_freq_hz * 100.0f) & 0xFFU);
-    buf[19] = (uint8_t)(g_meter.pout_pf * 100.0f);
-    HMI_SendFrame(HMI_RESP_STATUS, buf, 20U);
-}
+    s_hmi_tx_buf[0] = s_req_slave_addr;
+    s_hmi_tx_buf[1] = HMI_FC_READ_HOLD_REGS;
+    s_hmi_tx_buf[2] = (uint8_t)(reg_cnt * 2U);
+    tx_len = 3U;
 
-/*============================================================================
- * HMI_ProcessRx()  –  Parse received HMI command
- *===========================================================================*/
-static void HMI_ProcessRx(void)
-{
-    if(s_rx_idx < 5U) { return; }
-    if(s_hmi_rx_buf[0] != HMI_SOF1 || s_hmi_rx_buf[1] != HMI_SOF2) {
-        s_rx_idx = 0U; return;
-    }
-    uint16_t pay_len = s_hmi_rx_buf[2];
-    uint16_t total   = 5U + pay_len;
-    if(s_rx_idx < total) { return; }
-
-    /* Verify CRC */
-    uint8_t rx_crc   = s_hmi_rx_buf[total - 1U];
-    uint8_t calc_crc = HMI_CRC8(s_hmi_rx_buf, total - 1U);
-    if(rx_crc != calc_crc) { s_rx_idx = 0U; return; }
-
-    uint8_t cmd = s_hmi_rx_buf[3];
-    switch(cmd)
+    for(i = 0U; i < reg_cnt; i++)
     {
-        case HMI_CMD_STATUS:   HMI_SendStatus();  break;
-        case HMI_CMD_CONTROL:
-            if(pay_len >= 1U) {
-                if(s_hmi_rx_buf[4] == 0x01U) Seq_SetStartCmd();
-                if(s_hmi_rx_buf[4] == 0x00U) Seq_SetStopCmd();
-                if(s_hmi_rx_buf[4] == 0x02U) Seq_SetResetCmd();
-            }
-            break;
-        case HMI_CMD_SET_TIME:
-            if(pay_len >= 7U) {
-                uint16_t yr = ((uint16_t)s_hmi_rx_buf[4] << 8U) | s_hmi_rx_buf[5];
-                RTC_SetTime(yr, s_hmi_rx_buf[6], s_hmi_rx_buf[7],
-                            s_hmi_rx_buf[8], s_hmi_rx_buf[9], s_hmi_rx_buf[10]);
-            }
-            break;
-        default: break;
-    }
-    s_rx_idx = 0U;
-}
+        uint16_t addr = reg_addr + i;
+        uint16_t canonical_addr = HMI_CanonicalRegAddr(addr);
+        uint16_t *ptr = MB_RegPtr(canonical_addr);
+        uint16_t val;
 
-/*============================================================================
- * HMI_Comm_10ms()  –  Called from 10ms background
- *===========================================================================*/
-void HMI_Comm_10ms(const MeteringData_t *m, SequencerState_t state)
-{
-    (void)m; (void)state;
-
-    /* Drain SCIA RX FIFO */
-    while(SCI_getRxFIFOStatus(SCIA_BASE) != SCI_FIFO_RX0)
-    {
-        if(s_rx_idx < (uint16_t)(HMI_MAX_PAYLOAD + HMI_FRAME_OVERHEAD))
+        if(HMI_IsRtcRange(addr, 1U) != 0U)
         {
-            s_hmi_rx_buf[s_rx_idx++] = (uint8_t)(SCI_readCharNonBlocking(SCIA_BASE));
+            if(MB_RTC_ReadRegister(addr, &val) == 0U)
+            {
+                val = 0U;
+            }
         }
         else
         {
-            (void)SCI_readCharNonBlocking(SCIA_BASE);
-            s_rx_idx = 0U;
+            val = ptr ? FRAM_ReadParamReg(canonical_addr) : 0U;
+        }
+
+        s_hmi_tx_buf[tx_len++] = (uint8_t)(val >> 8U);
+        s_hmi_tx_buf[tx_len++] = (uint8_t)(val & 0xFFU);
+    }
+
+    HMI_SendResponse(tx_len);
+}
+
+static void HMI_FC04_ReadInput(void)
+{
+    uint16_t reg_addr = ((uint16_t)s_hmi_rx_buf[2] << 8U) | s_hmi_rx_buf[3];
+    uint16_t reg_cnt  = ((uint16_t)s_hmi_rx_buf[4] << 8U) | s_hmi_rx_buf[5];
+    uint16_t tx_len;
+    uint16_t i;
+
+    g_hmi_fc04_count++;
+    g_hmi_last_fc = HMI_FC_READ_INPUT_REGS;
+    g_hmi_last_reg_addr = reg_addr;
+    g_hmi_last_reg_count = reg_cnt;
+
+    if((reg_cnt == 0U) || (reg_cnt > HMI_MAX_READ_REGS) ||
+       ((uint32_t)reg_addr + (uint32_t)reg_cnt > (uint32_t)MB_METER_TOTAL_REGS))
+    {
+        HMI_SendException(HMI_FC_READ_INPUT_REGS, HMI_EX_ILLEGAL_ADDR);
+        return;
+    }
+
+    HMI_UpdateInputRegs();
+
+    s_hmi_tx_buf[0] = s_req_slave_addr;
+    s_hmi_tx_buf[1] = HMI_FC_READ_INPUT_REGS;
+    s_hmi_tx_buf[2] = (uint8_t)(reg_cnt * 2U);
+    tx_len = 3U;
+
+    for(i = 0U; i < reg_cnt; i++)
+    {
+        uint16_t val = s_hmi_input_regs[reg_addr + i];
+        s_hmi_tx_buf[tx_len++] = (uint8_t)(val >> 8U);
+        s_hmi_tx_buf[tx_len++] = (uint8_t)(val & 0xFFU);
+    }
+
+    HMI_SendResponse(tx_len);
+}
+
+static void HMI_FC05_WriteSingleCoil(void)
+{
+    uint16_t coil_addr = ((uint16_t)s_hmi_rx_buf[2] << 8U) | s_hmi_rx_buf[3];
+    uint16_t val       = ((uint16_t)s_hmi_rx_buf[4] << 8U) | s_hmi_rx_buf[5];
+
+    if(HMI_IsSeqCommandCoil(coil_addr) == 0U)
+    {
+        HMI_SendException(HMI_FC_WRITE_SINGLE_COIL, HMI_EX_ILLEGAL_ADDR);
+        return;
+    }
+
+    if((val != HMI_COIL_ON_VALUE) && (val != HMI_COIL_OFF_VALUE))
+    {
+        HMI_SendException(HMI_FC_WRITE_SINGLE_COIL, HMI_EX_ILLEGAL_VALUE);
+        return;
+    }
+
+    HMI_ApplySeqCommandCoil(coil_addr, val);
+    if(val == HMI_COIL_ON_VALUE)
+    {
+        g_pending_cmd = 1U;
+    }
+
+    if(s_req_slave_addr != 0U)
+    {
+        memcpy(s_hmi_tx_buf, s_hmi_rx_buf, 6U);
+        HMI_SendResponse(6U);
+    }
+}
+
+static void HMI_FC06_WriteSingle(void)
+{
+    uint16_t reg_addr = ((uint16_t)s_hmi_rx_buf[2] << 8U) | s_hmi_rx_buf[3];
+    uint16_t val      = ((uint16_t)s_hmi_rx_buf[4] << 8U) | s_hmi_rx_buf[5];
+    uint16_t *ptr;
+
+    if(HMI_IsHoldingRange(reg_addr, 1U) == 0U)
+    {
+        HMI_SendException(HMI_FC_WRITE_SINGLE_REG, HMI_EX_ILLEGAL_ADDR);
+        return;
+    }
+
+    if(HMI_IsRtcRange(reg_addr, 1U) != 0U)
+    {
+        if(MB_RTC_WriteRegisters(reg_addr, 1U, &val) == 0U)
+        {
+            HMI_SendException(HMI_FC_WRITE_SINGLE_REG, HMI_EX_SLAVE_FAILURE);
+            return;
+        }
+
+        if(s_req_slave_addr != 0U)
+        {
+            memcpy(s_hmi_tx_buf, s_hmi_rx_buf, 6U);
+            HMI_SendResponse(6U);
+        }
+        return;
+    }
+
+    ptr = MB_RegPtr(HMI_CanonicalRegAddr(reg_addr));
+    if(ptr == NULL)
+    {
+        HMI_SendException(HMI_FC_WRITE_SINGLE_REG, HMI_EX_ILLEGAL_ADDR);
+        return;
+    }
+
+    *ptr = val;
+
+    if(HMI_CommitRangeToFram(HMI_CanonicalRegAddr(reg_addr), 1U) == 0U)
+    {
+        HMI_RestoreRangeFromFram(reg_addr, 1U);
+        PublishCpu2ParamsFromModbus();
+        HMI_SendException(HMI_FC_WRITE_SINGLE_REG, HMI_EX_SLAVE_FAILURE);
+        return;
+    }
+
+    PublishCpu2ParamsFromModbus();
+    Cpu2_OnHoldingRegsWritten(reg_addr, 1U);
+    g_pending_cmd = 1U;
+
+    if(s_req_slave_addr != 0U)
+    {
+        memcpy(s_hmi_tx_buf, s_hmi_rx_buf, 6U);
+        HMI_SendResponse(6U);
+    }
+}
+
+static void HMI_FC10_WriteMultiple(void)
+{
+    uint16_t reg_addr = ((uint16_t)s_hmi_rx_buf[2] << 8U) | s_hmi_rx_buf[3];
+    uint16_t reg_cnt  = ((uint16_t)s_hmi_rx_buf[4] << 8U) | s_hmi_rx_buf[5];
+    uint16_t byte_cnt;
+    uint16_t i;
+
+    if((reg_cnt == 0U) || (reg_cnt > HMI_MAX_WRITE_REGS) ||
+       (HMI_IsHoldingRange(reg_addr, reg_cnt) == 0U))
+    {
+        HMI_SendException(HMI_FC_WRITE_MULTI_REGS, HMI_EX_ILLEGAL_ADDR);
+        return;
+    }
+
+    if(s_hmi_rx_len < 9U)
+    {
+        HMI_SendException(HMI_FC_WRITE_MULTI_REGS, HMI_EX_ILLEGAL_VALUE);
+        return;
+    }
+
+    byte_cnt = s_hmi_rx_buf[6];
+    if((byte_cnt != (uint16_t)(reg_cnt * 2U)) ||
+       (s_hmi_rx_len != (uint16_t)(9U + byte_cnt)))
+    {
+        HMI_SendException(HMI_FC_WRITE_MULTI_REGS, HMI_EX_ILLEGAL_VALUE);
+        return;
+    }
+
+    if(HMI_IsRtcRange(reg_addr, reg_cnt) != 0U)
+    {
+        uint16_t values[MB_RTC_REG_COUNT];
+
+        for(i = 0U; i < reg_cnt; i++)
+        {
+            uint16_t idx = 7U + (uint16_t)(i * 2U);
+            values[i] = ((uint16_t)s_hmi_rx_buf[idx] << 8U) |
+                         (uint16_t)s_hmi_rx_buf[idx + 1U];
+        }
+
+        if(MB_RTC_WriteRegisters(reg_addr, reg_cnt, values) == 0U)
+        {
+            HMI_SendException(HMI_FC_WRITE_MULTI_REGS, HMI_EX_SLAVE_FAILURE);
+            return;
+        }
+
+        if(s_req_slave_addr != 0U)
+        {
+            s_hmi_tx_buf[0] = s_req_slave_addr;
+            s_hmi_tx_buf[1] = HMI_FC_WRITE_MULTI_REGS;
+            s_hmi_tx_buf[2] = (uint8_t)(reg_addr >> 8U);
+            s_hmi_tx_buf[3] = (uint8_t)(reg_addr & 0xFFU);
+            s_hmi_tx_buf[4] = (uint8_t)(reg_cnt >> 8U);
+            s_hmi_tx_buf[5] = (uint8_t)(reg_cnt & 0xFFU);
+            HMI_SendResponse(6U);
+        }
+        return;
+    }
+
+    for(i = 0U; i < reg_cnt; i++)
+    {
+        if(MB_RegPtr(HMI_CanonicalRegAddr(reg_addr + i)) == NULL)
+        {
+            HMI_SendException(HMI_FC_WRITE_MULTI_REGS, HMI_EX_ILLEGAL_ADDR);
+            return;
         }
     }
 
-    /* Try to process a complete frame */
-    HMI_ProcessRx();
-
-    /* Periodic unsolicited status push every ~1 s (called at 10ms → 100 ticks) */
-    static uint16_t s_push_cnt = 0U;
-    s_push_cnt++;
-    if(s_push_cnt >= 100U)
+    for(i = 0U; i < reg_cnt; i++)
     {
-        s_push_cnt = 0U;
-        HMI_SendStatus();
+        uint16_t idx  = 7U + (uint16_t)(i * 2U);
+        uint16_t addr = reg_addr + i;
+        uint16_t val  = ((uint16_t)s_hmi_rx_buf[idx] << 8U) | s_hmi_rx_buf[idx + 1U];
+        uint16_t *ptr = MB_RegPtr(HMI_CanonicalRegAddr(addr));
+
+        *ptr = val;
+    }
+
+    if(HMI_CommitRangeToFram(HMI_CanonicalRegAddr(reg_addr), reg_cnt) == 0U)
+    {
+        HMI_RestoreRangeFromFram(reg_addr, reg_cnt);
+        PublishCpu2ParamsFromModbus();
+        HMI_SendException(HMI_FC_WRITE_MULTI_REGS, HMI_EX_SLAVE_FAILURE);
+        return;
+    }
+
+    PublishCpu2ParamsFromModbus();
+    Cpu2_OnHoldingRegsWritten(reg_addr, reg_cnt);
+    g_pending_cmd = 1U;
+
+    if(s_req_slave_addr != 0U)
+    {
+        s_hmi_tx_buf[0] = s_req_slave_addr;
+        s_hmi_tx_buf[1] = HMI_FC_WRITE_MULTI_REGS;
+        s_hmi_tx_buf[2] = (uint8_t)(reg_addr >> 8U);
+        s_hmi_tx_buf[3] = (uint8_t)(reg_addr & 0xFFU);
+        s_hmi_tx_buf[4] = (uint8_t)(reg_cnt >> 8U);
+        s_hmi_tx_buf[5] = (uint8_t)(reg_cnt & 0xFFU);
+        HMI_SendResponse(6U);
+    }
+}
+
+static void HMI_ProcessFrame(void)
+{
+    uint8_t fc;
+    fc = s_hmi_rx_buf[1];
+
+    if((s_req_slave_addr == 0U) &&
+       ((fc == HMI_FC_READ_HOLD_REGS) || (fc == HMI_FC_READ_INPUT_REGS)))
+    {
+        return;
+    }
+
+    switch(fc)
+    {
+        case HMI_FC_READ_HOLD_REGS:   HMI_FC03_ReadHolding();   break;
+        case HMI_FC_READ_INPUT_REGS:  HMI_FC04_ReadInput();     break;
+        case HMI_FC_WRITE_SINGLE_COIL:HMI_FC05_WriteSingleCoil();break;
+        case HMI_FC_WRITE_SINGLE_REG: HMI_FC06_WriteSingle();   break;
+        case HMI_FC_WRITE_MULTI_REGS: HMI_FC10_WriteMultiple(); break;
+        default:
+            HMI_SendException(fc, HMI_EX_ILLEGAL_FUNC);
+            break;
+    }
+}
+
+void HMI_Comm_10ms(const MeteringData_t *m, SequencerState_t state)
+{
+    (void)m;
+    (void)state;
+
+    if(s_hmi_tx_shift_wait != 0U)
+    {
+        if(SCI_isTransmitterBusy(SCIA_BASE))
+        {
+            return;
+        }
+        if(s_hmi_tx_de_hold_ticks > 0U)
+        {
+            s_hmi_tx_de_hold_ticks--;
+            return;
+        }
+        HMI_RxEnable();
+        s_hmi_tx_shift_wait = 0U;
+        s_hmi_tx_guard_ticks = HMI_TX_GUARD_TICKS;
+        return;
+    }
+
+    if(s_hmi_tx_guard_ticks > 0U)
+    {
+        SCI_resetRxFIFO(SCIA_BASE);
+        SCI_clearInterruptStatus(SCIA_BASE, SCI_INT_RXFF);
+        s_hmi_rx_len = 0U;
+        s_hmi_rx_silence = 0U;
+        s_hmi_rx_timeout = 0U;
+        s_hmi_tx_guard_ticks--;
+        return;
+    }
+
+    if(s_hmi_tx_active != 0U)
+    {
+        return;
+    }
+
+    if(s_hmi_frame_ready != 0U)
+    {
+        return;
+    }
+
+    if(s_hmi_rx_len > 0U)
+    {
+        if(++s_hmi_rx_timeout >= HMI_RX_TIMEOUT_TICKS)
+        {
+            SCI_resetRxFIFO(SCIA_BASE);
+            SCI_clearInterruptStatus(SCIA_BASE, SCI_INT_RXFF);
+            s_hmi_rx_len = 0U;
+            s_hmi_rx_silence = 0U;
+            s_hmi_rx_timeout = 0U;
+            return;
+        }
+    }
+    else
+    {
+        s_hmi_rx_timeout = 0U;
+    }
+
+    while(SCI_getRxFIFOStatus(SCIA_BASE) != SCI_FIFO_RX0)
+    {
+        uint16_t rxst = SCI_getRxStatus(SCIA_BASE);
+        uint16_t rxbyte = SCI_readCharNonBlocking(SCIA_BASE);
+
+        if((rxst & SCI_RXSTATUS_ERROR) != 0U)
+        {
+            g_hmi_sci_error_count++;
+            SCI_performSoftwareReset(SCIA_BASE);
+            SCI_resetRxFIFO(SCIA_BASE);
+            SCI_resetTxFIFO(SCIA_BASE);
+            SCI_resetChannels(SCIA_BASE);
+            SCI_enableModule(SCIA_BASE);
+            HMI_RxEnable();
+            s_hmi_rx_len = 0U;
+            s_hmi_rx_silence = 0U;
+            s_hmi_rx_timeout = 0U;
+            return;
+        }
+
+        if(s_hmi_rx_len < HMI_MAX_ADU)
+        {
+            s_hmi_rx_buf[s_hmi_rx_len++] = (uint8_t)(rxbyte & 0xFFU);
+            g_hmi_rx_byte_count++;
+            s_hmi_rx_silence = 0U;
+        }
+        else
+        {
+            SCI_resetRxFIFO(SCIA_BASE);
+            s_hmi_rx_len = 0U;
+            s_hmi_rx_silence = 0U;
+            s_hmi_rx_timeout = 0U;
+            return;
+        }
+    }
+
+    SCI_clearInterruptStatus(SCIA_BASE, SCI_INT_RXFF);
+
+    if(s_hmi_rx_len > 0U)
+    {
+        if(++s_hmi_rx_silence >= HMI_RX_SILENCE_TICKS)
+        {
+            s_hmi_frame_ready = 1U;
+        }
+    }
+}
+
+void HMI_Task(void)
+{
+    if(s_hmi_tx_active != 0U)
+    {
+        while(s_hmi_tx_ptr < s_hmi_tx_len)
+        {
+            if(SCI_getTxFIFOStatus(SCIA_BASE) == SCI_FIFO_TX16)
+            {
+                return;
+            }
+            SCI_writeCharNonBlocking(SCIA_BASE, s_hmi_tx_buf[s_hmi_tx_ptr++]);
+        }
+
+        s_hmi_tx_active = 0U;
+        s_hmi_tx_de_hold_ticks = HMI_TX_DE_HOLD_TICKS;
+        s_hmi_tx_shift_wait = 1U;
+        return;
+    }
+
+    if(s_hmi_tx_shift_wait != 0U)
+    {
+        return;
+    }
+
+    if(s_hmi_frame_ready != 0U)
+    {
+        if((s_hmi_rx_len >= 6U) && (HMI_IsAcceptedSlave(s_hmi_rx_buf[0]) != 0U))
+        {
+            uint16_t crc_rx   = (uint16_t)s_hmi_rx_buf[s_hmi_rx_len - 2U] |
+                               ((uint16_t)s_hmi_rx_buf[s_hmi_rx_len - 1U] << 8U);
+            uint16_t crc_calc = HMI_CRC16(s_hmi_rx_buf, s_hmi_rx_len - 2U);
+
+            if(crc_rx == crc_calc)
+            {
+                s_req_slave_addr = s_hmi_rx_buf[0];
+                g_hmi_rx_frame_count++;
+                HMI_ProcessFrame();   /* may set tx_active via HMI_SendResponse */
+            }
+            else
+            {
+                g_hmi_crc_error_count++;
+            }
+        }
+        else if(s_hmi_rx_len >= 6U)
+        {
+            g_hmi_addr_miss_count++;
+        }
+
+        s_hmi_rx_len = 0U;
+        s_hmi_rx_silence = 0U;
+        s_hmi_rx_timeout = 0U;
+        s_hmi_frame_ready = 0U;
     }
 }

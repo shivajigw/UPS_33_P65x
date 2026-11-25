@@ -16,7 +16,7 @@
  *      Values: RMS voltages, currents, power, DC bus, battery, temperature.
  *
  *   4. Fault log: persistent ring buffer in FRAM (via fram.c).
- *      Each entry includes RTC timestamp, fault codes, and key parameter snapshot.
+ *      Each entry includes a CPU2 tick snapshot, fault codes, and key parameter snapshot.
  *
  * FaultDiag_WaveSample() called every IPC telemetry update (1 ms in ISR).
  * FaultDiag_TriggerFault() called on fault event.
@@ -25,14 +25,13 @@
 
 #include "../include/F28P65x_Device.h"
 #include "../include/ups_metering.h"
+#include "../include/rtc_ds1390.h"
 #include "../include/ipc_shared.h"
 #include <string.h>
 
 /* External fault log write function (defined in fram.c) */
 extern void FRAM_WriteFaultLog(const FaultLog_t *entry);
 
-/* External RTC read (defined in rtc_comm.c) */
-extern void RTC_GetTimestamp(RtcTimestamp_t *ts);
 
 /* External fault flags */
 extern volatile uint32_t g_cpu2_fault_flags;
@@ -128,8 +127,9 @@ void FaultDiag_TriggerFault(WaveCapture_t *wc, ParamLog_t *pl)
     FaultLog_t entry;
     memset(&entry, 0, sizeof(FaultLog_t));
     RTC_GetTimestamp(&entry.timestamp);
-    entry.cpu1_fault_flags  = Cpu1ToCpu2Data.fault_flags;
-    entry.cpu2_fault_flags  = g_cpu2_fault_flags;
+    entry.cpu1_fault_flags     = Cpu1ToCpu2Data.fault_flags;
+    entry.cpu1_fault_flags_ext = Cpu1ToCpu2Data.fault_flags_ext;
+    entry.cpu2_fault_flags     = g_cpu2_fault_flags;
     entry.seq_state         = g_seq_state;
     entry.vout_u_V          = Cpu1ToCpu2Data.vout_u_V;
     entry.vout_v_V          = Cpu1ToCpu2Data.vout_v_V;

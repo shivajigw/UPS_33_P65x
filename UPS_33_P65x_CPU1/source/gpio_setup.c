@@ -13,6 +13,11 @@
 #include "../include/F28P65x_Device.h"
 #include "../include/system_params.h"
 
+volatile uint16_t g_cpu1_cpu2_gpio_setup_seen = 0U;
+volatile uint32_t g_cpu1_scib_cpusel5_readback = 0UL;
+volatile uint32_t g_cpu1_scib_gpacsel2_readback = 0UL;
+volatile uint16_t g_cpu1_scib_access_readback = 0U;
+
 void GPIO_Setup(void)
 {
     /* =========================================================================
@@ -88,16 +93,20 @@ void GPIO_Setup(void)
     GPIO_setPinConfig(GPIO_54_SPIA_PICO);   /* pin 98  – SPI MOSI             */
     GPIO_setPinConfig(GPIO_59_SPIA_POCI);   /* pin 104 – SPI MISO             */
     GPIO_setPinConfig(GPIO_56_SPIA_CLK);    /* pin 101 – SPI CLK              */
+    GPIO_setQualificationMode(54U, GPIO_QUAL_ASYNC);
+    GPIO_setQualificationMode(59U, GPIO_QUAL_ASYNC);
+    GPIO_setQualificationMode(56U, GPIO_QUAL_ASYNC);
+    GPIO_setPadConfig(59U, GPIO_PIN_TYPE_STD);
 
     /* GPIO57 (pin102): Chip Select FRAM – output, default high (deselected)  */
     GPIO_setPinConfig(GPIO_57_GPIO57);
-    GPIO_setDirectionMode(57U, GPIO_DIR_MODE_OUT);
     GPIO_writePin(57U, 1U);
+    GPIO_setDirectionMode(57U, GPIO_DIR_MODE_OUT);
 
     /* GPIO50 (pin94): Chip Select RTC – output, default high                 */
     GPIO_setPinConfig(GPIO_50_GPIO50);
-    GPIO_setDirectionMode(50U, GPIO_DIR_MODE_OUT);
     GPIO_writePin(50U, 1U);
+    GPIO_setDirectionMode(50U, GPIO_DIR_MODE_OUT);
 
     /* =========================================================================
      * CAN PINS
@@ -115,6 +124,8 @@ void GPIO_Setup(void)
      * ======================================================================= */
     GPIO_setPinConfig(GPIO_14_SCIB_TX);     /* pin 6  – RS232/RS485 TX        */
     GPIO_setPinConfig(GPIO_11_SCIB_RX);     /* pin 2  – RS232/RS485 RX        */
+    GPIO_setQualificationMode(14U, GPIO_QUAL_ASYNC);
+    GPIO_setQualificationMode(11U, GPIO_QUAL_ASYNC);
 
     /* GPIO51 (pin95): 485 Direction control – output */
     GPIO_setPinConfig(GPIO_51_GPIO51);
@@ -125,6 +136,8 @@ void GPIO_Setup(void)
     GPIO_setPinConfig(GPIO_12_SCIA_TX);
     /* GPIOP13 = GPIO13 on F28P65x – verify mux value in device header        */
     GPIO_setPinConfig(GPIO_13_SCIA_RX);    /* pin 5 */
+    GPIO_setQualificationMode(12U, GPIO_QUAL_ASYNC);
+    GPIO_setQualificationMode(13U, GPIO_QUAL_ASYNC);
 
     /* GPIO53 (pin97): SCIA 485 Direction – output */
     GPIO_setPinConfig(GPIO_53_GPIO53);
@@ -147,30 +160,30 @@ void GPIO_Setup(void)
      * Pull-up enabled; input qualification = 3 samples (noise filter)
      * ======================================================================= */
     /* Rectifier DSAT */
-    GPIO_setPinConfig(GPIO_45_GPIO45);  GPIO_setDirectionMode(45U, GPIO_DIR_MODE_IN);
-    GPIO_setPullUp(45U, GPIO_PULL_UP_EN);   /* pin 115 – DSAT Rect R           */
-    GPIO_setQualificationMode(45U, GPIO_QUAL_3SAMPLE);
+    GPIO_setPinConfig(GPIO_45_GPIO45);  GPIO_setDirectionMode(DSAT_RECT_R_PHASE, GPIO_DIR_MODE_IN);
+    GPIO_setPullUp(DSAT_RECT_R_PHASE, GPIO_PULL_UP_EN);  /* pin 115 - DI - DSAT Rectifier Phase R */
+    GPIO_setQualificationMode(DSAT_RECT_R_PHASE, GPIO_QUAL_3SAMPLE);
 
-    GPIO_setPinConfig(GPIO_133_GPIO133); GPIO_setDirectionMode(133U, GPIO_DIR_MODE_IN);
-    GPIO_setPullUp(133U, GPIO_PULL_UP_EN);  /* pin 118 – DSAT Rect Y           */
-    GPIO_setQualificationMode(133U, GPIO_QUAL_3SAMPLE);
+    GPIO_setPinConfig(GPIO_133_GPIO133); GPIO_setDirectionMode(DSAT_RECT_Y_PHASE, GPIO_DIR_MODE_IN);
+    GPIO_setPullUp(DSAT_RECT_Y_PHASE, GPIO_PULL_UP_EN); /* pin 118 - DI - DSAT Rectifier Phase Y */
+    GPIO_setQualificationMode(DSAT_RECT_Y_PHASE, GPIO_QUAL_3SAMPLE);
 
-    GPIO_setPinConfig(GPIO_49_GPIO49); GPIO_setDirectionMode(49U, GPIO_DIR_MODE_IN);
-    GPIO_setPullUp(49U, GPIO_PULL_UP_EN);   /* pin 93  – DSAT Rect B           */
-    GPIO_setQualificationMode(49U, GPIO_QUAL_3SAMPLE);
+    GPIO_setPinConfig(GPIO_49_GPIO49); GPIO_setDirectionMode(DSAT_RECT_B_PHASE, GPIO_DIR_MODE_IN);
+    GPIO_setPullUp(DSAT_RECT_B_PHASE, GPIO_PULL_UP_EN);  /* pin 93  - DI - DSAT Rectifier Phase B */
+    GPIO_setQualificationMode(DSAT_RECT_B_PHASE, GPIO_QUAL_3SAMPLE);
 
     /* Inverter DSAT */
-    GPIO_setPinConfig(GPIO_39_GPIO39); GPIO_setDirectionMode(39U, GPIO_DIR_MODE_IN);
-    GPIO_setPullUp(39U, GPIO_PULL_UP_EN);   /* pin 86  – DSAT Inv U            */
-    GPIO_setQualificationMode(39U, GPIO_QUAL_3SAMPLE);
+    GPIO_setPinConfig(GPIO_39_GPIO39); GPIO_setDirectionMode(DI_DSAT_INV_U_PHASE, GPIO_DIR_MODE_IN);
+    GPIO_setPullUp(DI_DSAT_INV_U_PHASE, GPIO_PULL_UP_EN);   /* pin 86  - DI - DSAT Inverter Phase U */
+    GPIO_setQualificationMode(DI_DSAT_INV_U_PHASE, GPIO_QUAL_3SAMPLE);
 
-    GPIO_setPinConfig(GPIO_73_GPIO73); GPIO_setDirectionMode(73U, GPIO_DIR_MODE_IN);
-    GPIO_setPullUp(73U, GPIO_PULL_UP_EN);   /* pin 140 – DSAT Inv V            */
-    GPIO_setQualificationMode(73U, GPIO_QUAL_3SAMPLE);
+    GPIO_setPinConfig(GPIO_73_GPIO73); GPIO_setDirectionMode(DI_DSAT_INV_V_PHASE, GPIO_DIR_MODE_IN);
+    GPIO_setPullUp(DI_DSAT_INV_V_PHASE, GPIO_PULL_UP_EN);   /* pin 140 - DI - DSAT Inverter Phase V */
+    GPIO_setQualificationMode(DI_DSAT_INV_V_PHASE, GPIO_QUAL_3SAMPLE);
 
-    GPIO_setPinConfig(GPIO_78_GPIO78); GPIO_setDirectionMode(78U, GPIO_DIR_MODE_IN);
-    GPIO_setPullUp(78U, GPIO_PULL_UP_EN);   /* pin 145 – DSAT Inv W            */
-    GPIO_setQualificationMode(78U, GPIO_QUAL_3SAMPLE);
+    GPIO_setPinConfig(GPIO_78_GPIO78); GPIO_setDirectionMode(DI_DSAT_INV_W_PHASE, GPIO_DIR_MODE_IN);
+    GPIO_setPullUp(DI_DSAT_INV_W_PHASE, GPIO_PULL_UP_EN);   /* pin 145 - DI - DSAT Inverter Phase W */
+    GPIO_setQualificationMode(DI_DSAT_INV_W_PHASE, GPIO_QUAL_3SAMPLE);
 
     /* Buck/Boost DSAT */
     GPIO_setPinConfig(GPIO_80_GPIO80); GPIO_setDirectionMode(80U, GPIO_DIR_MODE_IN);
@@ -251,17 +264,17 @@ void GPIO_Setup(void)
     /* =========================================================================
      * BLOCK OUTPUTS  (drive gate driver enable/disable pins)
      * ======================================================================= */
-    GPIO_setPinConfig(GPIO_66_GPIO66); GPIO_setDirectionMode(66U, GPIO_DIR_MODE_OUT);
-    GPIO_writePin(66U, 1U);  /* pin 112 – DO Rect Block (1=block)             */
+    GPIO_setPinConfig(GPIO_66_GPIO66); GPIO_setDirectionMode(RECT_BLOCK, GPIO_DIR_MODE_OUT);
+    GPIO_writePin(RECT_BLOCK, 1U);  /* pin 112 - DO Rect Block (1=block) */
 
-    GPIO_setPinConfig(GPIO_10_GPIO10); GPIO_setDirectionMode(10U, GPIO_DIR_MODE_OUT);
-    GPIO_writePin(10U, 1U);  /* pin 1   – DO Inv Block                        */
+    GPIO_setPinConfig(GPIO_10_GPIO10); GPIO_setDirectionMode(INV_BLOCK, GPIO_DIR_MODE_OUT);
+    GPIO_writePin(INV_BLOCK, 1U);   /* pin 1   - DO Inv Block */
 
-    GPIO_setPinConfig(GPIO_38_GPIO38); GPIO_setDirectionMode(38U, GPIO_DIR_MODE_OUT);
-    GPIO_writePin(38U, 1U);  /* pin 85  – DO Buck-Boost Block                 */
+    GPIO_setPinConfig(GPIO_38_GPIO38); GPIO_setDirectionMode(BB_BLOCK, GPIO_DIR_MODE_OUT);
+    GPIO_writePin(BB_BLOCK, 1U);    /* pin 85  - DO BB Block */
 
-    GPIO_setPinConfig(GPIO_30_GPIO30); GPIO_setDirectionMode(30U, GPIO_DIR_MODE_OUT);
-    GPIO_writePin(30U, 1U);  /* pin 79  – DO DC Balancer Block                */
+    GPIO_setPinConfig(GPIO_30_GPIO30); GPIO_setDirectionMode(DCBAL_BLOCK, GPIO_DIR_MODE_OUT);
+    GPIO_writePin(DCBAL_BLOCK, 1U); /* pin 79  - DO DCBal Block */
 
     /* =========================================================================
      * TEMPERATURE MUX CONTROL OUTPUTS  (GPIO92/82/88/94 = S0/S1/S2/S3)
@@ -308,7 +321,7 @@ void GPIO_Setup(void)
     GPIO_setPullUp(103U, GPIO_PULL_UP_EN); /* pin 126 – DI Spare Bus high freq  */
 
     GPIO_setPinConfig(GPIO_15_GPIO15); GPIO_setDirectionMode(15U, GPIO_DIR_MODE_OUT);
-    GPIO_writePin(15U, 0U);             /* pin 7   – DO Spare Bus high freq    */
+    GPIO_writePin(15U, 0U);             /* pin 7   – ADC mux select: 0=Vout, 1=Bypass */
 
     /* Bypass fail bus */
     GPIO_setPinConfig(GPIO_20_GPIO20); GPIO_setDirectionMode(20U, GPIO_DIR_MODE_IN);
@@ -334,4 +347,140 @@ void GPIO_Setup(void)
     /* GPIO31 (pin158): DI Steck_Ok (parallel cable connected) */
     GPIO_setPinConfig(GPIO_31_GPIO31); GPIO_setDirectionMode(31U, GPIO_DIR_MODE_IN);
     GPIO_setPullUp(31U, GPIO_PULL_UP_EN);
+}
+
+void GPIO_Setup_CPU2(void)
+{
+    g_cpu1_cpu2_gpio_setup_seen = 0U;
+
+#ifdef __TI_COMPILER_VERSION__
+    SysCtl_selectCPUForPeripheralInstance(SYSCTL_CPUSEL_SPIA,
+                                          SYSCTL_CPUSEL_CPU2);
+    SysCtl_selectCPUForPeripheralInstance(SYSCTL_CPUSEL_SCIA,
+                                          SYSCTL_CPUSEL_CPU2);
+    SysCtl_selectCPUForPeripheralInstance(SYSCTL_CPUSEL_SCIB,
+                                          SYSCTL_CPUSEL_CPU2);
+    HWREG(DEVCFG_BASE + SYSCTL_O_CPUSEL5) |= SYSCTL_CPUSEL5_SCI_B;
+    SysCtl_setPeripheralAccessControl(SYSCTL_ACCESS_SPIA,
+                                      SYSCTL_ACCESS_CPUX,
+                                      SYSCTL_ACCESS_FULL);
+    SysCtl_setPeripheralAccessControl(SYSCTL_ACCESS_SCIA,
+                                      SYSCTL_ACCESS_CPUX,
+                                      SYSCTL_ACCESS_FULL);
+    SysCtl_setPeripheralAccessControl(SYSCTL_ACCESS_SCIB,
+                                      SYSCTL_ACCESS_CPUX,
+                                      SYSCTL_ACCESS_FULL);
+
+    g_cpu1_scib_cpusel5_readback =
+        HWREG(DEVCFG_BASE + SYSCTL_O_CPUSEL5);
+    g_cpu1_scib_access_readback =
+        SysCtl_getPeripheralAccessControl(SYSCTL_ACCESS_SCIB,
+                                          SYSCTL_ACCESS_CPUX);
+#endif
+
+    /* =========================================================================
+     * Transfer ownership of communication GPIOs to CPU2
+     * CPU1 has already set the mux/direction; CPU2 just takes master control.
+     * ======================================================================= */
+
+    /* SCIB: GPIO14(TX pin6), GPIO11(RX pin2), GPIO51(485 DIR pin95) */
+    GPIO_setControllerCore(14U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(11U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(51U,  GPIO_CORE_CPU2);
+
+#ifdef __TI_COMPILER_VERSION__
+    g_cpu1_scib_gpacsel2_readback =
+        HWREG(GPIOCTRL_BASE + GPIO_O_GPACSEL2);
+#endif
+    g_cpu1_cpu2_gpio_setup_seen = 1U;
+
+    /* SCIA: GPIO12(TX pin4), GPIO13(RX pin5), GPIO53(485 DIR pin97) */
+    GPIO_setControllerCore(12U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(13U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(53U,  GPIO_CORE_CPU2);
+
+    /* SPIA: GPIO54(MOSI pin98), GPIO59(MISO pin104), GPIO56(CLK pin101) */
+    GPIO_setControllerCore(54U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(59U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(56U,  GPIO_CORE_CPU2);
+
+    /* Chip selects: GPIO57(FRAM pin102), GPIO50(RTC pin94) */
+    GPIO_setControllerCore(57U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(50U,  GPIO_CORE_CPU2);
+
+    /* USB: GPIO42(DM pin130), GPIO43(DP pin131) */
+    GPIO_setControllerCore(42U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(43U,  GPIO_CORE_CPU2);
+
+    /* CAN Display: GPIO58(RX pin103), GPIO71(TX pin136) */
+    GPIO_setControllerCore(58U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(71U,  GPIO_CORE_CPU2);
+
+    /* CAN FD Parallel: GPIO36(RX pin83), GPIO37(TX pin84) */
+    GPIO_setControllerCore(36U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(37U,  GPIO_CORE_CPU2);
+
+    /* GPIO72: CPU2 benchmark output for ISR_IPC_CPU1 pulse */
+    GPIO_setPinConfig(GPIO_72_GPIO72);
+    GPIO_setPadConfig(72U, GPIO_PIN_TYPE_STD);
+    GPIO_setDirectionMode(72U, GPIO_DIR_MODE_OUT);
+    GPIO_writePin(72U, 0U);
+
+    /* Benchmark GPIO for ISR activity */
+    GPIO_setControllerCore(72U, GPIO_CORE_CPU2);
+
+    /* =========================================================================
+     * CPU2 peripheral mux configuration (mirrors CPU1 gpio_setup.c values)
+     * Only needed if CPU2 runs gpio_setup independently (e.g. standalone debug)
+     * ======================================================================= */
+
+    /* SCIB */
+    GPIO_setPinConfig(GPIO_14_SCIB_TX);
+    GPIO_setPinConfig(GPIO_11_SCIB_RX);
+    GPIO_setQualificationMode(14U, GPIO_QUAL_ASYNC);
+    GPIO_setQualificationMode(11U, GPIO_QUAL_ASYNC);
+    GPIO_setPinConfig(GPIO_51_GPIO51);
+    GPIO_setDirectionMode(51U, GPIO_DIR_MODE_OUT);
+    GPIO_writePin(51U, 0U);   /* RX mode default */
+
+    /* SCIA */
+    GPIO_setPinConfig(GPIO_12_SCIA_TX);
+    GPIO_setPinConfig(GPIO_13_SCIA_RX);
+    GPIO_setQualificationMode(12U, GPIO_QUAL_ASYNC);
+    GPIO_setQualificationMode(13U, GPIO_QUAL_ASYNC);
+    GPIO_setPinConfig(GPIO_53_GPIO53);
+    GPIO_setDirectionMode(53U, GPIO_DIR_MODE_OUT);
+    GPIO_writePin(53U, 0U);
+
+    /* SPIA */
+    GPIO_setPinConfig(GPIO_54_SPIA_PICO);
+    GPIO_setPinConfig(GPIO_59_SPIA_POCI);
+    GPIO_setPinConfig(GPIO_56_SPIA_CLK);
+    GPIO_setQualificationMode(54U, GPIO_QUAL_ASYNC);
+    GPIO_setQualificationMode(59U, GPIO_QUAL_ASYNC);
+    GPIO_setQualificationMode(56U, GPIO_QUAL_ASYNC);
+    GPIO_setPadConfig(59U, GPIO_PIN_TYPE_STD);
+
+    /* CS outputs */
+    GPIO_setPinConfig(GPIO_57_GPIO57);
+    GPIO_writePin(57U, 1U);   /* FRAM CS deasserted */
+    GPIO_setDirectionMode(57U, GPIO_DIR_MODE_OUT);
+
+    GPIO_setPinConfig(GPIO_50_GPIO50);
+    GPIO_writePin(50U, 1U);   /* RTC CS deasserted  */
+    GPIO_setDirectionMode(50U, GPIO_DIR_MODE_OUT);
+
+    /* USB */
+    GPIO_setPinConfig(GPIO_42_USB0DM);
+    GPIO_setPinConfig(GPIO_43_USB0DP);
+
+    /* CAN Display */
+    GPIO_setPinConfig(GPIO_58_CANA_RX);
+    GPIO_setPinConfig(GPIO_71_CANA_TX);
+
+    /* CAN FD Parallel */
+    GPIO_setPinConfig(GPIO_36_MCANA_RX);
+    GPIO_setPinConfig(GPIO_37_MCANA_TX);
+
+    /* GPIO72 is configured above before ownership is transferred to CPU2. */
 }

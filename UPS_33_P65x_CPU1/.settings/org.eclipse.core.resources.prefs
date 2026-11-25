@@ -1,6 +1,8 @@
 eclipse.preferences.version=1
 encoding//Debug/cmd/subdir_rules.mk=UTF-8
 encoding//Debug/cmd/subdir_vars.mk=UTF-8
+encoding//Debug/codex_build_tmp/subdir_rules.mk=UTF-8
+encoding//Debug/codex_build_tmp/subdir_vars.mk=UTF-8
 encoding//Debug/makefile=UTF-8
 encoding//Debug/objects.mk=UTF-8
 encoding//Debug/source/subdir_rules.mk=UTF-8

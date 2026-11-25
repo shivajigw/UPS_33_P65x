@@ -28,18 +28,18 @@
 #include "modbus_regs.h"
 
 /*============================================================================
- * IPC FLAG NUMBERS (use with IPC_setFlagLtoR / IPC_waitForAck etc.)
+ * IPC FLAG MASKS (use with IPC_setFlagLtoR / IPC_waitForAck etc.)
  *===========================================================================*/
-#define IPC_FLAG_CPU1_TELEMETRY     0U   /* CPU1→CPU2: new telemetry data      */
-#define IPC_FLAG_CPU1_FAULT         1U   /* CPU1→CPU2: fault event             */
-#define IPC_FLAG_CPU1_PWM_STATUS    2U   /* CPU1→CPU2: PWM on/off change       */
-#define IPC_FLAG_CPU1_HEARTBEAT     3U   /* CPU1→CPU2: heartbeat               */
-#define IPC_FLAG_CPU2_COMMAND       8U   /* CPU2→CPU1: new command/setpoint    */
-#define IPC_FLAG_CPU2_SEQ_STATE     9U   /* CPU2→CPU1: sequencer state update  */
-#define IPC_FLAG_CPU2_HEARTBEAT     10U  /* CPU2→CPU1: heartbeat               */
-#define IPC_FLAG_CPU2_ESTOP         11U  /* CPU2→CPU1: emergency stop          */
-#define IPC_FLAG_CPU2_PARAM_UPDATE  12U  /* CPU2→CPU1: advanced param update   */
-#define IPC_FLAG_BOOT_HANDSHAKE     31U  /* Boot: CPU2 signals ready           */
+#define IPC_FLAG_CPU1_TELEMETRY     0x00000001UL   /* CPU1→CPU2: new telemetry data      */
+#define IPC_FLAG_CPU1_FAULT         0x00000002UL   /* CPU1→CPU2: fault event             */
+#define IPC_FLAG_CPU1_PWM_STATUS    0x00000004UL   /* CPU1→CPU2: PWM on/off change       */
+#define IPC_FLAG_CPU1_HEARTBEAT     0x00000008UL   /* CPU1→CPU2: heartbeat               */
+#define IPC_FLAG_CPU2_COMMAND       0x00000100UL   /* CPU2→CPU1: new command/setpoint    */
+#define IPC_FLAG_CPU2_SEQ_STATE     0x00000200UL   /* CPU2→CPU1: sequencer state update  */
+#define IPC_FLAG_CPU2_HEARTBEAT     0x00000400UL  /* CPU2→CPU1: heartbeat               */
+#define IPC_FLAG_CPU2_ESTOP         0x00000800UL  /* CPU2→CPU1: emergency stop          */
+#define IPC_FLAG_CPU2_PARAM_UPDATE  0x00001000UL  /* CPU2→CPU1: advanced param update   */
+#define IPC_FLAG_BOOT_HANDSHAKE     0x80000000UL  /* Boot: CPU2 signals ready           */
 
 /*============================================================================
  * CPU1 → CPU2 TELEMETRY  (placed in MSGRAM_CPU1_TO_CPU2)
@@ -57,6 +57,9 @@ typedef struct
     float   vbypass_r_V;        /* Bypass voltage R phase (V)                 */
     float   vbypass_y_V;        /* Bypass voltage Y phase (V)                 */
     float   vbypass_b_V;        /* Bypass voltage B phase (V)                 */
+    float   vinv_u_V;           /* Inverter voltage U phase (V)               */
+    float   vinv_v_V;           /* Inverter voltage V phase (V)               */
+    float   vinv_w_V;           /* Inverter voltage W phase (V)               */
     float   vdc_pos_V;          /* DC bus positive rail (V)                   */
     float   vdc_neg_V;          /* DC bus negative rail (V)                   */
     float   vdc_total_V;        /* DC bus total (pos + |neg|) (V)             */
@@ -69,6 +72,9 @@ typedef struct
     float   iin_r_A;            /* Input current R phase (A)                  */
     float   iin_y_A;            /* Input current Y phase (A)                  */
     float   iin_b_A;            /* Input current B phase (A)                  */
+    float   ibypass_r_A;        /* Bypass current R phase (A)                 */
+    float   ibypass_y_A;        /* Bypass current Y phase (A)                 */
+    float   ibypass_b_A;        /* Bypass current B phase (A)                 */
     float   ibatt_A;            /* Battery current (A, +charge, −discharge)   */
     float   ibridge_inv_u_A;    /* Inverter bridge current U (A)              */
     float   ibridge_inv_v_A;    /* Inverter bridge current V (A)              */
@@ -86,11 +92,17 @@ typedef struct
     float   rect_mod_q;         /* Rectifier q-axis modulation                */
     float   grid_freq_hz;       /* Measured grid frequency (Hz) from SPLL     */
     float   grid_angle_rad;     /* Grid angle from SPLL (0..2π)               */
+    float   grid_freq_nom_hz;   /* Auto-detected grid nominal (50.0/60.0 Hz)  */
     float   bb_duty;            /* Buck-boost duty cycle (0..1)               */
 
     /* --- Status flags (bitfield) ----------------------------------------- */
     uint32_t status_flags;      /* See CPU1_STATUS_* defines below            */
     uint32_t fault_flags;       /* See CPU1_FAULT_* defines below             */
+    /* Extended words -- CPU1_FAULT_ and CPU1_STATUS_ (32 bits each) are
+     * full; these extend the fault/status space to 64 bits total without
+     * retyping the existing fields. New bits start at bit 0 of each. */
+    uint32_t fault_flags_ext;   /* See CPU1_FAULT2_* defines below            */
+    uint32_t status_flags_ext;  /* See CPU1_STATUS2_* defines below           */
 
     /* --- PWM enable status ----------------------------------------------- */
     uint16_t pwm_inv_enabled;   /* Inverter PWM active                        */
@@ -105,6 +117,20 @@ typedef struct
     uint16_t auto_offset_error;   /* 1 if request was rejected/aborted        */
     uint16_t inv_auto_offset_done;/* 1 when inverter offset result is ready   */
     uint16_t rect_auto_offset_done;/*1 when rectifier offset result is ready  */
+    /* F4: 1 = calibration registers are all factory-default zeros; CPU2 should
+     *     trigger auto-offset (set inv_auto_offset_req/rect_auto_offset_req)
+     *     and persist the results to FRAM.                                   */
+    uint16_t cal_default_active;
+
+    /* --- CPU utilization (updated once per second by CPU1 ISR) ----------- */
+    uint16_t cpu1_isr_util_pct10;  /* CPU1 ISR_EPWM1 utilization (% × 10)   */
+    uint16_t cla_util_pct10;       /* CLA Task1 utilization (% × 10)         */
+
+    /* --- Battery management (C4/C7: updated every 1 s by BuckBoost_Step) -- */
+    float    soc_est_pct;          /* Battery SOC 0–100 % (for CPU2 FRAM checkpoint) */
+    float    estimated_runtime_min;/* Peukert-estimated remaining runtime (min)      */
+    uint16_t batt_pre_alarm;       /* C7: 1 = battery voltage pre-alarm active       */
+    uint16_t _batt_pad;
 
     /* --- Sequence counter (for loss-of-comms detection) ------------------ */
     uint32_t tx_count;          /* Incremented each CPU1 1ms task             */
@@ -131,6 +157,8 @@ typedef struct
 #define CPU1_STATUS_OUT_UV          (1UL << 17) /* Output undervoltage latched   */
 #define CPU1_STATUS_OUT_OV          (1UL << 18) /* Output overvoltage latched    */
 #define CPU1_STATUS_REV_PWR         (1UL << 19) /* Reverse active power detected */
+#define CPU1_STATUS_BYP_FREQ        (1UL << 20) /* Bypass frequency out of range */
+#define CPU1_STATUS_BYP_FAIL        (1UL << 21) /* Bypass source unavailable     */
 
 /* CPU1 Fault Flags (fault_flags bitfield) */
 #define CPU1_FAULT_DC_OV_FAST       (1UL << 0)
@@ -165,6 +193,13 @@ typedef struct
 #define CPU1_FAULT_RECT_OL          (1UL << 29)  /* Rectifier overload trip     */
 #define CPU1_FAULT_RECT_OT          (1UL << 30)  /* Rectifier OT trip           */
 #define CPU1_FAULT_RECT_CUR_IMBAL   (1UL << 31)  /* Rectifier current imbalance */
+
+/* CPU1 Extended Fault Flags (fault_flags_ext bitfield) -- fault_flags above
+ * is a full 32-bit word; new fault bits go here instead, starting at bit 0. */
+#define CPU1_FAULT2_WOUND_OT_BB     (1UL << 0)   /* Buck-boost winding OT       */
+
+/* CPU1 Extended Status Flags (status_flags_ext bitfield) -- reserved for the
+ * next status-side need; status_flags above still has bits 24-31 free. */
 
 /*============================================================================
  * CPU2 → CPU1 COMMANDS  (placed in MSGRAM_CPU2_TO_CPU1)
@@ -230,11 +265,19 @@ typedef struct
     uint16_t inv_retransfer_ovlp_ms;/* Retransfer overlap delay (ms)          */
     uint16_t inv_transfer_delay_ms; /* Pre-transfer synchronisation time (ms) */
     uint16_t inv_async_xfer_delay_ms;/* Async (fast) transfer delay (ms)      */
-    uint16_t inv_op_mode;           /* Operating mode bitmask (see INV_MODE_*)*/
+    /* test_mode: 0=normal, 1=forced bench start, 3=grid-tied power export.
+     * open_loop: independent flag, composable with either test_mode value.
+     * See InverterCtrl_t (CPU1 ups_control.h) and Inverter_Step(). */
+    uint16_t inv_test_mode;
+    uint16_t inv_open_loop;
+    float    inv_active_pwr_ref_kW;     /* Grid-export active power target  */
+    float    inv_reactive_pwr_ref_kvar; /* Grid-export reactive power target*/
+    uint16_t parallel_unit_id;      /* This unit's ID within a parallel group */
 
     /* Harmonic injection enable: bit 0=3rd, 1=5th, 2=7th, 3=9th,
      * 4=11th, 5=13th, 6=15th, 7=17th  (mirrors MbInvHarm_t order)          */
     uint16_t inv_harm_enable;
+    float    inv_harm_mu;          /* E_mu: ADALINE learning rate all orders (0 < μ < 1); 0=keep default */
 
     /* =========================================================================
      * INVERTER PID PARAMETERS  (from Inv PID group)
@@ -304,6 +347,10 @@ typedef struct
     uint16_t rect_rev_pwr_trip_ms;  /* Reverse power trip delay (ms)          */
     /* Harmonic injection enable: bit 0=3rd, 1=5th, … 7=17th                 */
     uint16_t rect_harm_enable;
+    float    rect_harm_mu;         /* E_mu: ADALINE learning rate all orders (0 < μ < 1); 0=keep default */
+    /* test_mode: 0=normal, 1=forced bench start. See RectifierCtrl_t's own
+     * comment (CPU1 ups_control.h) and Rectifier_Step()/BuckBoost_Step(). */
+    uint16_t rect_test_mode;
 
     /* =========================================================================
      * RECTIFIER PID PARAMETERS  (from Rect PID group)
@@ -360,6 +407,7 @@ typedef struct
     float   boost_ot_trip_level_C;  /* Booster OT trip temperature (°C)       */
     float   rect_overload_125_time_s;
     float   rect_overload_150_time_s;
+    float   rect_overload_102_time_s;  /* D2: Rectifier 102–110% band trip time (s) */
     float   rect_power_import_kW;   /* Power import limit (kW)                */
     float   rect_power_export_kW;   /* Power export limit (kW)                */
     uint16_t rect_dc_ov_delay_ms;
@@ -375,11 +423,30 @@ typedef struct
     float   batt_ext_boost_v_V;     /* Battery extended boost voltage (V)     */
     float   batt_low_trip_v_V;      /* Battery low trip voltage (V)           */
     float   batt_nominal_v_V;       /* Battery nominal voltage (V)            */
+    /* C1: Float/Boost state machine */
+    uint32_t batt_boost_timeout_ms; /* Max boost phase duration (ms); 0=no timeout */
+    /* C2: Temperature-compensated charge voltage */
+    float   batt_temp_comp_mv_per_C; /* Charge voltage temp comp (mV/°C); e.g. 3.0 */
+    uint16_t batt_temp_sensor_enable;/* 1=apply temp compensation; 0=disabled */
+    uint16_t _batt_c2_pad;
+    /* C3/C4: Peukert's Law autonomy and Coulomb counting */
+    float   batt_capacity_ah;       /* Nameplate battery capacity (Ah)        */
+    float   batt_peukert_n;         /* Peukert exponent (default 1.2)         */
+    /* C5: Battery discharge test */
+    float   batt_test_current_A;    /* Test discharge current (A); 0=C/5 default */
+    /* C7: Battery pre-alarm */
+    float   batt_pre_alarm_v_V;     /* Pre-alarm threshold (V); 0=disabled    */
     float   rect_ss_con_on_v_V;     /* Rectifier SS contactor threshold (V)   */
     float   input_uv_V;             /* Input UV threshold (V)                 */
     float   input_ov_V;             /* Input OV threshold (V)                 */
     float   input_freq_min_hz;      /* Input frequency minimum (Hz)           */
     float   input_freq_max_hz;      /* Input frequency maximum (Hz)           */
+    float   input_ok_V;             /* Input OK confirm voltage (V peak)      */
+    uint16_t input_ok_delay_ms;      /* Input OK confirm delay (ms)            */
+    uint16_t input_fail_delay_ms;    /* Input fail confirm delay (ms)          */
+    float   fast_mains_fail_V;       /* Fast mains fail level (V peak)         */
+    uint16_t fast_mains_fail_delay_ms; /* Fast mains fail delay (ms)           */
+    float   fast_mains_ov_V;         /* Fast mains OV level (V peak)           */
     uint16_t rect_walk_in_time_ms;  /* Rectifier walk-in ramp time (ms)       */
 
     /* =========================================================================
@@ -399,14 +466,20 @@ typedef struct
     float   inv_byp_uv_V;           /* Bypass UV threshold (V peak)           */
     float   inv_byp_ov_V;           /* Bypass OV threshold (V peak)           */
     float   inv_byp_ok_V;           /* Bypass OK re-arm level (V peak)        */
+    float   inv_byp_freq_min_hz;    /* Bypass frequency minimum (Hz)          */
+    float   inv_byp_freq_max_hz;    /* Bypass frequency maximum (Hz)          */
     uint16_t inv_byp_uv_delay_ms;   /* Bypass UV confirmation delay (ms)      */
     uint16_t inv_byp_ov_delay_ms;   /* Bypass OV confirmation delay (ms)      */
+    uint16_t inv_byp_freq_delay_ms; /* Bypass frequency confirmation delay    */
+    uint16_t inv_byp_fail_delay_ms; /* Bypass unavailable confirmation delay  */
     uint16_t inv_byp_ok_delay_ms;   /* Bypass OK re-arm delay (ms)            */
 
     /* =========================================================================
      * DSAT DISABLE FLAGS
      * ======================================================================= */
     uint16_t inv_dsat_disable;      /* 1 = disable inverter DSAT detection    */
+    float    inv_dsat_level_V;      /* Inverter DSAT level setting (V)        */
+    uint16_t inv_dsat_delay_ms;     /* Inverter DSAT confirmation delay (ms)  */
     uint16_t rect_dsat_disable;     /* 1 = disable rectifier DSAT detection   */
 
     /* =========================================================================

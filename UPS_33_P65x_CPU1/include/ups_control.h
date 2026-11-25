@@ -124,6 +124,24 @@ typedef struct
     float   input_ov_V;         /* Input OV threshold (V peak)                */
     float   input_freq_min_hz;  /* Input frequency minimum (Hz)               */
     float   input_freq_max_hz;  /* Input frequency maximum (Hz)               */
+    uint16_t input_freq_window_custom; /* 1 = technician set min/max via Modbus;
+                                 * blocks Rectifier_DetectGridNominal() from
+                                 * overwriting them with the auto-detected
+                                 * tight window.                              */
+    float   grid_freq_nom_hz;   /* Detected grid nominal (50.0/60.0), see
+                                 * Rectifier_DetectGridNominal() -- called
+                                 * once per grid-acquisition cycle from
+                                 * rect_sequencer.c's WAIT_GRID exit         */
+    float   input_ok_V;         /* Input OK confirm threshold (V peak)        */
+    uint16_t input_ok_delay_ms; /* Input OK confirmation delay                */
+    uint16_t input_fail_delay_ms; /* Input fail confirmation delay             */
+    float   fast_mains_fail_V;  /* Fast mains fail threshold (V peak)         */
+    uint16_t fast_mains_fail_delay_ms; /* Fast mains fail confirmation delay     */
+    float   fast_mains_ov_V;    /* Fast mains OV threshold (V peak)           */
+    uint32_t input_ok_count;    /* Fsw ticks toward input OK                  */
+    uint32_t input_fail_count;  /* Fsw ticks toward input fail                */
+    uint32_t fast_mains_fail_count;
+    uint32_t fast_mains_ov_count;
 
     /* --- Inner current loop (dq-axis) ------------------------------------ */
     PICtrl_t id_pi;             /* d-axis current PI (active power)           */
@@ -157,7 +175,15 @@ typedef struct
     /* --- Feed-forward and decoupling ------------------------------------- */
     float   ff_vd_V;            /* d-axis voltage feed-forward                */
     float   ff_vq_V;            /* q-axis voltage feed-forward                */
-    float   vff_gain;           /* Feed-forward gain from Modbus params       */
+    float   vff_gain;           /* Feed-forward gain (ramped toward vff_target) */
+    float   vff_target;         /* B4: Target VFF gain set by Modbus params   */
+    float   dvdt_ff;            /* B1: DC bus dV/dt feedforward term (A)      */
+    float   vdc_prev_V;         /* B1: Previous DC bus sample for derivative  */
+    float   dvdt_ff_gain;       /* B1: dV/dt feedforward gain coefficient     */
+    float   vbus_dvdt_deadband_V; /* B1: Deadband for integrator decay (V)    */
+    float   rect_q_ref_pu;      /* B3: Reactive power ref, ramped (pu)        */
+    float   rect_q_ref_target_pu; /* B3: Target reactive power ref (pu)       */
+    float   dc_ff_gain;         /* B9: Inverter current feedforward gain      */
     float   harm_gain;          /* Harmonic correction gain                   */
     float   ctrl_gain;          /* Current-loop controller gain trim          */
     float   zero_seq_gain;      /* DC midpoint balance bias gain              */
@@ -177,7 +203,15 @@ typedef struct
     AdalineHarm_t harm_y[HARM_NUM_ORDERS]; /* Y-phase ADALINE harmonic ctrl  */
     AdalineHarm_t harm_b[HARM_NUM_ORDERS]; /* B-phase ADALINE harmonic ctrl  */
     uint16_t harm_enable;       /* Bitfield: bit N enables order              */
-    uint16_t _pad;
+    /* test_mode: 0=normal, 1=forced bench start (ref UPS_Rect_P65x
+     * TEST_MODE) -- forces input_ok=1 regardless of measured input
+     * voltage/UV/OV/fast-mains-fail (Rectifier_Step()), and suppresses the
+     * battery low-trip in BuckBoost_Step() (BB_MODE_DISCHARGE), mirroring
+     * the reference's single shared TEST_MODE flag across both checks.
+     * Does not fake the DC bus voltage -- RECT_SEQ_PRECHARGE still needs
+     * the real bus to charge, matching the reference's own intent of
+     * skipping input qualification, not physics. */
+    uint16_t test_mode;
 
     /* --- State flags ------------------------------------------------------ */
     uint16_t enabled;           /* Controller enabled (PWM running)           */
@@ -185,6 +219,13 @@ typedef struct
     uint16_t input_ok;          /* Input voltage/frequency window healthy     */
     uint16_t dc_bus_ok;         /* DC bus charged to reference                */
     float    active_power_kW;   /* Instantaneous active power import (+)      */
+
+    /* --- D3: Grid phase sequence detection ---------------------------------- */
+    /* atan2 of input αβ voltage tracked each Fsw call. Negative angular
+     * progression (delta < 0) indicates reversed phase sequence.
+     * Asymmetric counter: +100 confirm (12.5 ms @ 8 kHz), −300 clear (37.5 ms). */
+    uint16_t input_phase_reversed;    /* 1 = grid phase sequence reversed       */
+    int16_t  input_phase_rev_count;   /* Signed confirm/clear counter           */
 } RectifierCtrl_t;
 
 /*============================================================================
@@ -257,6 +298,8 @@ typedef struct
     float     filt_iout_pos_q;
     float     filt_iout_neg_d;
     float     filt_iout_neg_q;
+    float     filt_vout_pos_d;  /* Output (PCC) voltage, filtered -- used by  */
+    float     filt_vout_pos_q;  /* grid-export mode's power calc/feedforward  */
 
     /* --- References ------------------------------------------------------- */
     Vec3ph_t  vout_ref_V;       /* Output voltage reference (V peak, sinusoidal)*/
@@ -276,6 +319,17 @@ typedef struct
     PICtrl_t  gv_neg_iq_pi;     /* UPS_Inv negative-sequence q-axis voltage   */
     VecDQ_t   vcmd_pos_dq;      /* Positive-sequence command                  */
     VecDQ_t   vcmd_neg_dq;      /* Negative-sequence command                  */
+
+    /* --- Grid-export current loop (test_mode==3 only) --------------------
+     * Replaces gv_pos_id_pi/gv_pos_iq_pi's role when active -- same tuning
+     * (Inverter_Init()/Inverter_RescaleGains()) as the dead iu_pi/iv_pi/iw_pi
+     * current-loop gains below, just actually used. */
+    PICtrl_t  gi_id_pi;         /* Grid-export active-power (d-axis) current  */
+    PICtrl_t  gi_iq_pi;         /* Grid-export reactive-power (q-axis) current*/
+    float     active_pwr_ref_kW;     /* Ramped active power export target    */
+    float     active_pwr_ref_target_kW;
+    float     reactive_pwr_ref_kvar; /* Ramped reactive power export target  */
+    float     reactive_pwr_ref_target_kvar;
 
     /* --- Current inner loop (per-phase) ---------------------------------- */
     PICtrl_t  iu_pi;            /* U-phase current PI                         */
@@ -318,6 +372,14 @@ typedef struct
     uint16_t  bypass_sync_req;  /* 1 = sync to bypass requested               */
     uint16_t  bypass_synced;    /* 1 = phase locked to bypass                 */
 
+    /* --- Parallel-unit low-frequency bus sync (see parallel_sync.h) ------- */
+    uint16_t  parallel_sync_locked; /* 1 = islanded freq/phase locked to the
+                                      * parallel bus master (GPIO35/41)       */
+    uint16_t  parallel_steck_ok;    /* 1 = parallel cable connected (GPIO31) */
+    uint16_t  parallel_carrier_ok;  /* 1 = valid PWM-carrier edges seen on
+                                      * GPIO103/ECAP4 (monitor-only, see
+                                      * parallel_sync.c)                      */
+
     /* --- Decaying-peak voltage tracking (updated each Inverter_Step call) -- */
     /* Exponential decay: peak = max(|vsample|, α×peak), α = 0.998            */
     /* These are safe to read in the 1ms tick for UV/OV comparisons.          */
@@ -333,9 +395,43 @@ typedef struct
     float     mod_v;
     float     mod_w;
 
+    /* --- A4: Bypass phase reversal detection -------------------------------- */
+    /* Angular progression of bypass positive-sequence vector tracked each 2×Fsw.
+     * Normal sequence advances (delta > 0); reversed sequence retreats (delta < 0).
+     * Signed counter range −300..100: set flag at +100 (100-sample confirm),
+     * clear flag at −300 (400-sample clear after flag set).                    */
+    uint16_t  bypass_phase_reversed; /* 1 = bypass phase sequence is reversed   */
+    int16_t   phase_rev_count;       /* Signed confirm/clear counter            */
+
+    /* --- A5: Per-phase IIR-filtered voltage sync differences (V) ------------ */
+    /* α = 0.98 (≈25 ms TC at 16 kHz). Computed in Inverter_BypassSyncStep;
+     * used by BypassTransferStep instead of raw decaying-peak deltas.          */
+    float     sync_filt_diff_u_V;    /* |vout_peak_u − vbyp_peak_r| × 0.707    */
+    float     sync_filt_diff_v_V;    /* |vout_peak_v − vbyp_peak_y| × 0.707    */
+    float     sync_filt_diff_w_V;    /* |vout_peak_w − vbyp_peak_b| × 0.707    */
+
+    /* --- A8: VFF gain soft ramp-in ----------------------------------------- */
+    /* Inverter_ApplyParams sets vff_target; Inverter_Step ramps vff_gain toward
+     * it at 0.0001 pu/sample. Inverter_Enable() resets vff_gain to 0.         */
+    float     vff_target;            /* Target VFF gain (set by params)         */
+
+    /* --- A9: Reactive power reference ramp ---------------------------------- */
+    /* q_ref_target_pu set by params; q_ref_pu ramps at 0.00001 pu/sample.
+     * Used as per-unit q-axis voltage reference: q_ref_V = q_ref_pu × Vref.
+     * Reset to 0 on Inverter_Enable().                                         */
+    float     q_ref_pu;              /* Current ramped Q reference (pu)         */
+    float     q_ref_target_pu;       /* Target Q reference (pu)                 */
+
     /* --- State flags ------------------------------------------------------ */
     uint16_t  enabled;
-    uint16_t  _pad[1];
+    /* test_mode: 0=normal, 1=forced bench start (suppresses output UV/OV
+     * trip, Prot_CheckOutputVoltage()), 3=grid-tied active/reactive power
+     * export (replaces the voltage loop with gi_id_pi/gi_iq_pi, suppresses
+     * BypassTransferStep()). open_loop: independent flag, 1=drive the
+     * voltage command open-loop (no feedback) -- composable with either
+     * test_mode value. See Inverter_ApplyParams()/Inverter_Step(). */
+    uint16_t  test_mode;
+    uint16_t  open_loop;
 } InverterCtrl_t;
 
 /*============================================================================
@@ -348,11 +444,34 @@ typedef enum
 {
     BB_MODE_IDLE         = 0,
     BB_MODE_CHARGE_CC    = 1,   /* Constant current charging                  */
-    BB_MODE_CHARGE_CV    = 2,   /* Constant voltage charging                  */
+    BB_MODE_CHARGE_CV    = 2,   /* Constant voltage charging (Boost or Float) */
     BB_MODE_DISCHARGE    = 3,   /* Discharging to support DC bus              */
     BB_MODE_TEST         = 4,   /* Battery test (controlled discharge)        */
     BB_MODE_FAULT        = 5
 } BbMode_t;
+
+/* C1: Charge sub-phase within BB_MODE_CHARGE_CC and BB_MODE_CHARGE_CV */
+typedef enum
+{
+    BB_CHARGE_PHASE_CC    = 0,  /* Bulk constant current                       */
+    BB_CHARGE_PHASE_BOOST = 1,  /* Absorption/Boost CV — high voltage          */
+    BB_CHARGE_PHASE_FLOAT = 2   /* Maintenance Float CV — lower voltage        */
+} BbChargePhase_t;
+
+/* Hardware drive state for the buck/boost half-bridge (EPWM15/16).
+ * EPWMA is the permanent compare-driven master; EPWMB is always its
+ * hardware dead-band complement -- never reconfigured between modes.
+ * Switching BUCK<->BOOST passes through DEAD (both outputs forced low)
+ * for one tick so the discontinuous duty-cycle jump never has both
+ * roles active at once. See EPWM_ConfigBuckBoost() (pwm_setup.c) and
+ * BuckBoost_Step() (buckboost_ctrl.c). Ported from
+ * UPS_Rect_P65x_BB_Refractor's BB_HW_State/HAL_BB_PWMDuty(). */
+typedef enum
+{
+    BB_HW_STATE_DEAD  = 0,
+    BB_HW_STATE_BUCK  = 1,
+    BB_HW_STATE_BOOST = 2
+} BbHwState_t;
 
 typedef struct
 {
@@ -364,8 +483,11 @@ typedef struct
 
     /* --- Mode and references --------------------------------------------- */
     BbMode_t mode;
+    BbHwState_t hw_state;        /* DEAD/BUCK/BOOST -- see BbHwState_t above  */
+    BbChargePhase_t charge_phase; /* C1: charge sub-phase (CC/Boost/Float)    */
     float   ibatt_ref_A;        /* Battery current reference (A)              */
-    float   vbatt_ref_V;        /* Battery voltage reference (V) for CV mode  */
+    float   vbatt_ref_V;        /* Battery voltage reference target (V)       */
+    float   vbatt_ref_ramp_V;   /* C1: soft-ramped vbatt_ref (tracks target)  */
     float   vdc_ref_V;          /* DC bus reference (V) for discharge PI      */
     float   dod_target_pct;     /* Depth of discharge for battery test (%)    */
     float   dod_current_pct;    /* Estimated current DOD (%)                  */
@@ -381,7 +503,43 @@ typedef struct
     float   boost_voltage_ref_V;/* DC bus support / boost target (V)          */
     float   buck_to_boost_v_V;  /* Enable support below this DC level (V)     */
     float   boost_to_buck_v_V;  /* Disable support above this DC level (V)    */
+    float   batt_share_droop_gain; /* B5: Battery share droop (V/A); reduces vbatt_ref in CV mode */
+    float   boost_ff_gain;      /* B6: Boost duty feedforward gain (inv current) */
     uint16_t support_active;    /* Hysteresis latch for discharge support     */
+    uint16_t buck_to_boost_count; /* F3: Debounce counter — ticks below buck_to_boost_v_V */
+    uint16_t boost_to_buck_count; /* F3: Debounce counter — ticks above boost_to_buck_v_V */
+
+    /* --- C1: Float/Boost state machine ----------------------------------- */
+    uint32_t boost_timer_ticks;     /* Elapsed ticks in Boost CV phase        */
+    uint32_t boost_timeout_ticks;   /* Max Boost phase duration (0=unlimited) */
+
+    /* --- C2: Temperature-compensated charge voltage ---------------------- */
+    float    batt_temp_C;           /* Battery block temperature (°C, TMUX ch14) */
+    float    batt_temp_comp_mv_per_C; /* Comp coefficient (mV/°C); e.g. 3.0   */
+    uint16_t batt_temp_sensor_enable; /* 1=apply compensation; 0=disabled     */
+
+    /* --- C3: Peukert's Law autonomy estimation --------------------------- */
+    float    batt_capacity_ah;      /* Nameplate battery capacity (Ah)        */
+    float    peukert_n;             /* Peukert exponent (default 1.2)         */
+    float    batt_temp_factor;      /* Temperature derating factor (0.20–1.05)*/
+    float    estimated_runtime_min; /* Peukert-corrected remaining runtime    */
+
+    /* --- C4: Coulomb counting SOC (1 s update) --------------------------- */
+    float    batt_remaining_ah;     /* Coulomb-counted remaining capacity (Ah)*/
+    uint32_t soc_timer_ticks;       /* Counts toward 1 s SOC update interval  */
+
+    /* --- C5: Battery discharge test -------------------------------------- */
+    float    test_current_A;        /* Test discharge rate (A); 0 = C/5 default */
+
+    /* --- C6: Charge current soft-start ramp ------------------------------ */
+    uint32_t charge_walkin_ticks;   /* Ticks elapsed in settle+ramp phase     */
+    uint16_t charge_walkin_done;    /* 1 = ramp complete, running at full ref */
+    float    ibatt_ramp_A;          /* Ramped current reference during soft-start */
+
+    /* --- C7: Battery pre-alarm ------------------------------------------- */
+    float    batt_pre_alarm_v_V;    /* Pre-alarm threshold (V); 0=disabled    */
+    uint32_t batt_pre_alarm_count;  /* Debounce counter (ticks)               */
+    uint16_t batt_pre_alarm;        /* 1 = pre-alarm active                   */
 
     /* --- PI controllers -------------------------------------------------- */
     PICtrl_t ibatt_pi;          /* Battery current PI (inner loop)            */
@@ -440,11 +598,13 @@ typedef enum
 
 typedef enum
 {
-    BYPASS_STATE_IDLE = 0,
-    BYPASS_STATE_TRANSFER_TRACK = 1,
-    BYPASS_STATE_HELD = 2,
-    BYPASS_STATE_RETRANSFER_TRACK = 3,
-    BYPASS_STATE_RETRANSFER_OVERLAP = 4
+    BYPASS_STATE_IDLE                = 0,
+    BYPASS_STATE_TRANSFER_TRACK      = 1,
+    BYPASS_STATE_TRANSFER_WAIT_BUS   = 2,  /* A7: wait wired-AND bus before opening output */
+    BYPASS_STATE_HELD                = 3,
+    BYPASS_STATE_RETRANSFER_TRACK    = 4,
+    BYPASS_STATE_RETRANSFER_WAIT_BUS = 5,  /* A7: wait wired-AND bus before opening bypass */
+    BYPASS_STATE_RETRANSFER_OVERLAP  = 6
 } BypassState_t;
 
 typedef enum
@@ -470,6 +630,7 @@ typedef struct
     uint16_t    transfer_count_ms;
     uint16_t    retransfer_count_ms;
     uint16_t    overlap_ms;
+    uint16_t    wait_bus_count_ms;  /* A7: timeout counter for WAIT_BUS states */
 } StaticSwitchCtrl_t;
 
 /*============================================================================
@@ -522,6 +683,7 @@ typedef struct
 
 /* --- adc_setup.c --------------------------------------------------------- */
 void ADC_Setup(void);
+void DAC_DiagSetup(void);
 void CMPSS_Setup(void);
 void ADC_UpdateShadowFromResults(void);
 void ADC_AutoOffsetService(void);
@@ -530,6 +692,8 @@ void ADC_AutoOffsetService(void);
 void PWM_Setup(void);
 void PWM_SetFrequency(uint32_t sw_freq_hz);
 void PWM_SetRectifierTiming(uint32_t sw_freq_hz, uint16_t dead_band_ns);
+uint16_t PWM_IsSingleUpdateMode(void);  /* 1 = EPWM1 ISR/ADC fires at 1×Fsw */
+uint32_t PWM_GetIsrRateHz(void);        /* Live ISR_EPWM1 call rate (Hz)     */
 void PWM_ForceOST(void);           /* Force all PWM outputs to safe state    */
 void PWM_ClearOST(void);           /* Clear one-shot trip                     */
 void PWM_EnableInverter(void);
@@ -543,13 +707,22 @@ void PWM_DisableDcBalancer(void);
 
 /* --- gpio_setup.c -------------------------------------------------------- */
 void GPIO_Setup(void);
-
+void GPIO_Setup_CPU2(void);
 /* --- rectifier_ctrl.c ---------------------------------------------------- */
 void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V);
+/* Rescale vdc/id/iq/spll_pi.ki for a newly-applied Fsw -- call once, right
+ * after PWM_SetRectifierTiming() changes it (main_cpu1.c). See the
+ * function's own header comment in rectifier_ctrl.c. */
+void Rectifier_RescaleGains(RectifierCtrl_t *p);
 void Rectifier_Step(RectifierCtrl_t *p);       /* Called in ISR_EPWM1 at Fsw  */
 void Rectifier_AdaptiveStep(RectifierCtrl_t *p); /* ADALINE harmonic comp.    */
 void Rectifier_VdcStep(RectifierCtrl_t *p);    /* Outer voltage loop, Fsw     */
 void Rectifier_SetVdcRef(RectifierCtrl_t *p, float vdc_ref_V);
+/* Classify the settled SPLL frequency as 50 Hz or 60 Hz nominal and snap
+ * input_freq_min/max_hz to a tight window around it, unless the technician
+ * has already set a custom window via Modbus. Call once per grid-
+ * acquisition cycle (rect_sequencer.c, on WAIT_GRID -> PRECHARGE exit). */
+void Rectifier_DetectGridNominal(RectifierCtrl_t *p);
 void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
                            const volatile Cpu2ToCpu1_t *par);
 void Rectifier_Enable(RectifierCtrl_t *p);
@@ -557,6 +730,11 @@ void Rectifier_Disable(RectifierCtrl_t *p);
 
 /* --- inverter_ctrl.c ----------------------------------------------------- */
 void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz);
+/* Rescale every voltage/current/sync/bypass-PLL ki (and the PLL's
+ * slew_rate) for a newly-applied Fsw -- call once, right after
+ * PWM_SetRectifierTiming() changes it (main_cpu1.c). See the function's
+ * own header comment in inverter_ctrl.c. */
+void Inverter_RescaleGains(InverterCtrl_t *p);
 void Inverter_Step(InverterCtrl_t *p);          /* Called in ISR_EPWM1 at 2×Fsw */
 void Inverter_AdaptiveStep(InverterCtrl_t *p);  /* ADALINE harmonic compensator  */
 void Inverter_BypassSyncStep(InverterCtrl_t *p);/* Bypass phase-lock (2×Fsw)     */
@@ -574,7 +752,12 @@ void RectSeq_Step(RectSeqCtrl_t *s, RectifierCtrl_t *r);
 
 /* --- buckboost_ctrl.c ---------------------------------------------------- */
 void BuckBoost_Init(BuckBoostCtrl_t *p);
-void BuckBoost_Step(BuckBoostCtrl_t *p);   /* Called in ISR_CPUTIMER0 at 1ms  */
+/* Rescale ibatt/vbatt/vdc_pi.ki for a newly-applied Fsw -- call once, right
+ * after PWM_SetRectifierTiming() changes it (main_cpu1.c). See the
+ * function's own header comment in buckboost_ctrl.c. */
+void BuckBoost_RescaleGains(BuckBoostCtrl_t *p);
+void BuckBoost_Step(BuckBoostCtrl_t *p);   /* Called in ISR_EPWM1 at Fsw      */
+void check_buck_boost_transition(void);
 void BuckBoost_ApplyParams(BuckBoostCtrl_t *p,
                            const volatile Cpu2ToCpu1_t *par);
 void BuckBoost_SetMode(BuckBoostCtrl_t *p, BbMode_t mode);
@@ -583,6 +766,10 @@ void BuckBoost_Disable(BuckBoostCtrl_t *p);
 
 /* --- dcbalancer_ctrl.c --------------------------------------------------- */
 void DcBalancer_Init(DcBalancerCtrl_t *p);
+/* Rescale balance_pi.ki for a newly-applied Fsw -- call once, right after
+ * PWM_SetRectifierTiming() changes it (main_cpu1.c). See the function's
+ * own header comment in dcbalancer_ctrl.c. */
+void DcBalancer_RescaleGains(DcBalancerCtrl_t *p);
 void DcBalancer_Step(DcBalancerCtrl_t *p); /* Called in ISR_EPWM1 at 2×Fsw   */
 void DcBalancer_Enable(DcBalancerCtrl_t *p);
 void DcBalancer_Disable(DcBalancerCtrl_t *p);
@@ -592,7 +779,7 @@ void Prot_Init(void);
 void Prot_CheckDsat(void);         /* Poll DSAT GPIO inputs in ISR_CPUTIMER0  */
 void Prot_CheckOcSoft(void);       /* Software OC confirm in ISR_EPWM1        */
 void Prot_CheckDcOvSlow(void);     /* Slow DC OV in ISR_EPWM1                */
-void Prot_TripAll(uint32_t fault); /* Force all PWMs off, latch fault flag    */
+void Prot_TripAll(uint32_t fault, uint32_t fault_ext); /* Force all PWMs off, latch fault flags (fault_ext: see CPU1_FAULT2_*) */
 void Prot_Reset(void);             /* Clear latched faults (guarded by seq)   */
 /* Prot_CheckSlowInputs: call every 1 ms. Debounces EPO (GPIO91), wound OT
  * (GPIO76), fan fail 1 (GPIO40), fan fail 2 (GPIO224). Calls Prot_TripAll
@@ -616,6 +803,7 @@ void Prot_CheckOvertemp(void);
  * Sets CPU1_STATUS_INV_OL_ALARM; calls Prot_TripAll(CPU1_FAULT_INV_OL) on trip.*/
 void Prot_CheckOverload(void);
 void Prot_CheckRectifierSlow(void);  /* Rectifier OT/overload checks          */
+void Prot_CheckDcEarth(void);        /* D6: DC earth fault monitor (framework stub) */
 
 /* --- fan_ctrl.c ---------------------------------------------------------- */
 void FanCtrl_Init(FanCtrl_t *p);

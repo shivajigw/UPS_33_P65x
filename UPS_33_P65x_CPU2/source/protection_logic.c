@@ -20,6 +20,7 @@
 #include "../include/F28P65x_Device.h"
 #include "../include/ups_metering.h"
 #include "../include/ipc_shared.h"
+#include "../include/modbus_regs.h"
 #include <string.h>
 
 /* CPU2 fault flags (bit definitions) */
@@ -32,13 +33,16 @@
 #define CPU2_FAULT_BATT_OV          (1UL << 6)
 #define CPU2_FAULT_BATT_UV          (1UL << 7)
 #define CPU2_FAULT_CPU1_COMMS       (1UL << 8)
+#define CPU2_FAULT_DC_OV            (1UL << 9)
+#define CPU2_FAULT_DC_UV            (1UL << 10)
 
 /* Protection thresholds (RMS values, CPU2 checks slower than CPU1 hardware) */
+#define PROT_DC_OV_V                850.0f   /* Total DC bus OV (V)          */
+#define PROT_DC_UV_V                550.0f   /* Total DC bus UV (V)          */
 #define PROT_INPUT_OV_RMS_V         270.0f   /* Input phase RMS OV (V)       */
 #define PROT_INPUT_UV_RMS_V         165.0f   /* Input phase RMS UV (V)       */
 #define PROT_OUTPUT_OV_RMS_V        255.0f   /* Output phase RMS OV (V)      */
 #define PROT_OUTPUT_UV_RMS_V        185.0f   /* Output phase RMS UV (V)      */
-#define PROT_OVERLOAD_PCT           120.0f   /* 120% overload trip           */
 #define PROT_OT_IGBT_C              85.0f    /* IGBT over-temperature (°C)   */
 #define PROT_OT_AMBIENT_C           55.0f    /* Ambient OT (°C)              */
 #define PROT_BATT_OV_V              560.0f
@@ -51,9 +55,15 @@
 
 static uint16_t s_input_ov_count   = 0U;
 static uint16_t s_input_uv_count   = 0U;
+static uint16_t s_fast_mains_fail_count = 0U;
+static uint16_t s_fast_mains_ov_count   = 0U;
+static uint16_t s_dc_ov_count      = 0U;
+static uint16_t s_dc_uv_count      = 0U;
 static uint16_t s_output_ov_count  = 0U;
 static uint16_t s_output_uv_count  = 0U;
-static uint32_t s_overload_count   = 0UL;
+static uint32_t s_overload_110_count = 0UL;
+static uint32_t s_overload_125_count = 0UL;
+static uint32_t s_overload_150_count = 0UL;
 static uint32_t s_ot_count         = 0UL;
 
 /* ============================================================================
@@ -63,9 +73,15 @@ void ProtLogic_Init(void)
 {
     s_input_ov_count  = 0U;
     s_input_uv_count  = 0U;
+    s_fast_mains_fail_count = 0U;
+    s_fast_mains_ov_count   = 0U;
+    s_dc_ov_count     = 0U;
+    s_dc_uv_count     = 0U;
     s_output_ov_count = 0U;
     s_output_uv_count = 0U;
-    s_overload_count  = 0UL;
+    s_overload_110_count = 0UL;
+    s_overload_125_count = 0UL;
+    s_overload_150_count = 0UL;
     s_ot_count        = 0UL;
 }
 
@@ -77,18 +93,108 @@ void ProtLogic_Step(const MeteringData_t *m,
                     uint32_t             *fault_flags_out)
 {
     uint32_t faults = 0UL;
+    float dc_ov_V = (float)g_mb_inv_alarm.dc_ov_level * 0.1f;
+    float dc_uv_V = (float)g_mb_inv_alarm.dc_uv_level * 0.1f;
+    float input_ov_rms_V = (float)g_mb_rect_user.input_ov * 0.1f;
+    float input_uv_rms_V = (float)g_mb_rect_user.input_uv * 0.1f;
+    float batt_ov_V = (float)g_mb_rect_user.batt_ov * 0.1f;
+    float batt_uv_V = (float)g_mb_rect_user.batt_low_trip_v * 0.1f;
+    float ot_trip_C = (float)g_mb_inv_alarm.ot_trip_level * 0.1f;
+    float output_ov_rms_V = (float)g_mb_inv_user.out_ov * 0.1f;
+    float output_uv_rms_V = (float)g_mb_inv_user.out_uv * 0.1f;
+    uint16_t input_ov_delay_ms = g_mb_rect_user.input_ov_delay;
+    uint16_t input_uv_delay_ms = g_mb_rect_user.input_uv_delay;
+    float fast_mains_fail_rms_V = (float)g_mb_rect_user.fast_mains_fail_level * 0.1f;
+    float fast_mains_ov_rms_V = (float)g_mb_rect_user.fast_mains_ov_level * 0.1f;
+    uint16_t fast_mains_fail_delay_ms = g_mb_rect_user.fast_mains_fail_delay;
+    uint16_t dc_ov_delay_ms = g_mb_inv_alarm.dc_ov_delay;
+    uint16_t dc_uv_delay_ms = g_mb_inv_alarm.dc_uv_delay;
+    uint32_t overload_110_delay_ms = (uint32_t)g_mb_inv_alarm.overload_110_time * 100UL;
+    uint32_t overload_125_delay_ms = (uint32_t)g_mb_inv_alarm.overload_125_time * 100UL;
+    uint32_t overload_150_delay_ms = (uint32_t)g_mb_inv_alarm.overload_150_time * 100UL;
+    uint32_t ot_trip_delay_ms = (uint32_t)g_mb_inv_alarm.ot_trip_delay;
+    uint16_t output_ov_delay_ms = g_mb_inv_user.out_ov_delay;
+    uint16_t output_uv_delay_ms = g_mb_inv_user.out_uv_delay;
+
+    if(dc_ov_V <= 0.0f) { dc_ov_V = PROT_DC_OV_V; }
+    if(dc_uv_V <= 0.0f) { dc_uv_V = PROT_DC_UV_V; }
+    if(input_ov_rms_V <= 0.0f) { input_ov_rms_V = PROT_INPUT_OV_RMS_V; }
+    if(input_uv_rms_V <= 0.0f) { input_uv_rms_V = PROT_INPUT_UV_RMS_V; }
+    if(batt_ov_V <= 0.0f) { batt_ov_V = PROT_BATT_OV_V; }
+    if(batt_uv_V <= 0.0f) { batt_uv_V = PROT_BATT_UV_V; }
+    if(ot_trip_C <= 0.0f) { ot_trip_C = PROT_OT_IGBT_C; }
+    if(output_ov_rms_V <= 0.0f) { output_ov_rms_V = PROT_OUTPUT_OV_RMS_V; }
+    if(output_uv_rms_V <= 0.0f) { output_uv_rms_V = PROT_OUTPUT_UV_RMS_V; }
+    if(dc_ov_delay_ms == 0U) { dc_ov_delay_ms = PROT_OV_CONFIRM_MS; }
+    if(dc_uv_delay_ms == 0U) { dc_uv_delay_ms = PROT_OV_CONFIRM_MS; }
+    if(input_ov_delay_ms == 0U) { input_ov_delay_ms = PROT_OV_CONFIRM_MS; }
+    if(input_uv_delay_ms == 0U) { input_uv_delay_ms = PROT_OV_CONFIRM_MS; }
+    if(fast_mains_fail_delay_ms == 0U) { fast_mains_fail_delay_ms = 1U; }
+    if(fast_mains_fail_rms_V <= 0.0f) { fast_mains_fail_rms_V = input_uv_rms_V; }
+    if(fast_mains_ov_rms_V <= 0.0f) { fast_mains_ov_rms_V = input_ov_rms_V; }
+    if(overload_110_delay_ms == 0UL) { overload_110_delay_ms = PROT_OL_CONFIRM_MS; }
+    if(overload_125_delay_ms == 0UL) { overload_125_delay_ms = PROT_OL_CONFIRM_MS; }
+    if(overload_150_delay_ms == 0UL) { overload_150_delay_ms = PROT_OL_CONFIRM_MS; }
+    if(ot_trip_delay_ms == 0UL) { ot_trip_delay_ms = PROT_OT_CONFIRM_MS; }
+    if(output_ov_delay_ms == 0U) { output_ov_delay_ms = PROT_OV_CONFIRM_MS; }
+    if(output_uv_delay_ms == 0U) { output_uv_delay_ms = PROT_OV_CONFIRM_MS; }
+
+    /* -------------------------------------------------------------------
+     * DC bus monitoring
+     * ------------------------------------------------------------------ */
+    if(m->vdc_total_V > dc_ov_V)
+    {
+        if(++s_dc_ov_count >= dc_ov_delay_ms)
+        {
+            faults |= CPU2_FAULT_DC_OV;
+            s_dc_ov_count = 0U;
+        }
+    }
+    else { s_dc_ov_count = 0U; }
+
+    if(m->vdc_total_V < dc_uv_V && m->vdc_total_V > 10.0f)
+    {
+        if(++s_dc_uv_count >= dc_uv_delay_ms)
+        {
+            faults |= CPU2_FAULT_DC_UV;
+            s_dc_uv_count = 0U;
+        }
+    }
+    else { s_dc_uv_count = 0U; }
 
     /* -------------------------------------------------------------------
      * Input voltage monitoring (only check when rectifier running)
      * ------------------------------------------------------------------ */
     if(cpu1->pwm_rect_enabled)
     {
-        /* Over-voltage (any phase) */
-        if(m->vin_r_rms_V > PROT_INPUT_OV_RMS_V ||
-           m->vin_y_rms_V > PROT_INPUT_OV_RMS_V ||
-           m->vin_b_rms_V > PROT_INPUT_OV_RMS_V)
+        if(m->vin_avg_rms_V < fast_mains_fail_rms_V)
         {
-            if(++s_input_ov_count >= PROT_OV_CONFIRM_MS)
+            if(++s_fast_mains_fail_count >= fast_mains_fail_delay_ms)
+            {
+                faults |= CPU2_FAULT_INPUT_UV;
+                s_fast_mains_fail_count = 0U;
+            }
+        }
+        else { s_fast_mains_fail_count = 0U; }
+
+        if((m->vin_r_rms_V > fast_mains_ov_rms_V) ||
+           (m->vin_y_rms_V > fast_mains_ov_rms_V) ||
+           (m->vin_b_rms_V > fast_mains_ov_rms_V))
+        {
+            if(++s_fast_mains_ov_count >= fast_mains_fail_delay_ms)
+            {
+                faults |= CPU2_FAULT_INPUT_OV;
+                s_fast_mains_ov_count = 0U;
+            }
+        }
+        else { s_fast_mains_ov_count = 0U; }
+
+        /* Over-voltage (any phase) */
+        if(m->vin_r_rms_V > input_ov_rms_V ||
+           m->vin_y_rms_V > input_ov_rms_V ||
+           m->vin_b_rms_V > input_ov_rms_V)
+        {
+            if(++s_input_ov_count >= input_ov_delay_ms)
             {
                 faults |= CPU2_FAULT_INPUT_OV;
                 s_input_ov_count = 0U;
@@ -96,7 +202,19 @@ void ProtLogic_Step(const MeteringData_t *m,
         }
         else { s_input_ov_count = 0U; }
 
-        /* Under-voltage (all three phases) – handled by sequencer for mains loss */
+        /* Under-voltage (all three phases) */
+        if(m->vin_r_rms_V < input_uv_rms_V &&
+           m->vin_y_rms_V < input_uv_rms_V &&
+           m->vin_b_rms_V < input_uv_rms_V)
+        {
+            if(++s_input_uv_count >= input_uv_delay_ms)
+            {
+                faults |= CPU2_FAULT_INPUT_UV;
+                s_input_uv_count = 0U;
+            }
+        }
+        else { s_input_uv_count = 0U; }
+
     }
 
     /* -------------------------------------------------------------------
@@ -105,11 +223,11 @@ void ProtLogic_Step(const MeteringData_t *m,
     if(cpu1->pwm_inv_enabled)
     {
         /* Over-voltage (any phase) */
-        if(m->vout_u_rms_V > PROT_OUTPUT_OV_RMS_V ||
-           m->vout_v_rms_V > PROT_OUTPUT_OV_RMS_V ||
-           m->vout_w_rms_V > PROT_OUTPUT_OV_RMS_V)
+        if(m->vout_u_rms_V > output_ov_rms_V ||
+           m->vout_v_rms_V > output_ov_rms_V ||
+           m->vout_w_rms_V > output_ov_rms_V)
         {
-            if(++s_output_ov_count >= PROT_OV_CONFIRM_MS)
+            if(++s_output_ov_count >= output_ov_delay_ms)
             {
                 faults |= CPU2_FAULT_OUTPUT_OV;
                 s_output_ov_count = 0U;
@@ -118,12 +236,12 @@ void ProtLogic_Step(const MeteringData_t *m,
         else { s_output_ov_count = 0U; }
 
         /* Under-voltage (all phases) */
-        if(m->vout_u_rms_V < PROT_OUTPUT_UV_RMS_V &&
-           m->vout_v_rms_V < PROT_OUTPUT_UV_RMS_V &&
-           m->vout_w_rms_V < PROT_OUTPUT_UV_RMS_V &&
+        if(m->vout_u_rms_V < output_uv_rms_V &&
+           m->vout_v_rms_V < output_uv_rms_V &&
+           m->vout_w_rms_V < output_uv_rms_V &&
            m->vout_avg_rms_V > 10.0f)   /* Ignore at startup */
         {
-            if(++s_output_uv_count >= PROT_OV_CONFIRM_MS)
+            if(++s_output_uv_count >= output_uv_delay_ms)
             {
                 faults |= CPU2_FAULT_OUTPUT_UV;
                 s_output_uv_count = 0U;
@@ -135,16 +253,38 @@ void ProtLogic_Step(const MeteringData_t *m,
     /* -------------------------------------------------------------------
      * Overload detection
      * ------------------------------------------------------------------ */
-    if(m->pout_load_pct > PROT_OVERLOAD_PCT)
+    if(m->pout_load_pct >= 150.0f)
     {
-        s_overload_count++;
-        if(s_overload_count >= (uint32_t)PROT_OL_CONFIRM_MS)
+        s_overload_150_count++;
+        if(s_overload_150_count >= overload_150_delay_ms)
         {
             faults |= CPU2_FAULT_OVERLOAD;
-            s_overload_count = 0UL;
+            s_overload_150_count = 0UL;
         }
     }
-    else { s_overload_count = 0UL; }
+    else { s_overload_150_count = 0UL; }
+
+    if(m->pout_load_pct >= 125.0f)
+    {
+        s_overload_125_count++;
+        if(s_overload_125_count >= overload_125_delay_ms)
+        {
+            faults |= CPU2_FAULT_OVERLOAD;
+            s_overload_125_count = 0UL;
+        }
+    }
+    else { s_overload_125_count = 0UL; }
+
+    if(m->pout_load_pct >= 110.0f)
+    {
+        s_overload_110_count++;
+        if(s_overload_110_count >= overload_110_delay_ms)
+        {
+            faults |= CPU2_FAULT_OVERLOAD;
+            s_overload_110_count = 0UL;
+        }
+    }
+    else { s_overload_110_count = 0UL; }
 
     /* -------------------------------------------------------------------
      * Over-temperature (all 16 MUX channels)
@@ -156,25 +296,23 @@ void ProtLogic_Step(const MeteringData_t *m,
         {
             if(m->temp_c[ch] > tmax) { tmax = m->temp_c[ch]; }
         }
-        float trip = (tmax > PROT_OT_AMBIENT_C) ? PROT_OT_IGBT_C : PROT_OT_IGBT_C;
-        if(tmax > PROT_OT_IGBT_C)
+        if(tmax > ot_trip_C)
         {
             s_ot_count++;
-            if(s_ot_count >= (uint32_t)PROT_OT_CONFIRM_MS)
+            if(s_ot_count >= ot_trip_delay_ms)
             {
                 faults |= CPU2_FAULT_OVER_TEMP;
                 s_ot_count = 0UL;
             }
         }
         else { s_ot_count = 0UL; }
-        (void)trip;
     }
 
     /* -------------------------------------------------------------------
      * Battery over/under voltage
      * ------------------------------------------------------------------ */
-    if(m->vbatt_V > PROT_BATT_OV_V) { faults |= CPU2_FAULT_BATT_OV; }
-    if(m->vbatt_V < PROT_BATT_UV_V && m->vbatt_V > 10.0f)
+    if(m->vbatt_V > batt_ov_V) { faults |= CPU2_FAULT_BATT_OV; }
+    if(m->vbatt_V < batt_uv_V && m->vbatt_V > 10.0f)
     {
         faults |= CPU2_FAULT_BATT_UV;
     }

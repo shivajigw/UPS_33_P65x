@@ -80,6 +80,24 @@ static inline void EPWM_setDeadBandInputMode(uint32_t base,
 /* IPC type — old code used xxx_BASE token; C2000Ware 6.x uses IPC_Type_t enum */
 #  define IPC_CPU1_L_CPU2_R_BASE  IPC_CPU1_L_CPU2_R
 
+/* CPUTIMER register offsets are used from CLA code and are not pulled in by
+ * all driverlib aggregate include paths. */
+#  ifndef CPUTIMER_O_TIM
+#    define CPUTIMER_O_TIM    0x0U
+#  endif
+#  ifndef CPUTIMER_O_PRD
+#    define CPUTIMER_O_PRD    0x2U
+#  endif
+#  ifndef CPUTIMER_O_TCR
+#    define CPUTIMER_O_TCR    0x4U
+#  endif
+#  ifndef CPUTIMER_O_TPR
+#    define CPUTIMER_O_TPR    0x6U
+#  endif
+#  ifndef CPUTIMER_O_TPRH
+#    define CPUTIMER_O_TPRH   0x7U
+#  endif
+
 /* MemCfg LSRAM controller — CLA1-only option mapped to CPU+CLA1 shared */
 #  define MEMCFG_LSRAMCONTROLLER_CLA1  MEMCFG_LSRAMCONTROLLER_CPU_CLA1
 
@@ -148,10 +166,13 @@ static inline void GPIO_setPullUp(uint32_t pin, uint32_t type)
 #define CMPSS9_BASE         0x00005E00UL
 #define CMPSS10_BASE        0x00005E40UL
 #define CMPSS11_BASE        0x00005E80UL
+#define DACA_BASE           0x00005C00UL
+#define DACC_BASE           0x00005C20UL
 #define CLA1_BASE           0x00001400UL
 #define CPUTIMER0_BASE      0x00000C00UL
 #define CPUTIMER1_BASE      0x00000C08UL
 #define CPUTIMER2_BASE      0x00000C10UL
+#define GPIO_15_GPIO15      0x00060E00U
 #define GPIO_42_GPIO42      0x00461400U
 #define GPIO_43_GPIO43      0x00461600U
 #define GPIO_42_USB0DM      GPIO_42_GPIO42
@@ -243,6 +264,8 @@ typedef enum { EPWM_INT_TBCTR_ZERO=1, EPWM_INT_TBCTR_PERIOD=2,
 #define CMPSS_TRIP_FILTER     0x0008U
 #define CMPSS_TRIP_EPWM_DCAH  (CMPSS_TRIPOUT_FILTER | CMPSS_TRIP_FILTER)
 #define CMPSS_TRIP_EPWM_DCAL  (CMPSS_TRIPOUT_FILTER | CMPSS_TRIP_FILTER)
+#define DAC_REF_ADC_VREFHI    0x0000U
+#define DAC_LOAD_SYSCLK       0x0000U
 
 /* IPC */
 typedef enum { IPC_CPU1_L_CPU2_R=0 } IPC_Type_t;
@@ -257,8 +280,12 @@ typedef enum { MEMCFG_SECT_LS0=0, MEMCFG_SECT_LS1, MEMCFG_SECT_LS2,
                MEMCFG_SECT_LS3, MEMCFG_SECT_LS4, MEMCFG_SECT_LS5,
                MEMCFG_SECT_LS6, MEMCFG_SECT_LS7, MEMCFG_SECT_LS8,
                MEMCFG_SECT_LS9 } MemCfg_LSRAMSection;
+typedef enum { MEMCFG_SECT_GS0=0, MEMCFG_SECT_GS1, MEMCFG_SECT_GS2,
+               MEMCFG_SECT_GS3, MEMCFG_SECT_GS4 } MemCfg_GSRAMSection;
 typedef enum { MEMCFG_LSRAMCONTROLLER_CPU_CLA1=0,
                MEMCFG_LSRAMCONTROLLER_CPU_ONLY } MemCfg_LSRAMControllerSel;
+typedef enum { MEMCFG_GSRAMCONTROLLER_CPU1=0,
+               MEMCFG_GSRAMCONTROLLER_CPU2 } MemCfg_GSRAMControllerSel;
 #define MEMCFG_LSRAMCONTROLLER_CLA1  MEMCFG_LSRAMCONTROLLER_CPU_CLA1
 typedef enum { MEMCFG_CLA_MEM_DATA=0, MEMCFG_CLA_MEM_PROGRAM } MemCfg_CLAMemoryType;
 
@@ -303,10 +330,20 @@ typedef enum { SYSCTL_PERIPH_CLK_TBCLKSYNC=0,
                SYSCTL_PERIPH_CLK_CLA1 } SysCtl_PeripheralPCLOCKCR;
 typedef enum { SYSCTL_EPWMCLK_DIV_1=0,
                SYSCTL_EPWMCLK_DIV_2=1 } SysCtl_EPWMCLKDivider;
+typedef enum { SYSCTL_CPUSEL_CPU1=0, SYSCTL_CPUSEL_CPU2 } SysCtl_CPUSel;
+typedef enum { SYSCTL_FLASH_BANK0=0, SYSCTL_FLASH_BANK1,
+               SYSCTL_FLASH_BANK2, SYSCTL_FLASH_BANK3 } SysCtl_FlashBank;
+typedef enum { SYSCTL_D0RAM=0, SYSCTL_D1RAM, SYSCTL_D2RAM,
+               SYSCTL_D3RAM, SYSCTL_D4RAM, SYSCTL_D5RAM } SysCtl_DxRAM;
+
+#define BOOTMODE_BOOT_TO_FLASH_BANK2_SECTOR0  0x63U
+#define BOOTMODE_BOOT_TO_FLASH_BANK3_SECTOR0  0x83U
+#define BOOTMODE_BOOT_TO_M0RAM                0x05U
 
 /* Function stubs */
 static inline void Device_init(void){}
 static inline void Device_initGPIO(void){}
+static inline void Device_bootCPU2(uint32_t bootmode){(void)bootmode;}
 static inline void Interrupt_initModule(void){}
 static inline void Interrupt_initVectorTable(void){}
 static inline void Interrupt_register(uint32_t n, void(*f)(void)){(void)n;(void)f;}
@@ -382,12 +419,20 @@ static inline void CMPSS_configLatchOnPWMSYNC(uint32_t b,
 static inline void CMPSS_enableBlanking(uint32_t b, bool h){(void)b;(void)h;}
 static inline void CMPSS_enableBlankingHigh(uint32_t b){(void)b;}
 static inline void CMPSS_enableBlankingLow(uint32_t b){(void)b;}
+static inline void DAC_setReferenceVoltage(uint32_t b, uint16_t r){(void)b;(void)r;}
+static inline void DAC_setLoadMode(uint32_t b, uint16_t m){(void)b;(void)m;}
+static inline void DAC_setShadowValue(uint32_t b, uint16_t v){(void)b;(void)v;}
+static inline void DAC_enableOutput(uint32_t b){(void)b;}
 static inline void IPC_setFlagLtoR(IPC_Type_t t, uint32_t f){(void)t;(void)f;}
 static inline bool IPC_isFlagBusyRtoL(IPC_Type_t t, uint32_t f){(void)t;(void)f;return false;}
 static inline void IPC_ackFlagRtoL(IPC_Type_t t, uint32_t f){(void)t;(void)f;}
 static inline void MemCfg_setLSRAMControllerSel(MemCfg_LSRAMSection s,
                MemCfg_LSRAMControllerSel c){(void)s;(void)c;}
+static inline void MemCfg_setGSRAMControllerSel(MemCfg_GSRAMSection s,
+               MemCfg_GSRAMControllerSel c){(void)s;(void)c;}
 static inline void MemCfg_setCLAMemType(uint32_t s, MemCfg_CLAMemoryType t){(void)s;(void)t;}
+static inline void SysCtl_allocateFlashBank(SysCtl_FlashBank b, SysCtl_CPUSel c){(void)b;(void)c;}
+static inline void SysCtl_allocateDxRAM(SysCtl_DxRAM b, SysCtl_CPUSel c){(void)b;(void)c;}
 static inline void GPIO_setPinConfig(uint32_t c){(void)c;}
 static inline void GPIO_setDirectionMode(uint32_t p, GPIO_Direction d){(void)p;(void)d;}
 static inline void GPIO_setPadConfig(uint32_t p, uint32_t t){(void)p;(void)t;}

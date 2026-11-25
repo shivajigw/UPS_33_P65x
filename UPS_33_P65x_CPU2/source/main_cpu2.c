@@ -1,10 +1,10 @@
 /*******************************************************************************
  * main_cpu2.c
- * TMS320F28P650DK8  –  UPS_33_P65x  CPU2
+ * TMS320F28P650DK8  ???  UPS_33_P65x  CPU2
  * Metering / Sequencer / HMI / Fault Diagnosis / Modbus / FRAM / RTC
  *
  * Execution model:
- * ─────────────────────────────────────────────────────────────────────────────
+ * ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
  *  IPC receive (interrupt-driven):
  *      IPC_FLAG0 (CPU1 telemetry)  : copy Cpu1ToCpu2Data to local shadow,
  *                                    feed waveform capture circular buffer.
@@ -25,14 +25,17 @@
  *      - HMI_Comm_10ms()
  *
  * CPU2 starts after IPC_FLAG_BOOT_HANDSHAKE from CPU1.
- * ─────────────────────────────────────────────────────────────────────────────
+ * ???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
  ******************************************************************************/
 
 #include "../include/F28P65x_Device.h"
 #include "../include/ipc_shared.h"
 #include "../include/modbus_regs.h"
+#include "../include/rtc_ds1390.h"
 #include "../include/ups_metering.h"
 #include <string.h>
+
+#define RMS_TO_PEAK_F32    1.41421356f
 
 /*============================================================================
  * LINKER SYMBOLS
@@ -79,12 +82,19 @@ volatile uint16_t g_cpu1_comms_ok       = 1U;
 volatile uint32_t g_task_1ms_count      = 0UL;  /* Total 1ms ticks           */
 volatile uint16_t g_cpu1_hb_watchdog    = 0U;   /* Miss count for CPU1 hb    */
 volatile uint16_t g_pending_cmd         = 0U;   /* 1 = new command to send   */
+volatile uint16_t g_fram_backup_req     = 0U;   /* Set by MB write; serviced in background loop */
+volatile uint16_t g_fram_backup_start   = 0U;   /* First holding reg to save */
+volatile uint16_t g_fram_backup_count   = 0U;   /* Number of holding regs    */
+volatile uint16_t g_cpu2_util_pct10     = 0U;   /* CPU2 ISR utilization (% ?? 10), updated 1/s */
+
+#define CPU2_RTC_BOOT_INIT_ENABLE 1U  /* Read RTC once during CPU2 boot now that RTC SPI is proven */
+#define CPU2_FRAM_BOOT_INIT_ENABLE 1U /* Recovery: keep SCIB Modbus independent of SPI FRAM */
+#define CPU2_HMI_BOOT_INIT_ENABLE 1U /* Recovery: isolate SCIB Modbus while debugging */
+
+#define AUTO_OFFSET_BOOT_WINDOW_TICKS 60000UL  /* 60 s after CPU2 timer start */
 
 /* Local shadow of latest CPU1 telemetry (copied from IPC RAM in IPC ISR)    */
 static Cpu1ToCpu2_t s_cpu1_shadow;
-
-/* Temperature MUX channel currently selected (cycles 0..15 in 10ms task)   */
-static uint16_t s_tmux_ch = 0U;
 
 /*============================================================================
  * EXTERN FUNCTION PROTOTYPES (defined in other CPU2 source files)
@@ -104,13 +114,14 @@ extern void ProtLogic_Step(const MeteringData_t *m, const Cpu1ToCpu2_t *cpu1,
                            uint32_t *fault_flags_out);
 
 /* modbus_rtu.c */
-extern void MB_Init(void);
+extern void MB_Init(uint8_t addr, uint32_t baud);
 extern void MB_RxTick(void);
-extern void MB_ProcessFrame(void);
+extern void MB_Task(void);
 
 /* hmi_comm.c */
 extern void HMI_Init(void);
 extern void HMI_Comm_10ms(const MeteringData_t *m, SequencerState_t state);
+extern void HMI_Task(void);
 
 /* fault_diagnosis.c */
 extern void FaultDiag_Init(WaveCapture_t *wc, ParamLog_t *pl);
@@ -118,20 +129,17 @@ extern void FaultDiag_WaveSample(WaveCapture_t *wc, const Cpu1ToCpu2_t *cpu1);
 extern void FaultDiag_TriggerFault(WaveCapture_t *wc, ParamLog_t *pl);
 extern void FaultDiag_ParamLog_10ms(ParamLog_t *pl, const MeteringData_t *m);
 
-/* rtc_comm.c */
-extern void RTC_Init(void);
-extern void RTC_ReadTime(void);
 
 /* fram.c */
 extern void FRAM_Init(void);
 extern void FRAM_LoadParams(void);
 extern void FRAM_BackupParams(void);
+extern uint16_t FRAM_WriteParamRange(uint16_t start_reg, uint16_t count);
 
 /* gpio_setup_cpu2.c */
 extern void GPIO_Setup_CPU2(void);
 
-/* modbus_rtu.c */
-extern MbParams_t g_mb_params;
+/* modbus_rtu.c ??? individual parameter group globals (declared in modbus_regs.h) */
 
 static uint16_t BuildRectHarmEnableMask(const MbRectHarm_t *harm)
 {
@@ -147,13 +155,44 @@ static uint16_t BuildRectHarmEnableMask(const MbRectHarm_t *harm)
     return mask;
 }
 
-static void PublishCpu2ParamsFromModbus(void)
+void PublishCpu2ParamsFromModbus(void)
 {
-    const MbRectUser_t   *u = &g_mb_params.f.rect_user;
-    const MbRectAlarm_t  *a = &g_mb_params.f.rect_alarm;
-    const MbRectExpert_t *e = &g_mb_params.f.rect_expert;
-    const MbRectPid_t    *p = &g_mb_params.f.rect_pid;
-    const MbRectHarm_t   *h = &g_mb_params.f.rect_harm;
+    const MbRectUser_t   *u = &g_mb_rect_user;
+    const MbRectAlarm_t  *a = &g_mb_rect_alarm;
+    const MbRectExpert_t *e = &g_mb_rect_expert;
+    const MbRectPid_t    *p = &g_mb_rect_pid;
+    const MbRectHarm_t   *h = &g_mb_rect_harm;
+    const MbInvUser_t    *iu = &g_mb_inv_user;
+    const MbInvAlarm_t   *ia = &g_mb_inv_alarm;
+    const MbInvExpert_t  *ie = &g_mb_inv_expert;
+
+    Cpu2ToCpu1Data.parallel_unit_id        = g_mb_op_mode.parallel_unit_id;
+    Cpu2ToCpu1Data.inv_test_mode           = iu->test_mode;
+    Cpu2ToCpu1Data.inv_open_loop           = g_mb_op_mode.open_loop;
+    Cpu2ToCpu1Data.rect_test_mode          = u->test_mode;
+    Cpu2ToCpu1Data.inv_active_pwr_ref_kW    = (float)ie->active_pwr_ref   * 0.1f;
+    Cpu2ToCpu1Data.inv_reactive_pwr_ref_kvar = (float)ie->reactive_pwr_ref * 0.1f;
+
+    Cpu2ToCpu1Data.inv_dc_voltage_ref_V    = (float)ie->dc_voltage_ref * 0.1f;
+    Cpu2ToCpu1Data.inv_rated_current_A     = (float)ie->rated_current * 0.1f;
+    Cpu2ToCpu1Data.inv_peak_curr_limit_A   = (float)ie->peak_curr_limit * 0.1f;
+    Cpu2ToCpu1Data.inv_voltage_ref_V       = (float)ie->inv_voltage_ref * 0.1f;
+
+    Cpu2ToCpu1Data.inv_dc_ok_level_V       = (float)ia->dc_ok_level * 0.1f;
+    Cpu2ToCpu1Data.inv_dc_ov_level_V       = (float)ia->dc_ov_level * 0.05f;
+    Cpu2ToCpu1Data.inv_dc_uv_level_V       = (float)ia->dc_uv_level * 0.05f;
+    Cpu2ToCpu1Data.inv_ot_trip_level_C     = (float)ia->ot_trip_level * 0.1f;
+    Cpu2ToCpu1Data.inv_ot_alarm_level_C    = (float)ia->ot_alarm_level * 0.1f;
+    Cpu2ToCpu1Data.inv_overload_110_time_s = (float)ia->overload_110_time * 0.1f;
+    Cpu2ToCpu1Data.inv_overload_125_time_s = (float)ia->overload_125_time * 0.1f;
+    Cpu2ToCpu1Data.inv_overload_150_time_s = (float)ia->overload_150_time * 0.1f;
+    Cpu2ToCpu1Data.inv_dc_ov_delay_ms      = ia->dc_ov_delay;
+    Cpu2ToCpu1Data.inv_dc_uv_delay_ms      = ia->dc_uv_delay;
+    Cpu2ToCpu1Data.inv_ot_trip_delay_ms    = ia->ot_trip_delay;
+    Cpu2ToCpu1Data.inv_oc_delay_ms         = ia->oc_delay;
+    Cpu2ToCpu1Data.inv_dsat_disable        = ia->dsat_disable;
+    Cpu2ToCpu1Data.inv_dsat_level_V        = (float)ia->dsat_level * 0.1f;
+    Cpu2ToCpu1Data.inv_dsat_delay_ms       = ia->dsat_delay;
 
     Cpu2ToCpu1Data.rect_sw_freq_hz         = (float)e->sw_freq_rect;
     Cpu2ToCpu1Data.rect_charger_sw_freq_hz = (float)e->sw_freq_charger;
@@ -208,14 +247,39 @@ static void PublishCpu2ParamsFromModbus(void)
     Cpu2ToCpu1Data.batt_test_dod_pct       = (float)u->batt_test_dod_pct * 0.1f;
     Cpu2ToCpu1Data.batt_chg_curr_ref_A     = (float)u->batt_chg_current * 0.1f;
     Cpu2ToCpu1Data.rect_ss_con_on_v_V      = (float)u->ss_con_on_v * 0.1f;
-    Cpu2ToCpu1Data.input_uv_V              = (float)u->input_uv * 0.1f;
-    Cpu2ToCpu1Data.input_ov_V              = (float)u->input_ov * 0.1f;
+    Cpu2ToCpu1Data.input_uv_V              = (float)u->input_uv * 0.1f * RMS_TO_PEAK_F32;
+    Cpu2ToCpu1Data.input_ov_V              = (float)u->input_ov * 0.1f * RMS_TO_PEAK_F32;
     Cpu2ToCpu1Data.input_freq_min_hz       = (float)u->input_freq_min * 0.1f;
     Cpu2ToCpu1Data.input_freq_max_hz       = (float)u->input_freq_max * 0.1f;
+    Cpu2ToCpu1Data.input_ok_V              = (float)u->input_ok_v * 0.1f * RMS_TO_PEAK_F32;
+    Cpu2ToCpu1Data.input_ok_delay_ms       = u->input_ok_delay;
+    Cpu2ToCpu1Data.input_fail_delay_ms     = u->input_fail_delay;
+    Cpu2ToCpu1Data.fast_mains_fail_V       = (float)u->fast_mains_fail_level * 0.1f * RMS_TO_PEAK_F32;
+    Cpu2ToCpu1Data.fast_mains_fail_delay_ms = u->fast_mains_fail_delay;
+    Cpu2ToCpu1Data.fast_mains_ov_V         = (float)u->fast_mains_ov_level * 0.1f * RMS_TO_PEAK_F32;
     Cpu2ToCpu1Data.rect_walk_in_time_ms    = u->walk_in_time;
-    memcpy((void *)&Cpu2ToCpu1Data.inv_off_cal, (const void *)&g_mb_params.f.inv_off_cal,
+
+    Cpu2ToCpu1Data.inv_out_uv_V            = (float)iu->out_uv * 0.1f * RMS_TO_PEAK_F32;
+    Cpu2ToCpu1Data.inv_out_ov_V            = (float)iu->out_ov * 0.1f * RMS_TO_PEAK_F32;
+    Cpu2ToCpu1Data.inv_out_ok_V            = (float)iu->out_ok_voltage * 0.1f * RMS_TO_PEAK_F32;
+    Cpu2ToCpu1Data.inv_voltage_ref_V       = (float)iu->out_voltage_ref * 0.1f;
+    Cpu2ToCpu1Data.inv_out_uv_delay_ms     = iu->out_uv_delay;
+    Cpu2ToCpu1Data.inv_out_ov_delay_ms     = iu->out_ov_delay;
+    Cpu2ToCpu1Data.inv_out_ok_delay_ms     = iu->out_ok_delay;
+    Cpu2ToCpu1Data.inv_byp_uv_V            = (float)iu->bypass_uv * 0.1f * RMS_TO_PEAK_F32;
+    Cpu2ToCpu1Data.inv_byp_ov_V            = (float)iu->bypass_ov * 0.1f * RMS_TO_PEAK_F32;
+    Cpu2ToCpu1Data.inv_byp_ok_V            = (float)iu->bypass_ok_voltage * 0.1f * RMS_TO_PEAK_F32;
+    Cpu2ToCpu1Data.inv_byp_freq_min_hz     = (float)iu->bypass_freq_min * 0.1f;
+    Cpu2ToCpu1Data.inv_byp_freq_max_hz     = (float)iu->bypass_freq_max * 0.1f;
+    Cpu2ToCpu1Data.inv_byp_uv_delay_ms     = iu->bypass_uv_delay;
+    Cpu2ToCpu1Data.inv_byp_ov_delay_ms     = iu->bypass_ov_delay;
+    Cpu2ToCpu1Data.inv_byp_freq_delay_ms   = iu->bypass_freq_delay;
+    Cpu2ToCpu1Data.inv_byp_fail_delay_ms   = iu->bypass_fail_delay;
+    Cpu2ToCpu1Data.inv_byp_ok_delay_ms     = iu->bypass_ok_delay;
+
+    memcpy((void *)&Cpu2ToCpu1Data.inv_off_cal, (const void *)&g_mb_inv_off_cal,
            sizeof(Cpu2ToCpu1Data.inv_off_cal));
-    memcpy((void *)&Cpu2ToCpu1Data.rect_adc_cal, (const void *)&g_mb_params.f.rect_adc_cal,
+    memcpy((void *)&Cpu2ToCpu1Data.rect_adc_cal, (const void *)&g_mb_rect_adc_cal,
            sizeof(Cpu2ToCpu1Data.rect_adc_cal));
 }
 
@@ -223,56 +287,40 @@ static void AutoOffset_Service(void)
 {
     uint16_t changed = 0U;
 
-    if((g_mb_params.f.inv_alarm.auto_offset_cal != 0U) &&
-       (Cpu2ToCpu1Data.inv_auto_offset_req == 0U) &&
-       (Cpu2ToCpu1Data.rect_auto_offset_req == 0U))
-    {
-        Cpu2ToCpu1Data.inv_auto_offset_req = 1U;
-        changed = 1U;
-    }
-    else if((g_mb_params.f.rect_alarm.auto_offset_cal != 0U) &&
-            (Cpu2ToCpu1Data.inv_auto_offset_req == 0U) &&
-            (Cpu2ToCpu1Data.rect_auto_offset_req == 0U))
-    {
-        Cpu2ToCpu1Data.rect_auto_offset_req = 1U;
-        changed = 1U;
-    }
-
+    /* INV calibration complete: copy results and save to FRAM */
     if((Cpu2ToCpu1Data.inv_auto_offset_req != 0U) &&
        (Cpu1ToCpu2Data.inv_auto_offset_done != 0U))
     {
-        memcpy((void *)&g_mb_params.f.inv_off_cal,
+        memcpy((void *)&g_mb_inv_off_cal,
                (const void *)&Cpu1ToCpu2Data.inv_auto_offset_result,
-               sizeof(g_mb_params.f.inv_off_cal));
+               sizeof(g_mb_inv_off_cal));
         Cpu2ToCpu1Data.inv_auto_offset_req = 0U;
-        g_mb_params.f.inv_alarm.auto_offset_cal = 0U;
         PublishCpu2ParamsFromModbus();
         FRAM_BackupParams();
         IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
         changed = 1U;
     }
 
+    /* RECT calibration complete: copy results and save to FRAM */
     if((Cpu2ToCpu1Data.rect_auto_offset_req != 0U) &&
        (Cpu1ToCpu2Data.rect_auto_offset_done != 0U))
     {
-        memcpy((void *)&g_mb_params.f.rect_adc_cal,
+        memcpy((void *)&g_mb_rect_adc_cal,
                (const void *)&Cpu1ToCpu2Data.rect_auto_offset_result,
-               sizeof(g_mb_params.f.rect_adc_cal));
+               sizeof(g_mb_rect_adc_cal));
         Cpu2ToCpu1Data.rect_auto_offset_req = 0U;
-        g_mb_params.f.rect_alarm.auto_offset_cal = 0U;
         PublishCpu2ParamsFromModbus();
         FRAM_BackupParams();
         IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
         changed = 1U;
     }
 
+    /* CPU1 reported error ??? abort both captures */
     if((Cpu1ToCpu2Data.auto_offset_error != 0U) &&
        ((Cpu2ToCpu1Data.inv_auto_offset_req != 0U) || (Cpu2ToCpu1Data.rect_auto_offset_req != 0U)))
     {
         Cpu2ToCpu1Data.inv_auto_offset_req = 0U;
         Cpu2ToCpu1Data.rect_auto_offset_req = 0U;
-        g_mb_params.f.inv_alarm.auto_offset_cal = 0U;
-        g_mb_params.f.rect_alarm.auto_offset_cal = 0U;
         changed = 1U;
     }
 
@@ -282,26 +330,190 @@ static void AutoOffset_Service(void)
     }
 }
 
+static uint16_t AutoOffset_BootWindowOpen(void)
+{
+    return (g_task_1ms_count <= AUTO_OFFSET_BOOT_WINDOW_TICKS) ? 1U : 0U;
+}
+
+void AutoOffset_TriggerFromModbus(uint16_t start_reg, uint16_t count)
+{
+    uint32_t end_reg = (uint32_t)start_reg + (uint32_t)count;
+    uint16_t trigger = 0U;
+
+    if((count != 0U) &&
+       ((uint32_t)start_reg <= (uint32_t)MB_REG_INV_AUTO_OFFSET_CAL) &&
+       (end_reg > (uint32_t)MB_REG_INV_AUTO_OFFSET_CAL) &&
+       (g_mb_inv_alarm.auto_offset_cal != 0U))
+    {
+        trigger = 1U;
+        g_mb_inv_alarm.auto_offset_cal = 0U;
+        FRAM_WriteParamRange((uint16_t)MB_REG_INV_AUTO_OFFSET_CAL, 1U);
+    }
+
+    if((count != 0U) &&
+       ((uint32_t)start_reg <= (uint32_t)MB_REG_RECT_AUTO_OFFSET_CAL) &&
+       (end_reg > (uint32_t)MB_REG_RECT_AUTO_OFFSET_CAL) &&
+       (g_mb_rect_alarm.auto_offset_cal != 0U))
+    {
+        trigger = 1U;
+        g_mb_rect_alarm.auto_offset_cal = 0U;
+        FRAM_WriteParamRange((uint16_t)MB_REG_RECT_AUTO_OFFSET_CAL, 1U);
+    }
+
+    if(trigger != 0U)
+    {
+        if((AutoOffset_BootWindowOpen() != 0U) &&
+           (Cpu2ToCpu1Data.inv_auto_offset_req == 0U) &&
+           (Cpu2ToCpu1Data.rect_auto_offset_req == 0U))
+        {
+            Cpu2ToCpu1Data.inv_auto_offset_req = 1U;
+            Cpu2ToCpu1Data.rect_auto_offset_req = 1U;
+        }
+
+        PublishCpu2ParamsFromModbus();
+        g_pending_cmd = 1U;
+    }
+}
+
+void Cpu2_OnHoldingRegsWritten(uint16_t start_reg, uint16_t count)
+{
+    AutoOffset_TriggerFromModbus(start_reg, count);
+}
+
 /*============================================================================
  * DEFAULT ISR
  *===========================================================================*/
+#pragma DATA_SECTION(g_fault_pievect_cpu2, ".cpu2_debug")
 volatile uint16_t g_fault_pievect_cpu2 = 0U;
+#pragma DATA_SECTION(g_fault_vectid_cpu2, ".cpu2_debug")
+volatile uint16_t g_fault_vectid_cpu2  = 0U;
+#pragma DATA_SECTION(g_fault_pieier_cpu2, ".cpu2_debug")
+volatile uint16_t g_fault_pieier_cpu2  = 0U;
+#pragma DATA_SECTION(g_fault_pieifr_cpu2, ".cpu2_debug")
+volatile uint16_t g_fault_pieifr_cpu2  = 0U;
+#pragma DATA_SECTION(g_fault_pie_group_cpu2, ".cpu2_debug")
+volatile uint16_t g_fault_pie_group_cpu2 = 0U;
+#pragma DATA_SECTION(g_fault_pie_channel_cpu2, ".cpu2_debug")
+volatile uint16_t g_fault_pie_channel_cpu2 = 0U;
+
+#define CPU2_FAULT_SRC_UNKNOWN   0U
+#define CPU2_FAULT_SRC_TIMER0    1U
+#define CPU2_FAULT_SRC_CIPC0     2U
+#define CPU2_FAULT_SRC_CIPC1     3U
+#define CPU2_FAULT_SRC_CIPC2     4U
+#define CPU2_FAULT_SRC_CIPC3     5U
+#define CPU2_FAULT_SRC_NMI       6U
+#define CPU2_FAULT_SRC_ILLEGAL   7U
+
+#pragma DATA_SECTION(g_fault_source_cpu2, ".cpu2_debug")
+volatile uint16_t g_fault_source_cpu2 = CPU2_FAULT_SRC_UNKNOWN;
+
+#pragma DATA_SECTION(g_cpu2_error_file, ".cpu2_debug")
+#pragma DATA_SECTION(g_cpu2_error_line, ".cpu2_debug")
+volatile const char *g_cpu2_error_file = (const char *)0;
+volatile uint32_t g_cpu2_error_line = 0UL;
 
 __interrupt void CPU2_defaultISR(void)
 {
-    g_fault_pievect_cpu2 = HWREGH(PIECTRL_BASE + PIE_O_CTRL) & 0xFFFEU;
+    uint16_t pieVect = HWREGH(PIECTRL_BASE + PIE_O_CTRL);
+    uint16_t group;
+    uint16_t channel;
+
+    g_fault_pievect_cpu2 = pieVect & PIE_CTRL_PIEVECT_M;
+    if(g_fault_pievect_cpu2 >= PIEVECTTABLEEXTENSION_BASE)
+    {
+        g_fault_vectid_cpu2 =
+            (uint16_t)(128U + ((g_fault_pievect_cpu2 - PIEVECTTABLEEXTENSION_BASE) / 2U));
+    }
+    else if(g_fault_pievect_cpu2 >= PIEVECTTABLEMAIN_BASE)
+    {
+        g_fault_vectid_cpu2 =
+            (uint16_t)((g_fault_pievect_cpu2 - PIEVECTTABLEMAIN_BASE) / 2U);
+    }
+    else
+    {
+        g_fault_vectid_cpu2 = 0U;
+    }
+    g_fault_source_cpu2 = CPU2_FAULT_SRC_UNKNOWN;
+
+    if((g_fault_vectid_cpu2 >= 0x20U) && (g_fault_vectid_cpu2 <= 0x7FU))
+    {
+        group = (uint16_t)(((g_fault_vectid_cpu2 - 0x20U) / 8U) + 1U);
+        channel = (uint16_t)(((g_fault_vectid_cpu2 - 0x20U) % 8U) + 1U);
+
+        g_fault_pie_group_cpu2 = group;
+        g_fault_pie_channel_cpu2 = channel;
+        g_fault_pieier_cpu2 =
+            HWREGH(PIECTRL_BASE + PIE_O_IER1 + ((uint32_t)(group - 1U) * 2UL));
+        g_fault_pieifr_cpu2 =
+            HWREGH(PIECTRL_BASE + PIE_O_IFR1 + ((uint32_t)(group - 1U) * 2UL));
+
+        if((group == 1U) && (channel == 7U))  { g_fault_source_cpu2 = CPU2_FAULT_SRC_TIMER0; }
+    }
+    else if(g_fault_vectid_cpu2 == (uint16_t)(INT_CIPC0 >> 16U))
+    {
+        g_fault_pie_group_cpu2 = 1U;
+        g_fault_pie_channel_cpu2 = 13U;
+        g_fault_pieier_cpu2 = HWREGH(PIECTRL_BASE + PIE_O_IER1);
+        g_fault_pieifr_cpu2 = HWREGH(PIECTRL_BASE + PIE_O_IFR1);
+        g_fault_source_cpu2 = CPU2_FAULT_SRC_CIPC0;
+    }
+    else if(g_fault_vectid_cpu2 == (uint16_t)(INT_CIPC1 >> 16U))
+    {
+        g_fault_pie_group_cpu2 = 1U;
+        g_fault_pie_channel_cpu2 = 14U;
+        g_fault_pieier_cpu2 = HWREGH(PIECTRL_BASE + PIE_O_IER1);
+        g_fault_pieifr_cpu2 = HWREGH(PIECTRL_BASE + PIE_O_IFR1);
+        g_fault_source_cpu2 = CPU2_FAULT_SRC_CIPC1;
+    }
+    else if(g_fault_vectid_cpu2 == (uint16_t)(INT_CIPC2 >> 16U))
+    {
+        g_fault_pie_group_cpu2 = 1U;
+        g_fault_pie_channel_cpu2 = 15U;
+        g_fault_pieier_cpu2 = HWREGH(PIECTRL_BASE + PIE_O_IER1);
+        g_fault_pieifr_cpu2 = HWREGH(PIECTRL_BASE + PIE_O_IFR1);
+        g_fault_source_cpu2 = CPU2_FAULT_SRC_CIPC2;
+    }
+    else if(g_fault_vectid_cpu2 == (uint16_t)(INT_CIPC3 >> 16U))
+    {
+        g_fault_pie_group_cpu2 = 1U;
+        g_fault_pie_channel_cpu2 = 16U;
+        g_fault_pieier_cpu2 = HWREGH(PIECTRL_BASE + PIE_O_IER1);
+        g_fault_pieifr_cpu2 = HWREGH(PIECTRL_BASE + PIE_O_IFR1);
+        g_fault_source_cpu2 = CPU2_FAULT_SRC_CIPC3;
+    }
+    else if(g_fault_vectid_cpu2 == (uint16_t)(INT_NMI >> 16U))
+    {
+        g_fault_source_cpu2 = CPU2_FAULT_SRC_NMI;
+    }
+    else if(g_fault_vectid_cpu2 == (uint16_t)(INT_ILLEGAL >> 16U))
+    {
+        g_fault_source_cpu2 = CPU2_FAULT_SRC_ILLEGAL;
+    }
 #ifndef NDEBUG
     ESTOP0;
     for(;;) {}
 #else
     SysCtl_resetDevice();
 #endif
+}
+
+static void CPU2_InstallDefaultVectorCatch(void)
+{
+    uint16_t i;
+
+    EALLOW;
+    for(i = 3U; i < 224U; i++)
+    {
+        HWREG(PIEVECTTABLE_BASE + (2U * i)) = (uint32_t)CPU2_defaultISR;
+    }
+    EDIS;
 }
 
 void __error__(const char *filename, uint32_t line)
 {
-    (void)filename;
-    (void)line;
+    g_cpu2_error_file = filename;
+    g_cpu2_error_line = line;
 #ifndef NDEBUG
     ESTOP0;
     for(;;) {}
@@ -311,7 +523,7 @@ void __error__(const char *filename, uint32_t line)
 }
 
 /*============================================================================
- * ISR_IPC_CPU1  –  IPC interrupt from CPU1 (PIE group 1, channel 13)
+ * ISR_IPC_CPU1  ???  IPC interrupt from CPU1 (PIE group 1, channel 13)
  * Fired when CPU1 sets any of the IPC flags CPU2 is listening to.
  *===========================================================================*/
 __interrupt void ISR_IPC_CPU1(void)
@@ -326,7 +538,7 @@ __interrupt void ISR_IPC_CPU1(void)
         /* Metering now runs directly on the high-rate telemetry samples. */
         Meter_Sample(&g_meter, &s_cpu1_shadow);
 
-        /* Feed waveform capture buffer every 10 kHz sample (1ms IPC → 1 sample here) */
+        /* Feed waveform capture buffer every 10 kHz sample (1ms IPC ??? 1 sample here) */
         FaultDiag_WaveSample(&g_wave_cap, &s_cpu1_shadow);
 
         /* Reset CPU1 comms watchdog */
@@ -344,6 +556,11 @@ __interrupt void ISR_IPC_CPU1(void)
         g_seq_state = SEQ_FAULT;
     }
 
+    if(IPC_isFlagBusyRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU1_PWM_STATUS))
+    {
+        IPC_ackFlagRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU1_PWM_STATUS);
+    }
+
     /* --- CPU1 heartbeat (IPC_FLAG3) --------------------------------------- */
     if(IPC_isFlagBusyRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU1_HEARTBEAT))
     {
@@ -355,10 +572,16 @@ __interrupt void ISR_IPC_CPU1(void)
 }
 
 /*============================================================================
- * ISR_CPU2_TIMER0  –  1 ms task
+ * ISR_CPU2_TIMER0  ???  1 ms task
  *===========================================================================*/
 __interrupt void ISR_CPU2_TIMER0(void)
 {
+    static uint32_t s_cpu2_util_acc = 0UL;
+    static uint16_t s_cpu2_util_cnt = 0U;
+
+    CPUTimer_clearOverflowFlag(CPUTIMER0_BASE);
+    uint32_t cpu2_t0 = CPUTimer_getTimerCount(CPUTIMER1_BASE);
+
     g_task_1ms_count++;
 
     /* Step 1: Sequencer */
@@ -370,9 +593,15 @@ __interrupt void ISR_CPU2_TIMER0(void)
     /* Step 3: Modbus tick */
     MB_RxTick();
 
+#if CPU2_HMI_BOOT_INIT_ENABLE
+    /* Step 3b: HMI RS-485 tick.  Drain SCIA every 1 ms so the RX FIFO cannot
+     * overflow between slower 10 ms background tasks. */
+    HMI_Comm_10ms(&g_meter, g_seq_state);
+#endif
+
     /* Step 4: CPU1 comms watchdog */
     g_cpu1_hb_watchdog++;
-    if(g_cpu1_hb_watchdog > 200U)   /* 200 ms without IPC → CPU1 comms loss  */
+    if(g_cpu1_hb_watchdog > 200U)   /* 200 ms without IPC ??? CPU1 comms loss  */
     {
         g_cpu1_comms_ok    = 0U;
         g_cpu1_hb_watchdog = 200U;  /* Clamp                                  */
@@ -399,27 +628,27 @@ __interrupt void ISR_CPU2_TIMER0(void)
         /* Fault diagnosis parameter log */
         FaultDiag_ParamLog_10ms(&g_param_log, &g_meter);
 
-        /* FRAM backup (every 1000 ms) */
-        if((g_task_1ms_count % 1000UL) == 0UL)
-        {
-            FRAM_BackupParams();
-        }
+        /* Temperature MUX scanning (GPIO92/82/88/94 + ADCB11) is owned and
+         * driven entirely by CPU1 -- see TempMux_ScanStep() in fan_ctrl.c,
+         * called from ISR_CPUTIMER0. CPU2 has no part in it. */
+    }
 
-        /* Temperature MUX: advance channel, trigger ADCB11 SW conversion   */
-        s_tmux_ch = (s_tmux_ch + 1U) % 16U;
-        /* Write channel to GPIO92/82/88/94 – CPU2 requests CPU1 to do this  */
-        /* via IPC command, or CPU2 owns these GPIOs after handshake          */
-        /* TODO: GPIO_writePin for TMUX S0-S3 and trigger ADCB11 SW SOC      */
-
-        /* HMI 10ms update */
-        HMI_Comm_10ms(&g_meter, g_seq_state);
+    /* CPU2 ISR utilization measurement */
+    s_cpu2_util_acc += cpu2_t0 - CPUTimer_getTimerCount(CPUTIMER1_BASE);
+    s_cpu2_util_cnt++;
+    if(s_cpu2_util_cnt >= 1000U)
+    {
+        uint32_t avg = s_cpu2_util_acc / 1000UL;
+        g_cpu2_util_pct10 = (uint16_t)((avg * 1000UL) / 200000UL);
+        s_cpu2_util_acc = 0UL;
+        s_cpu2_util_cnt = 0U;
     }
 
     Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP1);
 }
 
 /*============================================================================
- * HELPER: Copy flash → RAM
+ * HELPER: Copy flash ??? RAM
  *===========================================================================*/
 static void CopyRamfuncs_CPU2(void)
 {
@@ -438,17 +667,27 @@ static void Timer_Setup_CPU2(void)
     CPUTimer_setPeriod(CPUTIMER0_BASE, 200000UL - 1UL);  /* 200 MHz/1000-1   */
     CPUTimer_setPreScaler(CPUTIMER0_BASE, 0U);
     CPUTimer_reloadTimerCounter(CPUTIMER0_BASE);
+    CPUTimer_clearOverflowFlag(CPUTIMER0_BASE);
     CPUTimer_enableInterrupt(CPUTIMER0_BASE);
+    Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP1);
     CPUTimer_startTimer(CPUTIMER0_BASE);
+
+    /* CPUTIMER1 ??? free-running 200 MHz counter for ISR utilization measure   */
+    CPUTimer_stopTimer(CPUTIMER1_BASE);
+    CPUTimer_setPeriod(CPUTIMER1_BASE, 0xFFFFFFFFUL);
+    CPUTimer_setPreScaler(CPUTIMER1_BASE, 0U);
+    CPUTimer_reloadTimerCounter(CPUTIMER1_BASE);
+    /* No interrupt ??? used as a read-only cycle counter                        */
+    CPUTimer_startTimer(CPUTIMER1_BASE);
 }
 
 /*============================================================================
- * main()  –  CPU2 entry point
+ * main()  ???  CPU2 entry point
  *===========================================================================*/
 int main(void)
 {
     /* -----------------------------------------------------------------------
-     * 1. Device init (CPU2 side – clock already configured by CPU1)
+     * 1. Device init (CPU2 side ??? clock already configured by CPU1)
      * -------------------------------------------------------------------- */
     /* CPU1 already performs system-level device init before CPU2 starts. */
 
@@ -462,6 +701,7 @@ int main(void)
      * -------------------------------------------------------------------- */
     Interrupt_initModule();
     Interrupt_initVectorTable();
+    CPU2_InstallDefaultVectorCatch();
 
     /* -----------------------------------------------------------------------
      * 4. GPIO for CPU2 peripherals (SCI Modbus/HMI, SPI FRAM/RTC, USB, CAN) */
@@ -470,11 +710,21 @@ int main(void)
     /* -----------------------------------------------------------------------
      * 5. Peripheral init
      * -------------------------------------------------------------------- */
+    /* RTC boot init is disabled until RTC/SPI timing is proven non-blocking. */
+#if (CPU2_RTC_BOOT_INIT_ENABLE || CPU2_FRAM_BOOT_INIT_ENABLE)
+    RTC_SPI_Init();
+#endif
+#if CPU2_RTC_BOOT_INIT_ENABLE
     RTC_Init();
+#endif
+#if CPU2_FRAM_BOOT_INIT_ENABLE
     FRAM_Init();
     FRAM_LoadParams();    /* Load Modbus holding registers from FRAM          */
-    MB_Init();
+#endif
+    MB_Init(1U, 38400UL);
+#if CPU2_HMI_BOOT_INIT_ENABLE
     HMI_Init();
+#endif
 
     /* -----------------------------------------------------------------------
      * 6. Data structure init
@@ -496,26 +746,45 @@ int main(void)
     /* -----------------------------------------------------------------------
      * 7. Register ISRs
      * -------------------------------------------------------------------- */
+    Interrupt_register(INT_ILLEGAL, &CPU2_defaultISR);
+    Interrupt_enable(INT_ILLEGAL);
+
+    Interrupt_register(INT_NMI, &CPU2_defaultISR);
+
     Interrupt_register(INT_TIMER0, &ISR_CPU2_TIMER0);
     Interrupt_enable(INT_TIMER0);
 
-    /* IPC interrupt – CPU2 listens to CPU1 flags */
-    Interrupt_register(INT_IPC_1, &ISR_IPC_CPU1);
-    Interrupt_enable(INT_IPC_1);
+    /* IPC interrupt ??? CPU2 listens to CPU1 flags */
+    IPC_registerInterrupt(IPC_CPU2_L_CPU1_R_BASE, IPC_INT0, &ISR_IPC_CPU1);
+    IPC_registerInterrupt(IPC_CPU2_L_CPU1_R_BASE, IPC_INT1, &ISR_IPC_CPU1);
+    IPC_registerInterrupt(IPC_CPU2_L_CPU1_R_BASE, IPC_INT2, &ISR_IPC_CPU1);
+    IPC_registerInterrupt(IPC_CPU2_L_CPU1_R_BASE, IPC_INT3, &ISR_IPC_CPU1);
     IPC_clearFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_ALL);
+    IPC_ackFlagRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU1_TELEMETRY |
+                                             IPC_FLAG_CPU1_FAULT |
+                                             IPC_FLAG_CPU1_PWM_STATUS |
+                                             IPC_FLAG_CPU1_HEARTBEAT);
 
     /* -----------------------------------------------------------------------
-     * 8. IPC boot handshake: wait for CPU1, then signal CPU2 ready
+     * 8. IPC boot handshake: wait for CPU1, then signal CPU2 ready.
+     *    Timeout (~25 ms at 200 MHz) allows CPU2 to proceed alone in a
+     *    debug session where CPU1 is halted or not loaded.
      * -------------------------------------------------------------------- */
-    while(!IPC_isFlagBusyRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_BOOT_HANDSHAKE)) {}
-    IPC_ackFlagRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_BOOT_HANDSHAKE);
-    IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_BOOT_HANDSHAKE);
-    IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
+    {
+        uint32_t timeout = 5000000UL;
+        while(!IPC_isFlagBusyRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_BOOT_HANDSHAKE) &&
+              (--timeout != 0UL)) {}
+    }
+#if CPU2_RTC_BOOT_INIT_ENABLE
+    (void)MB_RTC_RefreshReadback();    /* Read initial RTC time after peripheral init */
+#endif
 
-    /* -----------------------------------------------------------------------
-     * 9. Read initial RTC time
-     * -------------------------------------------------------------------- */
-    RTC_ReadTime();
+    if(IPC_isFlagBusyRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_BOOT_HANDSHAKE))
+    {
+        IPC_ackFlagRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_BOOT_HANDSHAKE);
+        IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_BOOT_HANDSHAKE);
+        IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
+    }
 
     /* -----------------------------------------------------------------------
      * 10. Start 1ms timer and enable interrupts
@@ -533,12 +802,41 @@ int main(void)
     {
         SysCtl_serviceWatchdog();
 
-        /* Process completed Modbus frames (received via SCIB interrupt)     */
-        MB_ProcessFrame();
-        AutoOffset_Service();
+        /* Modbus: feed TX FIFO and process completed RX frames              */
+        MB_Task();
+#if CPU2_HMI_BOOT_INIT_ENABLE
+        HMI_Task();
+#endif
+
+#if CPU2_FRAM_BOOT_INIT_ENABLE
+        /* FRAM backup: deferred from Modbus write handlers                  */
+        if(g_fram_backup_req)
+        {
+            uint16_t start = g_fram_backup_start;
+            uint16_t count = g_fram_backup_count;
+            g_fram_backup_req = 0U;
+            g_fram_backup_count = 0U;
+
+            if((count == 0U) || (FRAM_WriteParamRange(start, count) == 0U))
+            {
+                FRAM_BackupParams();
+            }
+        }
+
+#endif
+
+        if((Cpu2ToCpu1Data.inv_auto_offset_req != 0U) ||
+           (Cpu2ToCpu1Data.rect_auto_offset_req != 0U) ||
+           (Cpu1ToCpu2Data.inv_auto_offset_done != 0U) ||
+           (Cpu1ToCpu2Data.rect_auto_offset_done != 0U) ||
+           (Cpu1ToCpu2Data.auto_offset_error != 0U))
+        {
+            AutoOffset_Service();
+        }
 
         /* TODO: USB HMI background processing                               */
     }
 
     return 0;
 }
+

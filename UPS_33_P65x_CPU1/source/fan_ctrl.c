@@ -179,10 +179,13 @@ void TempMux_ScanStep(FanCtrl_t *p)
         /* Software-force SOC11 on ADCB (configured in adc_setup.c with SW trig)*/
         ADC_forceSOC(ADCB_BASE, ADC_SOC_NUMBER11);
 
-        /* Poll for conversion complete (< 1 µs at 50 MHz ADCCLK – safe here)  */
-        while(ADC_getInterruptStatus(ADCB_BASE, ADC_INT_NUMBER2) == 0U) {}
-        ADC_clearInterruptStatus(ADCB_BASE, ADC_INT_NUMBER2);
-
+        /* Poll the raw SOC11 busy flag instead of ADCINT2 status.
+         * The earlier dual-core/runtime changes exposed a trap on the
+         * ADC_getInterruptStatus(ADCB_BASE, ADC_INT_NUMBER2) path here, while
+         * the conversion itself still starts correctly. Waiting for SOC11 to
+         * clear gives the same "conversion complete" point without relying on
+         * the ADC interrupt-flag read path inside this 1 ms ISR. */
+        while((HWREGH(ADCB_BASE + ADC_O_SOCFLG1) & ADC_SOCFLG1_SOC11) != 0U) {}
         uint16_t raw = ADC_readResult(ADCBRESULT_BASE, ADC_SOC_NUMBER11);
 
         /* Convert to °C and apply IIR low-pass filter (α = 0.95)
@@ -384,3 +387,4 @@ void PWM_SetFanDuty(uint16_t duty_pct)
     EPWM_setCounterCompareValue(EPWM18_BASE, EPWM_COUNTER_COMPARE_A, cmpa);
     EPWM_setCounterCompareValue(EPWM18_BASE, EPWM_COUNTER_COMPARE_B, cmpa);
 }
+

@@ -67,15 +67,15 @@ typedef struct
  *===========================================================================*/
 typedef struct
 {
-    /* --- Inverter filter inductor delta-currents (ADCA0/B0/C0) ----------- */
-    float   delta_i_u_A;        /* ADCA0  pin 43 – Delta Current U phase (A) */
-    float   delta_i_v_A;        /* ADCB0  pin 46 – Delta Current V phase (A) */
-    float   delta_i_w_A;        /* ADCC0  pin 22 – Delta Current W phase (A) */
+    /* --- Inverter filter inductor delta-currents (ADCA6/B6/C6) ----------- */
+    float   delta_i_u_A;        /* ADCA6  pin 57 – Delta Current U phase (A) */
+    float   delta_i_v_A;        /* ADCB6  pin 55 – Delta Current V phase (A) */
+    float   delta_i_w_A;        /* ADCC6  pin 27 – Delta Current W phase (A) */
 
-    /* --- Total output voltages post-filter (ADCA1/B1/C1) ----------------- */
-    float   vout_u_V;           /* ADCA1  pin 42 – Output Voltage U phase (V) */
-    float   vout_v_V;           /* ADCB1  pin 47 – Output Voltage V phase (V) */
-    float   vout_w_V;           /* ADCC1  pin 23 – Output Voltage W phase (V) */
+    /* --- GPIO15 low: total output voltages post-filter (C4/B0/C0) -------- */
+    float   vout_u_V;           /* ADCC4  pin 29 – Output Voltage U phase (V) */
+    float   vout_v_V;           /* ADCB0  pin 46 – Output Voltage V phase (V) */
+    float   vout_w_V;           /* ADCC0  pin 22 – Output Voltage W phase (V) */
 
     /* --- Output currents (ADCA2/B2/C2) ----------------------------------- */
     float   iout_u_A;           /* ADCA2  pin 41 – Output Current U phase (A) */
@@ -95,10 +95,15 @@ typedef struct
     float   vinv_v_V;           /* ADCB5  pin 65 – Inverter Voltage V (V)     */
     float   vinv_w_V;           /* ADCC5  pin 28 – Inverter Voltage W (V)     */
 
-    /* --- Bypass voltages (ADCA6/B6/C6) ----------------------------------- */
-    float   vbypass_r_V;        /* ADCA6  pin 57 – Bypass Voltage R phase (V) */
-    float   vbypass_y_V;        /* ADCB6  pin 55 – Bypass Voltage Y phase (V) */
-    float   vbypass_b_V;        /* ADCC6  pin 27 – Bypass Voltage B phase (V) */
+    /* --- GPIO15 high: bypass voltages on C4/B0/C0 ------------------------ */
+    float   vbypass_r_V;        /* ADCC4  pin 29 – Bypass Voltage R phase (V) */
+    float   vbypass_y_V;        /* ADCB0  pin 46 – Bypass Voltage Y phase (V) */
+    float   vbypass_b_V;        /* ADCC0  pin 22 – Bypass Voltage B phase (V) */
+
+    /* --- GPIO15 high: bypass currents on A1/A15/C1 ----------------------- */
+    float   ibypass_r_A;        /* ADCA1  pin 42 – Bypass Current R phase (A) */
+    float   ibypass_y_A;        /* ADCA15 pin 45 – Bypass Current Y phase (A) */
+    float   ibypass_b_A;        /* ADCC1  pin 23 – Bypass Current B phase (A) */
 
     /* --- Inverter bridge currents (ADCA7/B7/C7) CMPSS-9/7/11 ----------- */
     float   ibridge_inv_u_A;    /* ADCA7  pin 58 – Inv Bridge Current U (A)   */
@@ -133,9 +138,10 @@ typedef struct
     /* --- Temperature MUX (ADCB11) ---------------------------------------- */
     float   temp_mux_V;         /* ADCB11 pin 51 – Temp MUX ADC voltage (V)   */
 
-    /* --- Spare inputs ---------------------------------------------------- */
-    float   spare_adcc4_V;      /* ADCC4  pin 29 – Spare Analog Input          */
-    float   spare_adca15_V;     /* ADCA15 pin 45 – Spare Analog Input          */
+    /* --- GPIO15 low: mux spare inputs ------------------------------------ */
+    float   spare_adca1_V;      /* ADCA1  pin 42 – Spare 1                    */
+    float   spare_adca15_V;     /* ADCA15 pin 45 – Spare 2                    */
+    float   spare_adcc1_V;      /* ADCC1  pin 23 – Spare 3                    */
 
     /* --- Raw ADC counts (kept for CMPSS threshold programming) ----------- */
     uint16_t raw_vdc_pos_cnt;   /* ADCA10 raw count for fast OV compare        */
@@ -182,6 +188,9 @@ typedef struct
     /* CLA execution counters (for CPU debug monitoring)                       */
     uint32_t cla_task1_count;       /* Total CLA Task1 executions             */
     uint32_t cla_wdg_miss_count;    /* Heartbeat miss events                  */
+
+    /* CLA Task1 execution time measured with CPUTIMER2 (CPU ticks per call)  */
+    uint32_t cla_exec_cycles;       /* Last CLA Task1 execution time (cycles) */
 
     uint16_t _pad[1];
 } ClaToCpu_t;
