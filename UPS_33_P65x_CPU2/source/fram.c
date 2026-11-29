@@ -8,6 +8,8 @@
  * CS:  GPIO57 (pin102) – active low
  *
  * SPI configuration: Mode 1 (CPOL=0, CPHA=1), 8-bit, master, 500 kHz.
+ * This matches the proven AHF_P65x FRAM driver used on the same C2000
+ * platform.  The RTC is explicitly deselected before each FRAM transaction.
  * Non-FIFO blocking transfers — one byte at a time, left-justified in 16-bit
  * SPITXBUF (C28x has no native uint8_t).
  *
@@ -78,18 +80,30 @@ uint16_t g_fram_load_status = 0U;    /* 1=valid, 2=spi fail, 3=magic fail, 4=crc
 #define SPIA_TIMEOUT_COUNT      50000UL
 static uint16_t s_fault_idx = 0U;
 
+/* FRAM and the RTC (RTC_ds1390_driver.c) share this SPI bus (SPIA). Matches
+ * the setup/hold margin RTC_ds1390_driver.c's own RTC_CS_LOW()/RTC_CS_HIGH()
+ * already use on this same bus -- FRAM's chip-select previously had none at
+ * all, which let back-to-back individual-register FRAM transactions (no
+ * settling time between CS transitions) return stale/duplicate data from an
+ * adjacent register. */
+#define FRAM_CS_SETUP_US        2U
+#define FRAM_CS_HOLD_US         20U
+
 /* ============================================================================
  * CS HELPERS
  * ========================================================================== */
 static inline void FRAM_CS_Low(void)
 {
     GPIO_writePin(RTC_CS_PIN, 1U);
+    DEVICE_DELAY_US(FRAM_CS_HOLD_US);
     GPIO_writePin(FRAM_CS_PIN, 0U);
+    DEVICE_DELAY_US(FRAM_CS_SETUP_US);
 }
 
 static inline void FRAM_CS_High(void)
 {
     GPIO_writePin(FRAM_CS_PIN, 1U);
+    DEVICE_DELAY_US(FRAM_CS_HOLD_US);
 }
 
 /* ============================================================================
@@ -100,35 +114,8 @@ static inline void FRAM_CS_High(void)
  * ========================================================================== */
 static uint16_t SPIA_Xfer(uint16_t tx)
 {
-    uint32_t timeout;
-
-    timeout = SPIA_TIMEOUT_COUNT;
-    while(((HWREGH(SPIA_BASE + SPI_O_STS) & SPI_STS_BUFFULL_FLAG) != 0U) &&
-          (timeout > 0UL))
-    {
-        timeout--;
-    }
-    if(timeout == 0UL)
-    {
-        g_spi_timeout_count++;
-        return 0U;
-    }
-
-    HWREGH(SPIA_BASE + SPI_O_TXBUF) = (tx & 0x00FFU) << 8U;
-
-    timeout = SPIA_TIMEOUT_COUNT;
-    while(((HWREGH(SPIA_BASE + SPI_O_STS) & SPI_STS_INT_FLAG) == 0U) &&
-          (timeout > 0UL))
-    {
-        timeout--;
-    }
-    if(timeout == 0UL)
-    {
-        g_spi_timeout_count++;
-        return 0U;
-    }
-
-    return HWREGH(SPIA_BASE + SPI_O_RXBUF) & 0x00FFU;
+    SPI_writeDataBlockingNonFIFO(SPIA_BASE, (tx & 0x00FFU) << 8U);
+    return SPI_readDataBlockingNonFIFO(SPIA_BASE) & 0x00FFU;
 }
 
 /* ============================================================================
@@ -358,9 +345,13 @@ static void FRAM_SetDefaults(void)
 
     /* --- Inv Alarm -------------------------------------------------------- */
     g_mb_inv_alarm.dc_ok_level       = 6500U;
-    g_mb_inv_alarm.dc_ov_level       = 8500U;
+    /* Per-capacitor, V x10 (main_cpu2.c's PublishCpu2ParamsFromModbus() --
+     * 4250 -> 425.0V/cap, same real trip point as before this register's
+     * convention was corrected; was 8500 under the old, wrong 0.05f scale). */
+    g_mb_inv_alarm.dc_ov_level       = 4250U;
     g_mb_inv_alarm.dc_ov_delay       = 50U;
-    g_mb_inv_alarm.dc_uv_level       = 5500U;
+    /* Per-capacitor, V x10 -- 2750 -> 275.0V/cap (was 5500 under 0.05f). */
+    g_mb_inv_alarm.dc_uv_level       = 2750U;
     g_mb_inv_alarm.dc_uv_delay       = 100U;
     g_mb_inv_alarm.overload_110_time = 600U;
     g_mb_inv_alarm.overload_125_time = 100U;
@@ -390,8 +381,8 @@ static void FRAM_SetDefaults(void)
     g_mb_op_mode.stand_alone = 1U;
 
     /* --- Inv Expert ------------------------------------------------------- */
-    g_mb_inv_expert.sw_freq_inv           = 8000U;
-    g_mb_inv_expert.sampling_freq         = 16000U;
+    g_mb_inv_expert.sw_freq_inv           = 5250U;
+    g_mb_inv_expert.sampling_freq         = 10500U;
     g_mb_inv_expert.dead_band             = 200U;
     g_mb_inv_expert.g_vff                 = 1000U;
     g_mb_inv_expert.g_hc                  = 500U;
@@ -457,7 +448,12 @@ static void FRAM_SetDefaults(void)
     }
 
     /* --- Rect Alarm ------------------------------------------------------- */
-    g_mb_rect_alarm.dc_ov_level           = 8500U;
+    /* Per-capacitor, V x10 -- 4250 -> 425.0V/cap. Was 8500 (850.0V/cap), 2x
+     * the intended trip point -- rect_dc_ov_level_V's scaling (main_cpu2.c)
+     * was already correct (0.1f, per-capacitor), only this default was
+     * wrong, silently overriding the safe 425.0V/cap compile-time default
+     * (OVERVOLT_DC_SLOW_V) at every boot via Prot_UpdateAdvParams(). */
+    g_mb_rect_alarm.dc_ov_level           = 4250U;
     g_mb_rect_alarm.dc_ov_delay           = 50U;
     g_mb_rect_alarm.walk_in_time          = 5000U;
     g_mb_rect_alarm.overload_125_time     = 100U;
@@ -491,10 +487,10 @@ static void FRAM_SetDefaults(void)
     }
 
     /* --- Rect Expert ------------------------------------------------------ */
-    g_mb_rect_expert.sw_freq_rect    = 8000U;
-    g_mb_rect_expert.sw_freq_charger = 8000U;
-    g_mb_rect_expert.sw_freq_booster = 8000U;
-    g_mb_rect_expert.sampling_freq   = 16000U;
+    g_mb_rect_expert.sw_freq_rect    = 5250U;
+    g_mb_rect_expert.sw_freq_charger = 5250U;
+    g_mb_rect_expert.sw_freq_booster = 5250U;
+    g_mb_rect_expert.sampling_freq   = 10500U;
     g_mb_rect_expert.dead_band       = 200U;
     g_mb_rect_expert.dc_voltage_ref  = 7000U;
     g_mb_rect_expert.boost_voltage_ref = 7000U;

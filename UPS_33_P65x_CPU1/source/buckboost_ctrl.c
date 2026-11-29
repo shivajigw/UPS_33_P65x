@@ -144,7 +144,6 @@ void BuckBoost_Init(BuckBoostCtrl_t *p)
     p->batt_nominal_v_V   = (float)BATTERY_VOLT_NOM_V;
     p->charge_curr_limit_A = (float)BATTERY_CURR_CHG_MAX_A;
     p->discharge_curr_limit_A = (float)BATTERY_CURR_DCH_MAX_A;
-    p->bridge_peak_curr_limit_A = (float)OC_BB_BRIDGE_TRIP_A;
     p->boost_voltage_ref_V = (float)DC_BUS_DEFAULT_REF_V;
     p->buck_to_boost_v_V = (float)DC_BUS_DEFAULT_REF_V - 20.0f;
     p->boost_to_buck_v_V = (float)DC_BUS_DEFAULT_REF_V + 20.0f;
@@ -582,11 +581,6 @@ void BuckBoost_Step(BuckBoostCtrl_t *p)
     /* Clamp duty */
     if(duty > 0.95f) duty = 0.95f;
     if(duty < 0.0f)  duty = 0.0f;
-    if((p->bridge_peak_curr_limit_A > 0.0f) &&
-       (fabsf(p->ibridge_bb_A) >= p->bridge_peak_curr_limit_A))
-    {
-        duty = 0.0f;
-    }
     p->duty = duty;
 
     /* Write PWM compare value.
@@ -656,11 +650,6 @@ void BuckBoost_ApplyParams(BuckBoostCtrl_t *p, const volatile Cpu2ToCpu1_t *par)
     if(par->batt_ext_boost_v_V > 0.0f)  { p->batt_ext_boost_v_V = par->batt_ext_boost_v_V; }
     if(par->batt_low_trip_v_V > 0.0f)   { p->batt_low_trip_v_V = par->batt_low_trip_v_V; }
     if(par->batt_nominal_v_V > 0.0f)    { p->batt_nominal_v_V = par->batt_nominal_v_V; }
-    if(par->boost_peak_curr_limit_A > 0.0f)
-    {
-        p->bridge_peak_curr_limit_A = par->boost_peak_curr_limit_A;
-        p->discharge_curr_limit_A   = par->boost_peak_curr_limit_A;
-    }
     if(par->boost_voltage_ref_V > 0.0f)
     {
         p->boost_voltage_ref_V = par->boost_voltage_ref_V;
@@ -670,17 +659,6 @@ void BuckBoost_ApplyParams(BuckBoostCtrl_t *p, const volatile Cpu2ToCpu1_t *par)
     if(par->boost_to_buck_v_V > 0.0f)   { p->boost_to_buck_v_V = par->boost_to_buck_v_V; }
 
     if(par->batt_chg_curr_ref_A > 0.0f) { p->charge_curr_limit_A = par->batt_chg_curr_ref_A; }
-    if(p->bridge_peak_curr_limit_A > 0.0f)
-    {
-        if(p->charge_curr_limit_A > p->bridge_peak_curr_limit_A)
-        {
-            p->charge_curr_limit_A = p->bridge_peak_curr_limit_A;
-        }
-        if(p->discharge_curr_limit_A > p->bridge_peak_curr_limit_A)
-        {
-            p->discharge_curr_limit_A = p->bridge_peak_curr_limit_A;
-        }
-    }
     if(par->batt_i_kp > 0.0f)           { p->ibatt_pi.kp = par->batt_i_kp; }
     if(par->batt_i_ki > 0.0f)           { p->ibatt_pi.ki = par->batt_i_ki; }
     if(par->batt_i_out_min || par->batt_i_out_max)

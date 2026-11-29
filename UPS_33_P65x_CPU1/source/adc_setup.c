@@ -178,9 +178,78 @@ static void ADC_AdvanceVbypVoutMux(void)
     ADC_SetVbypVoutMux(s_adc_mux_sample_select);
 }
 
-static void DAC_DiagWriteRaw(uint16_t raw)
+static uint16_t DAC_DiagBipolarRaw(float value, float full_scale)
 {
-    DAC_setShadowValue(DACA_BASE, raw & 0x0FFFU);
+    float raw = 2048.0f + value * (2047.0f / full_scale);
+    if(raw < 0.0f)    { raw = 0.0f; }
+    if(raw > 4095.0f) { raw = 4095.0f; }
+    return (uint16_t)raw;
+}
+
+static uint16_t DAC_DiagUnipolarRaw(float value, float full_scale)
+{
+    float raw = value * (4095.0f / full_scale);
+    if(raw < 0.0f)    { raw = 0.0f; }
+    if(raw > 4095.0f) { raw = 4095.0f; }
+    return (uint16_t)raw;
+}
+
+static uint16_t DAC_DiagSelectRaw(uint16_t select)
+{
+    switch((DacDiagSelect_t)select)
+    {
+        case DAC_DIAG_VOUT_U_V:
+            return DAC_DiagBipolarRaw(g_adc_shadow.vout_u_V, 500.0f);
+        case DAC_DIAG_VOUT_REF_U_V:
+            return DAC_DiagBipolarRaw(g_inv.vout_ref_V.a, 500.0f);
+        case DAC_DIAG_VOUT_ERR_U_V:
+            return DAC_DiagBipolarRaw(g_inv.vout_ref_V.a - g_adc_shadow.vout_u_V, 100.0f);
+        case DAC_DIAG_IOUT_U_A:
+            return DAC_DiagBipolarRaw(g_adc_shadow.iout_u_A, 200.0f);
+        case DAC_DIAG_IOUT_REF_U_A:
+            return DAC_DiagBipolarRaw(g_inv.iu_ref_A, 200.0f);
+        case DAC_DIAG_INV_MOD_U:
+            return DAC_DiagBipolarRaw(g_inv.mod_u, 1.0f);
+        case DAC_DIAG_VIN_R_V:
+            return DAC_DiagBipolarRaw(g_adc_shadow.vin_r_V, 500.0f);
+        case DAC_DIAG_IIN_R_A:
+            return DAC_DiagBipolarRaw(g_adc_shadow.iin_r_A, 200.0f);
+        case DAC_DIAG_RECT_ID_REF_A:
+            return DAC_DiagBipolarRaw(g_rect.id_ref_A, 200.0f);
+        case DAC_DIAG_RECT_ID_A:
+            return DAC_DiagBipolarRaw(g_rect.iin_dq_A.d, 200.0f);
+        case DAC_DIAG_RECT_MOD_R:
+            return DAC_DiagBipolarRaw(g_rect.mod_r, 1.0f);
+        case DAC_DIAG_VDC_TOTAL_V:
+            return DAC_DiagUnipolarRaw(g_adc_shadow.vdc_total_V, 1000.0f);
+        case DAC_DIAG_VDC_REF_V:
+            return DAC_DiagUnipolarRaw(g_rect.vdc_ref_V, 1000.0f);
+        case DAC_DIAG_VDC_ERR_V:
+            return DAC_DiagBipolarRaw(g_rect.vdc_ref_V - g_adc_shadow.vdc_total_V, 200.0f);
+        case DAC_DIAG_VBATT_V:
+            return DAC_DiagUnipolarRaw(g_adc_shadow.vbatt_V, 800.0f);
+        case DAC_DIAG_IBATT_A:
+            return DAC_DiagBipolarRaw(g_adc_shadow.ibatt_A, 200.0f);
+        case DAC_DIAG_IBATT_REF_A:
+            return DAC_DiagBipolarRaw(g_bb.ibatt_ref_A, 200.0f);
+        case DAC_DIAG_BB_DUTY:
+            return DAC_DiagUnipolarRaw(g_bb.duty, 1.0f);
+        case DAC_DIAG_VDC_IMBALANCE_V:
+            return DAC_DiagBipolarRaw(g_dcbal.vdc_imbalance_V, 100.0f);
+        case DAC_DIAG_DCBAL_DUTY:
+            return DAC_DiagUnipolarRaw(g_dcbal.duty, 1.0f);
+        case DAC_DIAG_VBYPASS_R_V:
+            return DAC_DiagBipolarRaw(g_adc_shadow.vbypass_r_V, 500.0f);
+        case DAC_DIAG_SYNC_ERROR_RAD:
+            return DAC_DiagBipolarRaw(g_inv.sync_error_rad, 3.14159265f);
+        case DAC_DIAG_INV_BRIDGE_I_U_A:
+            return DAC_DiagBipolarRaw(g_adc_shadow.ibridge_inv_u_A, 200.0f);
+        case DAC_DIAG_RECT_BRIDGE_I_R_A:
+            return DAC_DiagBipolarRaw(g_adc_shadow.ibridge_rect_r_A, 200.0f);
+        case DAC_DIAG_OFF_MIDSCALE:
+        default:
+            return DAC_DIAG_MIDSCALE_RAW;
+    }
 }
 
 static uint16_t AutoOffsetCaptureSafe(void)
@@ -384,6 +453,23 @@ static uint16_t CMPSS_OcThreshCnt(float threshold_A, float fullscale_A)
 }
 
 /*============================================================================
+ * CMPSS_SetOcThreshold()
+ * Live rewrite of one CMPSS instance's high/low DAC trip points, matching
+ * ref's HAL_setupCMPSS(base, trip_limit, max_sense) threshold formula --
+ * a runtime-settable current limit, not the fixed compile-time ratio used
+ * at CMPSS_Setup()'s boot-time default. Only the DAC value registers are
+ * touched; filter/output/trip-zone config is untouched since it doesn't
+ * depend on the threshold.
+ *===========================================================================*/
+void CMPSS_SetOcThreshold(uint32_t base, float trip_limit_A, float fullscale_A)
+{
+    uint16_t thresh = CMPSS_OcThreshCnt(trip_limit_A, fullscale_A);
+    CMPSS_setDACValueHigh(base, thresh);
+    thresh = CMPSS_OcThreshCnt(-trip_limit_A, fullscale_A);
+    CMPSS_setDACValueLow(base, thresh);
+}
+
+/*============================================================================
  * ADC_Setup()
  * Configure ADCA, ADCB, ADCC: power up, set resolution, assign SOCs, enable
  * interrupts.  All SOCs are software-triggered initially; EPWM1 SOCA trigger
@@ -554,17 +640,26 @@ void ADC_Setup(void)
 
 /*============================================================================
  * DAC_DiagSetup()
- * Route the raw bypass R-phase voltage ADC waveform to DACA for oscilloscope
- * diagnosis.  The ADC input is bipolar around mid-scale, so writing raw counts
- * preserves the same centered waveform at the DAC output.
+ * Configure DACA and DACC as Modbus-selectable diagnostic outputs.
  *===========================================================================*/
 void DAC_DiagSetup(void)
 {
     DAC_setReferenceVoltage(DACA_BASE, DAC_REF_ADC_VREFHI);
     DAC_setLoadMode(DACA_BASE, DAC_LOAD_SYSCLK);
-    DAC_DiagWriteRaw(DAC_DIAG_MIDSCALE_RAW);
+    DAC_setShadowValue(DACA_BASE, DAC_DIAG_MIDSCALE_RAW);
     DAC_enableOutput(DACA_BASE);
+
+    DAC_setReferenceVoltage(DACC_BASE, DAC_REF_ADC_VREFHI);
+    DAC_setLoadMode(DACC_BASE, DAC_LOAD_SYSCLK);
+    DAC_setShadowValue(DACC_BASE, DAC_DIAG_MIDSCALE_RAW);
+    DAC_enableOutput(DACC_BASE);
     DEVICE_DELAY_US(10.0);
+}
+
+void DAC_DiagUpdate(void)
+{
+    DAC_setShadowValue(DACA_BASE, DAC_DiagSelectRaw(Cpu2ToCpu1Data.dac_a_select));
+    DAC_setShadowValue(DACC_BASE, DAC_DiagSelectRaw(Cpu2ToCpu1Data.dac_c_select));
 }
 
 /*============================================================================
@@ -593,11 +688,14 @@ void DAC_DiagSetup(void)
  * CMPSS_TRIP_FILTER), so each one is configured and initialised per the
  * driverlib's required sequence (configFilterHigh/Low then
  * initFilterHigh/Low, before configOutputsHigh/Low) -- confirmed against
- * UPS_Rect_P65x's HAL_setupCMPSS(), which uses the same samplePrescale=2,
- * sampleWindow=30, threshold=20 (majority vote over a ~450 ns window at
- * 200 MHz SYSCLK) and CMPSS_setHysteresis(base, 2). Skipping this (as the
- * code did before) leaves the filter unconfigured and never started,
- * risking glitches per the driverlib's own documented warning.
+ * UPS_Rect_P65x's HAL_setupCMPSS() and AHF_P65x's equivalent, both of
+ * which use the same samplePrescale=2, sampleWindow=30, threshold=20
+ * (majority vote over a ~450 ns window at 200 MHz SYSCLK) and
+ * CMPSS_setHysteresis(base, 2). Skipping this (as the code did before)
+ * leaves the filter unconfigured and never started, risking glitches per
+ * the driverlib's own documented warning. Each instance also ends with
+ * CMPSS_clearFilterLatchHigh/Low(), matching both refs, so a stale latch
+ * from power-up can't cause an immediate false trip.
  *===========================================================================*/
 void CMPSS_Setup(void)
 {
@@ -607,9 +705,11 @@ void CMPSS_Setup(void)
      * CMPSS-2: ADCB8 – Rectifier Bridge Y Phase OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS2_BASE);
+    CMPSS_configDAC(CMPSS2_BASE,
+        CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS2_BASE, 2U);
     CMPSS_configHighComparator(CMPSS2_BASE,
-        CMPSS_INSRC_DAC | CMPSS_INV_INVERTED);  /* Trip when signal > DAC    */
+        CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC          */
     thresh = CMPSS_OcThreshCnt(RECT_BRIDGE_CURR_FULLSCALE_A * 0.9f,
                                 RECT_BRIDGE_CURR_FULLSCALE_A);  /* 90% FS    */
     CMPSS_setDACValueHigh(CMPSS2_BASE, thresh);
@@ -629,14 +729,18 @@ void CMPSS_Setup(void)
     CMPSS_configLatchOnPWMSYNC(CMPSS2_BASE, true, true);
     CMPSS_enableBlanking(CMPSS2_BASE, true);     /* Blank during switching   */
     CMPSS_enableBlanking(CMPSS2_BASE, false);
+    CMPSS_clearFilterLatchHigh(CMPSS2_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS2_BASE);
 
     /* -----------------------------------------------------------------------
      * CMPSS-4: ADCA14 – DC Balance Bridge OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS4_BASE);
+    CMPSS_configDAC(CMPSS4_BASE,
+        CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS4_BASE, 2U);
     CMPSS_configHighComparator(CMPSS4_BASE,
-        CMPSS_INSRC_DAC | CMPSS_INV_INVERTED);
+        CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
     thresh = CMPSS_OcThreshCnt(DCBAL_CURR_FULLSCALE_A * 0.85f,
                                 DCBAL_CURR_FULLSCALE_A);
     CMPSS_setDACValueHigh(CMPSS4_BASE, thresh);
@@ -656,14 +760,18 @@ void CMPSS_Setup(void)
     CMPSS_configLatchOnPWMSYNC(CMPSS4_BASE, true, true);
     CMPSS_enableBlanking(CMPSS4_BASE, true);
     CMPSS_enableBlanking(CMPSS4_BASE, false);
+    CMPSS_clearFilterLatchHigh(CMPSS4_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS4_BASE);
 
     /* -----------------------------------------------------------------------
      * CMPSS-5: ADCB4 – Buck/Boost Bridge OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS5_BASE);
+    CMPSS_configDAC(CMPSS5_BASE,
+        CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS5_BASE, 2U);
     CMPSS_configHighComparator(CMPSS5_BASE,
-        CMPSS_INSRC_DAC | CMPSS_INV_INVERTED);
+        CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
     thresh = CMPSS_OcThreshCnt(BB_BRIDGE_CURR_FULLSCALE_A * 0.8f,
                                 BB_BRIDGE_CURR_FULLSCALE_A);
     CMPSS_setDACValueHigh(CMPSS5_BASE, thresh);
@@ -683,14 +791,18 @@ void CMPSS_Setup(void)
     CMPSS_configLatchOnPWMSYNC(CMPSS5_BASE, true, true);
     CMPSS_enableBlanking(CMPSS5_BASE, true);
     CMPSS_enableBlanking(CMPSS5_BASE, false);
+    CMPSS_clearFilterLatchHigh(CMPSS5_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS5_BASE);
 
     /* -----------------------------------------------------------------------
      * CMPSS-7: ADCB7 – Inverter Bridge V Phase OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS7_BASE);
+    CMPSS_configDAC(CMPSS7_BASE,
+        CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS7_BASE, 2U);
     CMPSS_configHighComparator(CMPSS7_BASE,
-        CMPSS_INSRC_DAC | CMPSS_INV_INVERTED);
+        CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
     thresh = CMPSS_OcThreshCnt(INV_BRIDGE_CURR_FULLSCALE_A * 0.9f,
                                 INV_BRIDGE_CURR_FULLSCALE_A);
     CMPSS_setDACValueHigh(CMPSS7_BASE, thresh);
@@ -710,6 +822,8 @@ void CMPSS_Setup(void)
     CMPSS_configLatchOnPWMSYNC(CMPSS7_BASE, true, true);
     CMPSS_enableBlanking(CMPSS7_BASE, true);
     CMPSS_enableBlanking(CMPSS7_BASE, false);
+    CMPSS_clearFilterLatchHigh(CMPSS7_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS7_BASE);
 
     /* -----------------------------------------------------------------------
      * CMPSS-8: ADCA8 – Rectifier Bridge R Phase OC (both halves, COMPA+COMPB)
@@ -722,10 +836,12 @@ void CMPSS_Setup(void)
      * which has no dedicated CMPSS instance either.
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS8_BASE);
+    CMPSS_configDAC(CMPSS8_BASE,
+        CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS8_BASE, 2U);
     /* COMPA: Rectifier R bridge positive-half OC */
     CMPSS_configHighComparator(CMPSS8_BASE,
-        CMPSS_INSRC_DAC | CMPSS_INV_INVERTED);
+        CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
     thresh = CMPSS_OcThreshCnt(RECT_BRIDGE_CURR_FULLSCALE_A * 0.9f,
                                 RECT_BRIDGE_CURR_FULLSCALE_A);
     CMPSS_setDACValueHigh(CMPSS8_BASE, thresh);
@@ -746,14 +862,18 @@ void CMPSS_Setup(void)
     CMPSS_configLatchOnPWMSYNC(CMPSS8_BASE, true, true);
     CMPSS_enableBlanking(CMPSS8_BASE, true);
     CMPSS_enableBlanking(CMPSS8_BASE, false);
+    CMPSS_clearFilterLatchHigh(CMPSS8_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS8_BASE);
 
     /* -----------------------------------------------------------------------
      * CMPSS-9: ADCA7 – Inverter Bridge U Phase OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS9_BASE);
+    CMPSS_configDAC(CMPSS9_BASE,
+        CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS9_BASE, 2U);
     CMPSS_configHighComparator(CMPSS9_BASE,
-        CMPSS_INSRC_DAC | CMPSS_INV_INVERTED);
+        CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
     thresh = CMPSS_OcThreshCnt(INV_BRIDGE_CURR_FULLSCALE_A * 0.9f,
                                 INV_BRIDGE_CURR_FULLSCALE_A);
     CMPSS_setDACValueHigh(CMPSS9_BASE, thresh);
@@ -773,14 +893,18 @@ void CMPSS_Setup(void)
     CMPSS_configLatchOnPWMSYNC(CMPSS9_BASE, true, true);
     CMPSS_enableBlanking(CMPSS9_BASE, true);
     CMPSS_enableBlanking(CMPSS9_BASE, false);
+    CMPSS_clearFilterLatchHigh(CMPSS9_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS9_BASE);
 
     /* -----------------------------------------------------------------------
      * CMPSS-10: ADCC8 – Rectifier Bridge B Phase OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS10_BASE);
+    CMPSS_configDAC(CMPSS10_BASE,
+        CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS10_BASE, 2U);
     CMPSS_configHighComparator(CMPSS10_BASE,
-        CMPSS_INSRC_DAC | CMPSS_INV_INVERTED);
+        CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
     thresh = CMPSS_OcThreshCnt(RECT_BRIDGE_CURR_FULLSCALE_A * 0.9f,
                                 RECT_BRIDGE_CURR_FULLSCALE_A);
     CMPSS_setDACValueHigh(CMPSS10_BASE, thresh);
@@ -800,14 +924,18 @@ void CMPSS_Setup(void)
     CMPSS_configLatchOnPWMSYNC(CMPSS10_BASE, true, true);
     CMPSS_enableBlanking(CMPSS10_BASE, true);
     CMPSS_enableBlanking(CMPSS10_BASE, false);
+    CMPSS_clearFilterLatchHigh(CMPSS10_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS10_BASE);
 
     /* -----------------------------------------------------------------------
      * CMPSS-11: ADCC7 – Inverter Bridge W Phase OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS11_BASE);
+    CMPSS_configDAC(CMPSS11_BASE,
+        CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS11_BASE, 2U);
     CMPSS_configHighComparator(CMPSS11_BASE,
-        CMPSS_INSRC_DAC | CMPSS_INV_INVERTED);
+        CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
     thresh = CMPSS_OcThreshCnt(INV_BRIDGE_CURR_FULLSCALE_A * 0.9f,
                                 INV_BRIDGE_CURR_FULLSCALE_A);
     CMPSS_setDACValueHigh(CMPSS11_BASE, thresh);
@@ -827,6 +955,8 @@ void CMPSS_Setup(void)
     CMPSS_configLatchOnPWMSYNC(CMPSS11_BASE, true, true);
     CMPSS_enableBlanking(CMPSS11_BASE, true);
     CMPSS_enableBlanking(CMPSS11_BASE, false);
+    CMPSS_clearFilterLatchHigh(CMPSS11_BASE);
+    CMPSS_clearFilterLatchLow(CMPSS11_BASE);
 }
 
 void ADC_UpdateShadowFromResults(void)
@@ -874,7 +1004,6 @@ void ADC_UpdateShadowFromResults(void)
         }
         else
         {
-            DAC_DiagWriteRaw(raw_v_u);
             g_adc_shadow.vbypass_r_V =
                 BipolarFromRaw(raw_v_u, ADC_SCALE_BYPASS_V_V, inv->bypass_v_r_off);
             g_adc_shadow.vbypass_y_V =
@@ -1004,5 +1133,4 @@ void ADC_AutoOffsetService(void)
     Cpu1ToCpu2Data.auto_offset_busy = 0U;
     Cpu1ToCpu2Data.auto_offset_error = 0U;
 }
-
 

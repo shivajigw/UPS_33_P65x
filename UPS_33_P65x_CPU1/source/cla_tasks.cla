@@ -1,10 +1,11 @@
+
 /*******************************************************************************
  * cla_tasks.cla
  * TMS320F28P650DK8  –  UPS_33_P65x  CPU1
  * CLA (Control Law Accelerator) tasks.
  *
  * CLA Task 1  (triggered by ADCA INT1, rate = 2×Fsw ≈ 16 kHz @ 8 kHz default)
- *   Step 1: Fast DC OV check (ADCA10 raw count vs threshold count)
+ *   Step 1: Fast DC OV check (EMA-filtered volts vs OVERVOLT_DC_FAST_V)
  *   Step 2: CPU1 heartbeat monitoring
  *   Step 3: CPU2 heartbeat monitoring
  *   Step 4: Update CLA execution counter
@@ -29,32 +30,19 @@
 /*============================================================================
  * CLA-LOCAL STATE  (in Cla1Data section → RAMLS0LS1LS2)
  *===========================================================================*/
-#pragma DATA_SECTION(cla_dc_ov_count,      "Cla1Data")
+#pragma DATA_SECTION(cla_dc_ov_filt_V,     "Cla1Data")
 #pragma DATA_SECTION(cla_cpu1_hb_prev,     "Cla1Data")
 #pragma DATA_SECTION(cla_cpu2_hb_prev,     "Cla1Data")
 #pragma DATA_SECTION(cla_cpu1_miss_count,  "Cla1Data")
 #pragma DATA_SECTION(cla_cpu2_miss_count,  "Cla1Data")
 #pragma DATA_SECTION(cla_task1_count,      "Cla1Data")
 
-uint16_t cla_dc_ov_count;
+float    cla_dc_ov_filt_V;
 uint16_t cla_cpu1_hb_prev;
 uint16_t cla_cpu2_hb_prev;
 uint16_t cla_cpu1_miss_count;
 uint16_t cla_cpu2_miss_count;
 uint32_t cla_task1_count;
-
-/*============================================================================
- * CLA CONSTANT: DC OV threshold in ADC counts (per-capacitor)
- * ADCA10 (positive rail) and ADCB10 (negative rail) share the same full-scale:
- *   DCBUS_POS_FULLSCALE_V = 1260 V → 4095 counts
- * Per-cap threshold = (OVERVOLT_DC_FAST_V / DCBUS_POS_FULLSCALE_V) × 4095
- * = (450 / 1260) × 4095 ≈ 1464 counts
- * Same constant used for both positive and negative rail checks.
- * Stored as CLA constant (in .const_cla section → RAMLS8_9_CLA).
- *===========================================================================*/
-#pragma DATA_SECTION(cla_dc_ov_thresh_cnt, ".const_cla")
-const uint16_t cla_dc_ov_thresh_cnt = (uint16_t)
-    ((OVERVOLT_DC_FAST_V / (float)DCBUS_POS_FULLSCALE_V) * (float)ADC_FULLSCALE_CNT);
 
 /* Heartbeat miss count threshold before declaring CPU loss                   */
 #pragma DATA_SECTION(cla_wdg_miss_thresh, ".const_cla")
@@ -63,46 +51,51 @@ const uint16_t cla_wdg_miss_thresh = (uint16_t)CLA_WDG_TIMEOUT_CYCLES;
 /*============================================================================
  * CLA Task 1  –  Fast DC OV + CPU watchdog  (rate = 2×Fsw)
  *
- * ADCA10 (DC Bus Positive, pin 62) raw count is read directly from the ADC
- * result register. No floating-point needed for fast OV compare.
+ * Fast DC OV: per-cap tripping uses ONE path driven by
+ * max(dc_pos_v, dc_neg_v), not two independent per-rail paths -- EMA-
+ * filter (alpha=0.9, i.e. filt = (filt - in)*0.9 + in -- ref's EMAVG_MACRO
+ * expansion, from UPS_Rect_P65x's filterAndCheckForBusOverVoltage()) the
+ * max of the two rails every tick, then trip on a single filtered sample
+ * over OVERVOLT_DC_FAST_V. No consecutive-cycle counter -- the EMA filter
+ * is the only noise defense on this path.
  *
  * Heartbeat scheme:
  *   CPU1 increments CpuToClaData.cpu1_heartbeat_count in ISR_CPUTIMER0 (1 ms).
  *   CPU2 increments CpuToClaData.cpu2_heartbeat_count via IPC (10 ms).
- *   CLA checks every OVERVOLT_DC_FAST_CYCLES ticks that both counters changed.
+ *   CLA checks every CLA_WDG_TIMEOUT_CYCLES ticks that both counters changed.
  *   If a counter stalls for CLA_WDG_TIMEOUT_CYCLES ticks → set wdg_trip_flag.
  *   At 2×Fsw = 16 kHz, CLA_WDG_TIMEOUT_CYCLES=200 → 12.5 ms timeout.
  *===========================================================================*/
 __interrupt void Cla1Task1(void)
 {
-    /* Capture CPUTIMER2 count at task start (counts down at 200 MHz)          */
-    uint32_t cla_t_start = HWREG(CPUTIMER2_BASE);  /* TIM reg offset = 0x0 */
+    /* Capture CPUTIMER1 count at task start (counts down at 200 MHz)          */
+    uint32_t cla_t_start = HWREG(CPUTIMER1_BASE);  /* TIM reg offset = 0x0 */
 
     /* -------------------------------------------------------------------
      * Step 1: Fast DC Bus Overvoltage Check – per capacitor (split sensing)
-     * Read both rail result registers directly (CLA has direct peripheral access).
+     * Read both rail result registers directly (CLA has direct peripheral
+     * access), convert to volts, take the max of the two rails, EMA-filter
+     * that single value, then compare once -- not two independent filtered
+     * paths OR'd, so a sustained overvoltage condition that alternates
+     * which rail is instantaneously higher still accumulates in one filter
+     * state instead of potentially unsettling either rail's own filter.
      *   ADCA10 (SOC10) = positive rail, ADCB10 (SOC10) = negative rail magnitude.
-     * Both use the same full-scale (1260 V → 4095 counts) and the same threshold.
-     * Trip if EITHER capacitor is over-voltage (catches imbalance as well as bulk OV).
+     * Both use the same full-scale (DCBUS_POS_FULLSCALE_V) and threshold.
      * ------------------------------------------------------------------ */
     uint16_t dc_raw_pos = HWREGH(ADCARESULT_BASE + ADC_O_RESULT10); /* ADCA10 pos */
     uint16_t dc_raw_neg = HWREGH(ADCBRESULT_BASE + ADC_O_RESULT10); /* ADCB10 neg */
 
     if(CpuToClaData.enable_dc_ov_check)
     {
-        if(dc_raw_pos >= cla_dc_ov_thresh_cnt || dc_raw_neg >= cla_dc_ov_thresh_cnt)
+        float dc_pos_v = (float)dc_raw_pos * ADC_SCALE_DCBUS_POS_V;
+        float dc_neg_v = (float)dc_raw_neg * ADC_SCALE_DCBUS_POS_V; /* same fullscale as positive rail */
+        float dc_max_v = (dc_pos_v > dc_neg_v) ? dc_pos_v : dc_neg_v;
+
+        cla_dc_ov_filt_V = (cla_dc_ov_filt_V - dc_max_v) * 0.9f + dc_max_v;
+
+        if(cla_dc_ov_filt_V > (float)OVERVOLT_DC_FAST_V)
         {
-            cla_dc_ov_count++;
-            if(cla_dc_ov_count >= (uint16_t)OVERVOLT_DC_FAST_CYCLES)
-            {
-                ClaToCpuData.dc_ov_fast_flag  = 1U;
-                ClaToCpuData.dc_ov_fast_count = cla_dc_ov_count;
-                cla_dc_ov_count = 0U;   /* Reset – CPU will clear flag      */
-            }
-        }
-        else
-        {
-            cla_dc_ov_count = 0U;       /* Both within limit – clear count  */
+            ClaToCpuData.dc_ov_fast_flag = 1U;
         }
     }
 
@@ -162,7 +155,7 @@ __interrupt void Cla1Task1(void)
     ClaToCpuData.cla_task1_count = cla_task1_count;
 
     /* Capture end time and write execution cycle count to CPU message RAM     */
-    ClaToCpuData.cla_exec_cycles = cla_t_start - HWREG(CPUTIMER2_BASE);  /* TIM reg offset = 0x0 */
+    ClaToCpuData.cla_exec_cycles = cla_t_start - HWREG(CPUTIMER1_BASE);  /* TIM reg offset = 0x0 */
 }
 
 /*============================================================================
@@ -171,7 +164,7 @@ __interrupt void Cla1Task1(void)
 __interrupt void Cla1Task8(void)
 {
     /* Initialise CLA-local state */
-    cla_dc_ov_count     = 0U;
+    cla_dc_ov_filt_V = 0.0f;
     cla_cpu1_hb_prev    = 0U;
     cla_cpu2_hb_prev    = 0U;
     cla_cpu1_miss_count = 0U;
@@ -180,7 +173,6 @@ __interrupt void Cla1Task8(void)
 
     /* Initialise CLA→CPU message RAM outputs */
     ClaToCpuData.dc_ov_fast_flag   = 0U;
-    ClaToCpuData.dc_ov_fast_count  = 0U;
     ClaToCpuData.cpu1_ok           = 1U;   /* Assume OK at startup           */
     ClaToCpuData.cpu2_ok           = 1U;
     ClaToCpuData.wdg_trip_flag     = 0U;

@@ -61,13 +61,32 @@ typedef enum
 
 static ProtState_t s_prot_state = PROT_IDLE;
 
-/* DC OV slow: per-capacitor counters (positive rail and negative rail).
- * Trip fires when either counter reaches the limit.                           */
-static uint16_t s_dc_ov_slow_pos_count = 0U;   /* Positive rail (vdc_pos_V)  */
-static uint16_t s_dc_ov_slow_neg_count = 0U;   /* Negative rail (vdc_neg_V)  */
+/* DC OV fast: EMA-filtered (alpha=0.9, fixed) max(vdc_pos_V, vdc_neg_V),
+ * compared every ISR_EPWM1 call -- see Prot_CheckDcOvFast() below.         */
+static float s_dc_ov_fast_filt_V = 0.0f;
+
+/* DC OV slow: ONE counter per set, driven by max(vdc_pos_V, vdc_neg_V) --
+ * not two independent per-rail counters. Using the max of the two rails
+ * every tick means a sustained overvoltage condition still accumulates
+ * continuously even if which rail is instantaneously higher alternates
+ * (e.g. due to ripple/imbalance); two separate per-rail counters could
+ * each keep resetting without either ever reaching the limit even though
+ * the bus was continuously over threshold. Two fully independent sets run
+ * every call: this one (inverter + buck-boost, shared) and the rectifier's
+ * own set below -- not a mutually-exclusive selection.                        */
+static uint16_t s_dc_ov_slow_count     = 0U;
 static uint16_t s_dc_ov_slow_limit     = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
+/* Rectifier's own slow DC OV set -- separate threshold (s_adv.rect_dc_ov_percap_V)
+ * and separate delay from the inverter+BB set above.                          */
+static uint16_t s_rect_dc_ov_slow_count = 0U;
+static uint16_t s_rect_dc_ov_slow_limit = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
 static uint16_t s_dc_uv_count          = 0U;
 static uint16_t s_dc_uv_limit          = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
+/* Inverter-only DC UV (Prot_CheckInverterDcUv(), below) -- separate
+ * recovery-side confirm counter and latch, since this is independent of
+ * the Prot_TripAll()/Prot_Reset() state machine. */
+static uint16_t s_dc_uv_ok_count       = 0U;
+static uint16_t s_inv_dcuv_latched     = 0U;
 
 /*============================================================================
  * ADVANCED PROTECTION PARAMETERS
@@ -173,11 +192,15 @@ void Prot_Init(void)
 {
     s_prot_state           = PROT_ARMED;
     g_cpu1_fault_flags     = 0UL;
-    s_dc_ov_slow_pos_count = 0U;
-    s_dc_ov_slow_neg_count = 0U;
+    s_dc_ov_slow_count     = 0U;
     s_dc_ov_slow_limit     = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
+    s_rect_dc_ov_slow_count = 0U;
+    s_rect_dc_ov_slow_limit = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
     s_dc_uv_count          = 0U;
     s_dc_uv_limit          = (uint16_t)OVERVOLT_DC_SLOW_CYCLES;
+    s_dc_uv_ok_count       = 0U;
+    s_inv_dcuv_latched     = 0U;
+    Cpu1ToCpu2Data.status_flags &= ~CPU1_STATUS_INV_DC_UV_TRIP;
 
     /* Load compile-time defaults into advanced params.
      * CPU2 will override these via Prot_UpdateAdvParams() after boot. */
@@ -262,6 +285,18 @@ void Prot_TripAll(uint32_t fault, uint32_t fault_ext)
     GPIO_writePin(BB_BLOCK, 1U);     /* BB Block     (pin85)  */
     GPIO_writePin(DCBAL_BLOCK, 1U);  /* DCBal Block  (pin79)  */
 
+    /* 2b. Output contactor (GPIO34) and bypass STSW (GPIO17/48) are CPU2-
+     * owned now (gpio_setup_cpu2.c) -- this core can no longer write them
+     * directly here. The equivalent uniform-open-on-any-fault guarantee
+     * added earlier this session now comes from the fault relay instead:
+     * fault below is latched into g_cpu1_fault_flags and relayed via
+     * Cpu1ToCpu2Data.fault_flags (step 4 below); Seq_Step()'s consolidated
+     * fault check (sequencer.c) drives the overall CPU2 sequencer to
+     * SEQ_FAULT on any nonzero cpu1 fault flags, and bypass_sequencer.c's
+     * own SEQ_FAULT guard then opens both. Total added latency is one
+     * CPU1 telemetry tick plus one CPU2 tick (~1-2 ms) -- negligible next
+     * to the contactors' own 30-40 ms physical operate time. */
+
     /* 3. Latch fault flags */
     g_cpu1_fault_flags     |= fault;
     g_cpu1_fault_flags_ext |= fault_ext;
@@ -312,8 +347,8 @@ void Prot_Reset(void)
 
     g_cpu1_fault_flags     = 0UL;
     g_cpu1_fault_flags_ext = 0UL;
-    s_dc_ov_slow_pos_count = 0U;
-    s_dc_ov_slow_neg_count = 0U;
+    s_dc_ov_slow_count     = 0U;
+    s_rect_dc_ov_slow_count = 0U;
     s_dc_uv_count          = 0U;
     g_cbc_trip_count       = 0U;
     s_inv_oc_soft_count    = 0U;
@@ -403,77 +438,185 @@ void Prot_CheckDsat(void)
 }
 
 /*============================================================================
+ * Prot_CheckDcOvFast()
+ * Called in ISR_EPWM1 every call (2×Fsw double-update or 1×Fsw single-
+ * update), same rate CLA Task1 previously ran this check at. Moved to
+ * plain CPU1 code per explicit instruction (CLA usage to be decided
+ * later) -- reuses the already-updated g_adc_shadow.vdc_pos_V/vdc_neg_V
+ * instead of reading ADCA10/ADCB10 raw registers directly, since CPU1 has
+ * that shadow and CLA did not. Per-cap tripping uses ONE path driven by
+ * max(vdc_pos_V, vdc_neg_V), not two independent per-rail paths: EMA-
+ * filter (alpha=0.9, fixed) the max of the two rails, then trip on a
+ * single filtered sample over OVERVOLT_DC_FAST_V (fixed threshold, fixed
+ * delay -- not Modbus-settable, unlike the slow check below). Runs
+ * unconditionally, not gated on s_prot_state (matching the original's
+ * always-on CpuToClaData.enable_dc_ov_check). Trips rectifier, inverter,
+ * AND buck-boost together via Prot_TripAll()'s unconditional scope.
+ *===========================================================================*/
+void Prot_CheckDcOvFast(void)
+{
+    float dc_max_v = (g_adc_shadow.vdc_pos_V > g_adc_shadow.vdc_neg_V) ?
+                      g_adc_shadow.vdc_pos_V : g_adc_shadow.vdc_neg_V;
+
+    s_dc_ov_fast_filt_V = (s_dc_ov_fast_filt_V - dc_max_v) * 0.9f + dc_max_v;
+
+    if(s_dc_ov_fast_filt_V > (float)OVERVOLT_DC_FAST_V)
+    {
+        Prot_TripAll(CPU1_FAULT_DC_OV_FAST, 0UL);
+    }
+}
+
+/*============================================================================
  * Prot_CheckDcOvSlow()
  * Called in ISR_EPWM1 every call (2×Fsw double-update or 1×Fsw single-
  * update -- see PWM_IsSingleUpdateMode()).
- * Per-capacitor slow DC OV (OVERVOLT_DC_SLOW_V = 425 V per cap,
- * OVERVOLT_DC_SLOW_CYCLES ticks at the default Fsw/double-update rate;
- * Modbus-set delays are converted at the live rate -- Prot_UpdateAdvParams()).
- * Checks vdc_pos_V and vdc_neg_V independently with separate counters.
- * Trips on either capacitor alone — detects bulk OV and rail imbalance.
- * Modbus-settable threshold and delay remain available via CPU2 command.
+ * Per-capacitor slow DC OV, TWO fully independent sets, both always
+ * evaluated (not a mutually-exclusive selection): inverter+buck-boost
+ * (shared threshold/delay, s_adv.dc_ov_percap_V / s_dc_ov_slow_limit) and
+ * rectifier's own (s_adv.rect_dc_ov_percap_V / s_rect_dc_ov_slow_limit).
+ * Both threshold and delay are Modbus-settable per set -- see
+ * Prot_UpdateAdvParams(). Each set uses ONE counter driven by
+ * max(vdc_pos_V, vdc_neg_V), not two independent per-rail counters --
+ * a sustained overvoltage condition must accumulate continuously even if
+ * which rail is instantaneously higher alternates (ripple/imbalance);
+ * separate per-rail counters could each keep resetting without either
+ * reaching the limit despite the bus being continuously over threshold.
+ *
+ * DC undervoltage moved out to Prot_CheckInverterDcUv() (below) -- unlike
+ * OV, UV trips only the inverter and self-recovers, not a Prot_TripAll().
  *===========================================================================*/
 void Prot_CheckDcOvSlow(void)
 {
-    float dc_ov_limit;
+    float dc_ov_max_V;
 
     g_rect.dc_bus_ok = (g_adc_shadow.vdc_total_V >= s_adv.dc_ok_total_V) ? 1U : 0U;
     if(s_prot_state != PROT_ARMED) { return; }
 
-    dc_ov_limit = g_rect.enabled ? s_adv.rect_dc_ov_percap_V : s_adv.dc_ov_percap_V;
+    dc_ov_max_V = (g_adc_shadow.vdc_pos_V > g_adc_shadow.vdc_neg_V) ?
+                  g_adc_shadow.vdc_pos_V : g_adc_shadow.vdc_neg_V;
 
-    /* --- Positive rail capacitor ----------------------------------------- */
-    if(g_adc_shadow.vdc_pos_V > dc_ov_limit)
+    /* --- Inverter + buck-boost (shared) set ------------------------------- */
+    if(dc_ov_max_V > s_adv.dc_ov_percap_V)
     {
-        s_dc_ov_slow_pos_count++;
-        if(s_dc_ov_slow_pos_count >= s_dc_ov_slow_limit)
+        s_dc_ov_slow_count++;
+        if(s_dc_ov_slow_count >= s_dc_ov_slow_limit)
         {
-            s_dc_ov_slow_pos_count = 0U;
+            s_dc_ov_slow_count = 0U;
             Prot_TripAll(CPU1_FAULT_DC_OV_SLOW, 0UL);
             return;
         }
     }
     else
     {
-        s_dc_ov_slow_pos_count = 0U;
+        s_dc_ov_slow_count = 0U;
     }
 
-    /* --- Negative rail capacitor (magnitude, read as positive value) ------ */
-    if(g_adc_shadow.vdc_neg_V > dc_ov_limit)
+    /* --- Rectifier's own set, independent threshold and delay ------------- */
+    if(dc_ov_max_V > s_adv.rect_dc_ov_percap_V)
     {
-        s_dc_ov_slow_neg_count++;
-        if(s_dc_ov_slow_neg_count >= s_dc_ov_slow_limit)
+        s_rect_dc_ov_slow_count++;
+        if(s_rect_dc_ov_slow_count >= s_rect_dc_ov_slow_limit)
         {
-            s_dc_ov_slow_neg_count = 0U;
+            s_rect_dc_ov_slow_count = 0U;
             Prot_TripAll(CPU1_FAULT_DC_OV_SLOW, 0UL);
             return;
         }
     }
     else
     {
-        s_dc_ov_slow_neg_count = 0U;
+        s_rect_dc_ov_slow_count = 0U;
+    }
+}
+
+/*============================================================================
+ * Prot_CheckInverterDcUv()
+ * Called in ISR_EPWM1, right after Prot_CheckDcOvSlow() (same rate).
+ *
+ * DC bus undervoltage trips only the inverter, and auto-recovers once the
+ * bus comes back up -- mirrors UPS_Inv_P65x's check_dc_bus()/
+ * check_inv_trip(), where FW1.Inv_DCUV is deliberately excluded from the
+ * sticky FW1.Inv_Fault latch. Rectifier/BB/DcBal are untouched throughout,
+ * so the rectifier keeps trying to recharge the bus.
+ *
+ * Deliberately NOT routed through g_cpu1_fault_flags/Prot_TripAll(): this
+ * session's sequencing restructure made CPU2's Seq_Step() treat *any*
+ * nonzero cpu1 fault_flags as a reason to drive the whole sequencer to
+ * SEQ_FAULT (-> cmd_emergency_stop -> Prot_TripAll(0,0) back on CPU1,
+ * tripping everything within ~1-2 ms) -- exactly the all-stages trip this
+ * function exists to avoid. Status-only via CPU1_STATUS_INV_DC_UV_TRIP,
+ * which Seq_Step() never looks at.
+ *===========================================================================*/
+static uint16_t Cpu2WantsInverterRunning(void)
+{
+    /* Mirrors the enable-group ApplyCpu2StageState() (main_cpu1.c) already
+     * uses for the same decision -- keep the two in sync if either changes. */
+    switch((Cpu2SeqState_t)Cpu2ToCpu1Data.seq_state)
+    {
+        case CPU2_SEQ_INV_STARTING:
+        case CPU2_SEQ_NORMAL:
+        case CPU2_SEQ_XFER_TO_INV:
+        case CPU2_SEQ_XFER_TO_BYP:
+        case CPU2_SEQ_BATT_LOW:
+        case CPU2_SEQ_BATT_MODE:
+            return 1U;
+        default:
+            return 0U;
+    }
+}
+
+void Prot_CheckInverterDcUv(void)
+{
+    /* test_mode==1: forced bench start -- suppress, same exclusion
+     * Prot_CheckOutputVoltage() already makes. */
+    if(g_inv.test_mode == 1U) { return; }
+
+    /* Ignore while the bus hasn't even charged yet (startup) */
+    if(g_adc_shadow.vdc_pos_V <= 25.0f && g_adc_shadow.vdc_neg_V <= 25.0f)
+    {
+        s_dc_uv_count    = 0U;
+        s_dc_uv_ok_count = 0U;
+        return;
     }
 
-    /* --- DC undervoltage – per capacitor, OR logic (ignore at startup) ---- */
-    if(g_adc_shadow.vdc_pos_V > 25.0f || g_adc_shadow.vdc_neg_V > 25.0f)
+    if(g_adc_shadow.vdc_pos_V < s_adv.dc_uv_percap_V ||
+       g_adc_shadow.vdc_neg_V < s_adv.dc_uv_percap_V)
     {
-        if(g_adc_shadow.vdc_pos_V < s_adv.dc_uv_percap_V ||
-           g_adc_shadow.vdc_neg_V < s_adv.dc_uv_percap_V)
+        s_dc_uv_ok_count = 0U;
+        if(++s_dc_uv_count >= s_dc_uv_limit)
         {
-            if(++s_dc_uv_count >= s_dc_uv_limit)
+            s_dc_uv_count = 0U;
+            if(!s_inv_dcuv_latched)
             {
-                s_dc_uv_count = 0U;
-                Prot_TripAll(CPU1_FAULT_DC_UV, 0UL);
+                s_inv_dcuv_latched = 1U;
+                Cpu1ToCpu2Data.status_flags |= CPU1_STATUS_INV_DC_UV_TRIP;
+                if(g_inv.enabled) { Inverter_Disable(&g_inv); }
+            }
+        }
+        return;
+    }
+    s_dc_uv_count = 0U;
+
+    if(s_inv_dcuv_latched)
+    {
+        float recover_V = s_adv.dc_uv_percap_V + DC_UV_RECOVERY_MARGIN_V;
+        if(g_adc_shadow.vdc_pos_V >= recover_V && g_adc_shadow.vdc_neg_V >= recover_V)
+        {
+            if(++s_dc_uv_ok_count >= s_dc_uv_limit)
+            {
+                s_dc_uv_ok_count    = 0U;
+                s_inv_dcuv_latched  = 0U;
+                Cpu1ToCpu2Data.status_flags &= ~CPU1_STATUS_INV_DC_UV_TRIP;
+                if(!g_inv.enabled && (s_prot_state == PROT_ARMED) &&
+                   Cpu2WantsInverterRunning())
+                {
+                    Inverter_Enable(&g_inv);
+                }
             }
         }
         else
         {
-            s_dc_uv_count = 0U;
+            s_dc_uv_ok_count = 0U;
         }
-    }
-    else
-    {
-        s_dc_uv_count = 0U;
     }
 }
 
@@ -711,6 +854,28 @@ void Prot_UpdateAdvParams(const volatile Cpu2ToCpu1_t *par)
     if(par->rect_rev_pwr_thresh_kW > 0.0f)  s_adv.rect_rev_pwr_thresh_kW = par->rect_rev_pwr_thresh_kW;
     if(par->rect_rev_pwr_trip_ms > 0U)      s_adv.rect_rev_pwr_trip_ms = par->rect_rev_pwr_trip_ms;
 
+    /* CMPSS hardware OC trip DAC thresholds -- matches ref's HAL_setupCMPSS(
+     * base, trip_limit, max_sense): the same user-settable peak-current-limit
+     * value already used as the software current-loop clamp (Rectifier_
+     * ApplyParams()/BuckBoost_ApplyParams()) also reprograms the hardware
+     * comparator trip point here, live, same as every other field above. */
+    if(par->rect_peak_curr_limit_A > 0.0f)
+    {
+        CMPSS_SetOcThreshold(CMPSS2_BASE,  par->rect_peak_curr_limit_A, RECT_BRIDGE_CURR_FULLSCALE_A);
+        CMPSS_SetOcThreshold(CMPSS8_BASE,  par->rect_peak_curr_limit_A, RECT_BRIDGE_CURR_FULLSCALE_A);
+        CMPSS_SetOcThreshold(CMPSS10_BASE, par->rect_peak_curr_limit_A, RECT_BRIDGE_CURR_FULLSCALE_A);
+    }
+    if(par->inv_peak_curr_limit_A > 0.0f)
+    {
+        CMPSS_SetOcThreshold(CMPSS7_BASE,  par->inv_peak_curr_limit_A, INV_BRIDGE_CURR_FULLSCALE_A);
+        CMPSS_SetOcThreshold(CMPSS9_BASE,  par->inv_peak_curr_limit_A, INV_BRIDGE_CURR_FULLSCALE_A);
+        CMPSS_SetOcThreshold(CMPSS11_BASE, par->inv_peak_curr_limit_A, INV_BRIDGE_CURR_FULLSCALE_A);
+    }
+    if(par->boost_peak_curr_limit_A > 0.0f)
+    {
+        CMPSS_SetOcThreshold(CMPSS5_BASE,  par->boost_peak_curr_limit_A, BB_BRIDGE_CURR_FULLSCALE_A);
+    }
+
     s_adv.dsat_inv_disable  = par->inv_dsat_disable;
     if(par->inv_dsat_level_V > 0.0f)        s_adv.dsat_inv_level_V = par->inv_dsat_level_V;
     if(par->inv_dsat_delay_ms > 0U)         s_adv.dsat_inv_delay_ms = par->inv_dsat_delay_ms;
@@ -739,9 +904,9 @@ void Prot_UpdateAdvParams(const volatile Cpu2ToCpu1_t *par)
         }
         if(par->rect_dc_ov_delay_ms)
         {
-            s_dc_ov_slow_limit = (uint16_t)(par->rect_dc_ov_delay_ms *
-                                  (isr_rate_hz / 1000U));
-            if(s_dc_ov_slow_limit == 0U) { s_dc_ov_slow_limit = 1U; }
+            s_rect_dc_ov_slow_limit = (uint16_t)(par->rect_dc_ov_delay_ms *
+                                       (isr_rate_hz / 1000U));
+            if(s_rect_dc_ov_slow_limit == 0U) { s_rect_dc_ov_slow_limit = 1U; }
         }
     }
 }

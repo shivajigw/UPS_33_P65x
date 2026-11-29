@@ -8,8 +8,8 @@
  * GPIO_setControllerCore() calls here (called after IPC handshake).
  *
  * CPU2 communication peripherals:
- *   SCIB (GPIO14/11, GPIO51): Modbus RTU RS-485
- *   SCIA (GPIO12/13, GPIO53): HMI RS-485
+ *   SCIB (GPIO14/11, GPIO51): HMI RS-485
+ *   SCIA (GPIO12/13, GPIO53): Modbus RTU RS-485
  *   SPIA (GPIO54/56/59, GPIO57, GPIO50): FRAM + RTC
  *   USB  (GPIO42/43): USB HMI
  *   CANA (GPIO58/71): CAN Display
@@ -94,6 +94,26 @@ void GPIO_Setup_CPU2(void)
     /* CAN FD Parallel: GPIO36(RX pin83), GPIO37(TX pin84) */
     GPIO_setControllerCore(36U,  GPIO_CORE_CPU2);
     GPIO_setControllerCore(37U,  GPIO_CORE_CPU2);
+
+    /* Rectifier input contactors: GPIO85 (soft-start, RECT_SS_CON_GPIO),
+     * GPIO86 (main, RECT_MAIN_CON_GPIO). CPU1 has already set direction/
+     * mux (gpio_setup.c); the ported rectifier precharge sequencer
+     * (rect_sequencer.c) now owns and drives these directly, matching the
+     * same ownership-transfer pattern as the communication GPIOs above. */
+    GPIO_setControllerCore(85U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(86U,  GPIO_CORE_CPU2);
+
+    /* Output contactor (GPIO34, OUTPUT_CON_GPIO) and bypass STSW (GPIO17/48,
+     * BYP_STSW_GPIO1/2). CPU1 has already set direction/mux (gpio_setup.c);
+     * the ported bypass transfer/retransfer sequencer (bypass_sequencer.c)
+     * now owns and drives these directly. The wired-AND bus-confirmation
+     * feedback pins (GPIO16/33) are read-only inputs and deliberately NOT
+     * transferred -- they stay CPU1-configured; bypass_sequencer.c reads
+     * them directly (GPIO input reads are not core-gated on this device,
+     * only writes/mux config are). */
+    GPIO_setControllerCore(34U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(17U,  GPIO_CORE_CPU2);
+    GPIO_setControllerCore(48U,  GPIO_CORE_CPU2);
 
     /* =========================================================================
      * CPU2 peripheral mux configuration (mirrors CPU1 gpio_setup.c values)

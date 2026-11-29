@@ -24,7 +24,7 @@
  *      p->Ts is updated from EPWM8 period register each call, doubled in
  *        single-update mode to track the ISR's real (halved) call rate.
  *
- *  CPU ISR_CPUTIMER0  (1 ms)
+ *  CPU ISR_CPUTIMER2  (1 ms)
  *      Steps: DSAT poll →
  *             temperature MUX scan → fan speed update → IPC publish to CPU2 →
  *             CPU2 command receive → heartbeat counter increment.
@@ -47,24 +47,12 @@
 extern uint16_t RamfuncsLoadStart;
 extern uint16_t RamfuncsLoadSize;
 extern uint16_t RamfuncsRunStart;
-extern uint16_t Cla1ProgLoadStart;
-extern uint16_t Cla1ProgLoadSize;
-extern uint16_t Cla1ProgRunStart;
-extern uint16_t Cla1ConstLoadStart;
-extern uint16_t Cla1ConstLoadSize;
-extern uint16_t Cla1ConstRunStart;
-
-/*============================================================================
- * CLA TASK ENTRY POINTS  (defined in cla_tasks.cla)
- *===========================================================================*/
-extern void Cla1Task1(void);
-extern void Cla1Task8(void);
 
 /*============================================================================
  * ISR RAMFUNC PRAGMAS  (hot-path code runs from RAMD0)
  * Only ISR_EPWM1 needs RAM execution – it fires at 2×Fsw (16kHz) and every
  * microsecond of latency matters for the control loop.
- * ISR_CPUTIMER0 runs at 1ms; flash execution is adequate and avoids the ITRAP
+ * ISR_CPUTIMER2 runs at 1ms; flash execution is adequate and avoids the ITRAP
  * caused by RAMD0 being zeroed at the second .TI.ramfunc occupant's address.
  *===========================================================================*/
 #pragma CODE_SECTION(ISR_EPWM1,      ".TI.ramfunc")
@@ -72,6 +60,13 @@ extern void Cla1Task8(void);
 /*============================================================================
  * MESSAGE-RAM STRUCTURES  (shared with CLA / CPU2)
  *===========================================================================*/
+/* CLA is unused for now (see Prot_CheckDcOvFast(), protection_cpu1.c), but
+ * cla_tasks.cla still compiles as part of the project and its Cla1Task1/
+ * Cla1Task8 reference these two by name -- storage must stay defined for
+ * the link to succeed, even though nothing on the active CPU1 code path
+ * reads or writes them anymore. Neither task actually runs (CLA_Init()'s
+ * trigger/enable calls are removed), so this is inert, zero-initialised
+ * storage only. */
 #pragma DATA_SECTION(CpuToClaData,      "CpuToClaMsg")
 volatile CpuToCla_t  CpuToClaData;
 
@@ -105,14 +100,10 @@ BuckBoostCtrl_t  g_bb;
 #pragma DATA_SECTION(g_dcbal,  ".dcbal_ctrl")
 DcBalancerCtrl_t g_dcbal;
 
-#pragma DATA_SECTION(g_stsw,   ".prot_data")
-StaticSwitchCtrl_t g_stsw;
+/* g_stsw (StaticSwitchCtrl_t) moved to CPU2 -- see bypass_sequencer.c. */
 
 #pragma DATA_SECTION(g_fan,    ".fan_data")
 FanCtrl_t g_fan;
-
-#pragma DATA_SECTION(g_rectseq, ".rect_ctrl")
-RectSeqCtrl_t g_rectseq;
 
 /*============================================================================
  * SHARED FAULT / PROTECTION GLOBALS
@@ -122,6 +113,11 @@ volatile uint32_t g_cpu1_fault_flags_ext = 0UL;
 volatile uint16_t g_cbc_trip_count     = 0U;
 volatile uint16_t g_dc_ov_slow_count   = 0U;
 
+/* IPC telemetry diagnostics for CCS live watch. */
+volatile uint32_t g_cpu1_telemetry_request_count = 0UL;
+volatile uint32_t g_cpu1_telemetry_busy_count    = 0UL;
+volatile uint16_t g_cpu1_telemetry_flag_busy     = 0U;
+
 #pragma DATA_SECTION(g_cpu1_fault_pievect, ".prot_data")
 #pragma DATA_SECTION(g_cpu1_fault_vectid,  ".prot_data")
 volatile uint16_t g_cpu1_fault_pievect = 0U;
@@ -130,6 +126,11 @@ volatile uint16_t g_cpu1_fault_vectid  = 0U;
 /* Set CPU1_MONITOR_TEST_BITS_ENABLE to 1 only for UPS Monitor display checks.
  * The fixed patterns are published to CPU2 Modbus without forcing a real trip. */
 #define CPU1_MONITOR_TEST_BITS_ENABLE   0U
+
+/* TEMPORARY BENCH PROFILING ONLY.
+ * Force the expensive normal-control paths to execute inside the GPIO84
+ * timing pulse without enabling any power-stage output. */
+#define CPU1_ISR_WORST_CASE_PROFILE_ENABLE  0U
 #define CPU1_MONITOR_TEST_STATUS_FLAGS  (CPU1_STATUS_INV_RUNNING | \
                                          CPU1_STATUS_RECT_RUNNING | \
                                          CPU1_STATUS_BB_RUNNING | \
@@ -454,394 +455,48 @@ void Device_initGPIO(void)
     /* GPIO_Setup() performs the project-specific mux and pad configuration. */
 }
 
-typedef enum
-{
-    CPU2_SEQ_INIT          = 0U,
-    CPU2_SEQ_IDLE          = 1U,
-    CPU2_SEQ_RECT_STARTING = 2U,
-    CPU2_SEQ_DC_BUS_OK     = 3U,
-    CPU2_SEQ_INV_STARTING  = 4U,
-    CPU2_SEQ_NORMAL        = 5U,
-    CPU2_SEQ_BATT_MODE     = 6U,
-    CPU2_SEQ_BYPASS        = 7U,
-    CPU2_SEQ_XFER_TO_INV   = 8U,
-    CPU2_SEQ_XFER_TO_BYP   = 9U,
-    CPU2_SEQ_BATT_LOW      = 10U,
-    CPU2_SEQ_SHUTDOWN      = 11U,
-    CPU2_SEQ_FAULT         = 12U
-} Cpu2SeqState_t;
+/* Cpu2SeqState_t moved to ups_control.h -- shared with protection_cpu1.c's
+ * Prot_CheckInverterDcUv(). */
 
 static uint16_t s_cpu1_to_cpu2_hb_divider = 0U;
 static uint16_t s_cpu2_hb_miss_ms         = 0U;
 
-static uint16_t BypassStswIsOn(void)
-{
-    return (GPIO_readPin(16U) != 0U) ? 1U : 0U;
-}
+/* CPU2-dead fallback (user-confirmed requirement): once CPU2 is declared
+ * unreachable (below), reclaim the contactor/STSW GPIOs it owns and force
+ * them open, exactly once, so CPU1 can always get the contactors open even
+ * if CPU2 is the thing that failed. Latched so the reclaim (and the write
+ * storm it would otherwise cause every tick alongside the repeating
+ * Prot_TripAll() call below) only happens once per CPU2-comms-loss event;
+ * cleared when CPU2 comms recover (s_cpu2_hb_miss_ms reset to 0 below). */
+static uint16_t s_cpu2_dead_contactors_reclaimed = 0U;
 
-static uint16_t OutputContactorIsOn(void)
-{
-    return (GPIO_readPin(33U) != 0U) ? 1U : 0U;
-}
-
-static void SetBypassStsw(uint16_t on)
-{
-    GPIO_writePin(17U, on ? 1U : 0U);
-    GPIO_writePin(48U, on ? 1U : 0U);
-    g_stsw.bypass_cmd = on ? 1U : 0U;
-    g_stsw.gpio_cmd   = on ? 1U : 0U;
-    g_stsw.state      = on ? STSW_STATE_CLOSED : STSW_STATE_OPEN;
-}
-
-static void SetOutputContactor(uint16_t on)
-{
-    GPIO_writePin(34U, on ? 1U : 0U);
-    g_stsw.output_cmd = on ? 1U : 0U;
-}
-
-static float AbsF32(float x)
-{
-    return (x < 0.0f) ? -x : x;
-}
-
-static float Max3F32(float a, float b, float c)
-{
-    return (a > b) ? ((a > c) ? a : c) : ((b > c) ? b : c);
-}
-
-static void BypassTransferStep(void)
-{
-    /* test_mode==3: grid-tied power export -- there's no "load" to protect
-     * via bypass fallback while exporting, so skip transfer/retransfer
-     * logic entirely (ref UPS_Inv_P65x's `if(TEST_MODE != 3)
-     * check_bypass_transfer_retransfer();`). */
-    if(g_inv.test_mode == 3U) { return; }
-
-    uint16_t bypass_healthy;
-    uint16_t inverter_running;
-    uint16_t transfer_request;
-    uint16_t release_request;
-    uint16_t output_ok;
-    float du;
-    float dv;
-    float dw;
-    float max_diff;
-    float track_step_V = 0.5f;
-    float track_limit_V = 0.10f * g_inv.vout_ref_amp_V;
-
-    /* A5: use IIR-filtered per-phase voltage differences from Inverter_BypassSyncStep
-     * (α=0.98, ~25 ms TC) rather than raw decaying-peak deltas.                */
-    du = g_inv.sync_filt_diff_u_V;
-    dv = g_inv.sync_filt_diff_v_V;
-    dw = g_inv.sync_filt_diff_w_V;
-    max_diff = Max3F32(du, dv, dw);
-
-    g_stsw.sync_error_V   = max_diff;
-    g_stsw.sync_error_rad = g_inv.sync_error_rad;
-
-    bypass_healthy = ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_BYP_ON) != 0UL) &&
-                     ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_BYP_UV) == 0UL) &&
-                     ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_BYP_OV) == 0UL) &&
-                     ((g_cpu1_fault_flags & CPU1_FAULT_STSW_OT) == 0UL) &&
-                     ((g_cpu1_fault_flags & CPU1_FAULT_EPO) == 0UL);
-
-    output_ok = ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_OUT_UV) == 0UL) &&
-                ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_OUT_OV) == 0UL);
-
-    inverter_running = g_inv.enabled && output_ok &&
-                       ((g_cpu1_fault_flags & (CPU1_FAULT_INV_OC |
-                                               CPU1_FAULT_INV_OL |
-                                               CPU1_FAULT_INV_OT)) == 0UL);
-
-    transfer_request = inverter_running && bypass_healthy &&
-                       (((Cpu2SeqState_t)Cpu2ToCpu1Data.seq_state == CPU2_SEQ_XFER_TO_BYP) ||
-                        ((Cpu2SeqState_t)Cpu2ToCpu1Data.seq_state == CPU2_SEQ_BYPASS) ||
-                        (Cpu2ToCpu1Data.cmd_close_stsw != 0U) ||
-                        ((Cpu1ToCpu2Data.status_flags & CPU1_STATUS_INV_OL_ALARM) != 0UL));
-
-    release_request = (((Cpu2SeqState_t)Cpu2ToCpu1Data.seq_state == CPU2_SEQ_XFER_TO_INV) ||
-                       ((Cpu2SeqState_t)Cpu2ToCpu1Data.seq_state == CPU2_SEQ_NORMAL) ||
-                       (Cpu2ToCpu1Data.cmd_open_stsw != 0U));
-
-    if((g_cpu1_fault_flags & (CPU1_FAULT_INV_OC | CPU1_FAULT_INV_OL | CPU1_FAULT_INV_OT)) != 0UL)
-    {
-        g_stsw.bypass_state = BYPASS_STATE_IDLE;
-        g_stsw.hold_reason = BYPASS_HOLD_NONE;
-        g_stsw.bypass_held = 0U;
-        g_stsw.track_enable = 0U;
-        g_stsw.transfer_count_ms = 0U;
-        g_stsw.retransfer_count_ms = 0U;
-        g_stsw.overlap_ms = 0U;
-        g_stsw.wait_bus_count_ms = 0U;
-        g_inv.bypass_vtrack_V = 0.0f;
-        g_inv.bypass_sync_req = 0U;
-        if(bypass_healthy)
-        {
-            SetBypassStsw(1U);
-            SetOutputContactor(0U);
-        }
-        else
-        {
-            SetBypassStsw(0U);
-        }
-        return;
-    }
-
-    if(!bypass_healthy)
-    {
-        g_stsw.bypass_state = BYPASS_STATE_IDLE;
-        g_stsw.hold_reason = BYPASS_HOLD_NONE;
-        g_stsw.bypass_held = 0U;
-        g_stsw.track_enable = 0U;
-        g_stsw.transfer_count_ms = 0U;
-        g_stsw.retransfer_count_ms = 0U;
-        g_stsw.overlap_ms = 0U;
-        g_stsw.wait_bus_count_ms = 0U;
-        g_inv.bypass_vtrack_V = 0.0f;
-        g_inv.bypass_sync_req = 0U;
-        SetBypassStsw(0U);
-        return;
-    }
-
-    if(g_stsw.track_enable)
-    {
-        float signed_diff = ((g_inv.vout_peak_u_V - g_inv.vbyp_peak_r_V) +
-                             (g_inv.vout_peak_v_V - g_inv.vbyp_peak_y_V) +
-                             (g_inv.vout_peak_w_V - g_inv.vbyp_peak_b_V)) / 3.0f;
-        if(signed_diff < 0.0f)
-        {
-            g_inv.bypass_vtrack_V += track_step_V;
-        }
-        else
-        {
-            g_inv.bypass_vtrack_V -= track_step_V;
-        }
-        if(g_inv.bypass_vtrack_V > track_limit_V)  { g_inv.bypass_vtrack_V = track_limit_V; }
-        if(g_inv.bypass_vtrack_V < -track_limit_V) { g_inv.bypass_vtrack_V = -track_limit_V; }
-    }
-    else
-    {
-        if(g_inv.bypass_vtrack_V > track_step_V)         { g_inv.bypass_vtrack_V -= track_step_V; }
-        else if(g_inv.bypass_vtrack_V < -track_step_V)   { g_inv.bypass_vtrack_V += track_step_V; }
-        else                                             { g_inv.bypass_vtrack_V = 0.0f; }
-    }
-
-    if(g_inv.bypass_synced && (max_diff <= g_inv.retransfer_v_diff_V))
-    {
-        if(g_stsw.transfer_count_ms < 0xFFFFU)   { g_stsw.transfer_count_ms++; }
-        if(g_stsw.retransfer_count_ms < 0xFFFFU) { g_stsw.retransfer_count_ms++; }
-    }
-    else
-    {
-        g_stsw.transfer_count_ms = 0U;
-        g_stsw.retransfer_count_ms = 0U;
-    }
-
-    switch(g_stsw.bypass_state)
-    {
-        case BYPASS_STATE_IDLE:
-            g_stsw.track_enable = 0U;
-            g_stsw.overlap_ms = 0U;
-            if(transfer_request)
-            {
-                g_stsw.bypass_state = BYPASS_STATE_TRANSFER_TRACK;
-                g_stsw.transfer_count_ms = 0U;
-                Inverter_RequestBypassSync(&g_inv);
-            }
-            else if(BypassStswIsOn() && inverter_running && release_request &&
-                    !g_inv.bypass_phase_reversed)
-            {
-                g_stsw.bypass_state = BYPASS_STATE_RETRANSFER_TRACK;
-                g_stsw.retransfer_count_ms = 0U;
-                Inverter_RequestBypassSync(&g_inv);
-            }
-            else if(!BypassStswIsOn() && inverter_running && !OutputContactorIsOn())
-            {
-                SetOutputContactor(1U);
-            }
-            break;
-
-        case BYPASS_STATE_TRANSFER_TRACK:
-            g_stsw.track_enable = 1U;
-            g_inv.bypass_sync_req = 1U;
-            if(!transfer_request)
-            {
-                g_stsw.track_enable = 0U;
-                g_stsw.bypass_state = BYPASS_STATE_IDLE;
-                break;
-            }
-            if(g_inv.bypass_synced && (max_diff <= g_inv.retransfer_v_diff_V) &&
-               (g_stsw.transfer_count_ms >= g_inv.transfer_delay_ms))
-            {
-                /* A7: command bypass STSW then wait for wired-AND bus to confirm
-                 * all parallel units are ready before opening output contactor. */
-                SetBypassStsw(1U);
-                g_stsw.track_enable = 0U;
-                g_stsw.wait_bus_count_ms = 0U;
-                g_stsw.bypass_state = BYPASS_STATE_TRANSFER_WAIT_BUS;
-            }
-            break;
-
-        case BYPASS_STATE_TRANSFER_WAIT_BUS:
-            /* A6/A7: bypass STSW drive is already asserted.  Wait for wired-AND
-             * bus feedback (GPIO16 = BYP_STSW_BUS_STATUS) to go high, confirming
-             * all parallel modules have closed their bypass switches.
-             * Timeout after 200 ms to handle single-unit or bus-fail scenarios. */
-            g_inv.bypass_sync_req = 1U;
-            if(!transfer_request)
-            {
-                SetBypassStsw(0U);
-                g_stsw.bypass_state = BYPASS_STATE_IDLE;
-                break;
-            }
-            g_stsw.wait_bus_count_ms++;
-            if(BypassStswIsOn() || (g_stsw.wait_bus_count_ms >= 200U))
-            {
-                SetOutputContactor(0U);
-                g_stsw.overlap_ms   = 0U;
-                g_stsw.transfer_ok  = 1U;
-                g_stsw.hold_reason  = (Cpu2ToCpu1Data.cmd_close_stsw != 0U) ?
-                                       BYPASS_HOLD_FORCE : BYPASS_HOLD_OVERLOAD;
-                g_stsw.bypass_held  = (g_stsw.hold_reason == BYPASS_HOLD_FORCE) ? 1U : 0U;
-                g_stsw.bypass_state = BYPASS_STATE_HELD;
-            }
-            break;
-
-        case BYPASS_STATE_HELD:
-            g_stsw.track_enable = 0U;
-            SetBypassStsw(1U);
-            SetOutputContactor(0U);
-            if(g_stsw.hold_reason == BYPASS_HOLD_FORCE)
-            {
-                if(release_request && !g_inv.bypass_phase_reversed)
-                {
-                    g_stsw.bypass_held = 0U;
-                    g_stsw.hold_reason = BYPASS_HOLD_NONE;
-                    g_stsw.bypass_state = BYPASS_STATE_RETRANSFER_TRACK;
-                    g_stsw.retransfer_count_ms = 0U;
-                    Inverter_RequestBypassSync(&g_inv);
-                }
-            }
-            else if((!transfer_request || release_request) &&
-                    !g_inv.bypass_phase_reversed)
-            {
-                g_stsw.hold_reason = BYPASS_HOLD_NONE;
-                g_stsw.bypass_state = BYPASS_STATE_RETRANSFER_TRACK;
-                g_stsw.retransfer_count_ms = 0U;
-                Inverter_RequestBypassSync(&g_inv);
-            }
-            break;
-
-        case BYPASS_STATE_RETRANSFER_TRACK:
-            if(transfer_request)
-            {
-                g_stsw.bypass_state = BYPASS_STATE_TRANSFER_TRACK;
-                g_stsw.transfer_count_ms = 0U;
-                Inverter_RequestBypassSync(&g_inv);
-                break;
-            }
-            if(g_inv.bypass_phase_reversed)
-            {
-                /* Bypass phase sequence reversed mid-track -- abort the
-                 * retransfer and go back to HELD rather than closing the
-                 * output contactor onto a phase-reversed source.           */
-                g_stsw.track_enable = 0U;
-                SetOutputContactor(0U);
-                g_stsw.bypass_state = BYPASS_STATE_HELD;
-                break;
-            }
-            if(!inverter_running)
-            {
-                g_stsw.track_enable = 0U;
-                break;
-            }
-            if(!BypassStswIsOn())
-            {
-                g_stsw.track_enable = 0U;
-                g_stsw.bypass_state = BYPASS_STATE_IDLE;
-                break;
-            }
-            g_stsw.track_enable = 1U;
-            g_inv.bypass_sync_req = 1U;
-            if(g_inv.bypass_synced && (max_diff <= g_inv.retransfer_v_diff_V) &&
-               (g_stsw.retransfer_count_ms >= g_inv.transfer_delay_ms))
-            {
-                /* A7: command output contactor then wait for wired-AND bus to confirm
-                 * all parallel modules are ready before opening bypass STSW.    */
-                SetOutputContactor(1U);
-                g_stsw.overlap_ms = 0U;
-                g_stsw.wait_bus_count_ms = 0U;
-                g_stsw.bypass_state = BYPASS_STATE_RETRANSFER_WAIT_BUS;
-            }
-            break;
-
-        case BYPASS_STATE_RETRANSFER_WAIT_BUS:
-            /* A6/A7: output contactor drive is already asserted.  Wait for
-             * wired-AND bus feedback (GPIO33 = OP_STSW_BUS_STATUS) confirming
-             * all parallel modules have closed their output contactors.
-             * Timeout after 200 ms for single-unit or bus-fail scenarios.      */
-            if(transfer_request)
-            {
-                g_stsw.bypass_state = BYPASS_STATE_TRANSFER_TRACK;
-                g_stsw.transfer_count_ms = 0U;
-                Inverter_RequestBypassSync(&g_inv);
-                break;
-            }
-            SetOutputContactor(1U);
-            g_stsw.wait_bus_count_ms++;
-            if(OutputContactorIsOn() || (g_stsw.wait_bus_count_ms >= 200U))
-            {
-                g_stsw.bypass_state = BYPASS_STATE_RETRANSFER_OVERLAP;
-            }
-            break;
-
-        case BYPASS_STATE_RETRANSFER_OVERLAP:
-            if(transfer_request)
-            {
-                g_stsw.bypass_state = BYPASS_STATE_TRANSFER_TRACK;
-                g_stsw.transfer_count_ms = 0U;
-                Inverter_RequestBypassSync(&g_inv);
-                break;
-            }
-            g_stsw.track_enable = 1U;
-            g_inv.bypass_sync_req = 1U;
-            SetOutputContactor(1U);
-            if(++g_stsw.overlap_ms >= g_inv.retransfer_ovlp_ms)
-            {
-                SetBypassStsw(0U);
-                g_stsw.overlap_ms = 0U;
-                g_stsw.track_enable = 0U;
-                g_stsw.bypass_state = BYPASS_STATE_IDLE;
-                g_stsw.transfer_ok = 1U;
-            }
-            break;
-
-        default:
-            g_stsw.bypass_state = BYPASS_STATE_IDLE;
-            g_stsw.hold_reason = BYPASS_HOLD_NONE;
-            g_stsw.bypass_held = 0U;
-            g_stsw.track_enable = 0U;
-            g_stsw.transfer_count_ms = 0U;
-            g_stsw.retransfer_count_ms = 0U;
-            g_stsw.overlap_ms = 0U;
-            g_stsw.wait_bus_count_ms = 0U;
-            break;
-    }
-}
+/* BypassStswIsOn()/OutputContactorIsOn()/SetBypassStsw()/SetOutputContactor()/
+ * BypassTransferStep() moved to CPU2 (bypass_sequencer.c) -- GPIO34/17/48 are
+ * CPU2-owned now (gpio_setup_cpu2.c). GPIO16/33 (wired-AND bus-confirmation
+ * feedback) stay CPU1-configured; bypass_sequencer.c reads them directly
+ * (GPIO input reads are not core-gated, only writes/mux config are). The one
+ * piece that stays here: the per-ISR-tick voltage-tracking ramp -- see
+ * Inverter_BypassTrackStep() (inverter_ctrl.c), called from ISR_CPUTIMER0
+ * below, gated by Cpu2ToCpu1Data.track_enable (CPU2-driven level). */
 
 static uint32_t BuildCpu1StatusFlags(void)
 {
     /* Preserve extended status bits (11–19) written by Prot_Check* functions,
-     * and bit 23 (D6: DC earth fault) managed by Prot_CheckDcEarth().
+     * bit 23 (D6: DC earth fault) managed by Prot_CheckDcEarth(), and bit 24
+     * (inverter-only DC UV trip) managed by Prot_CheckInverterDcUv().
      * Bits 0–10 and bit 22 (D3: grid phase reversal) are rebuilt from live state. */
-    uint32_t status = Cpu1ToCpu2Data.status_flags & 0x008FF800UL;
+    uint32_t status = Cpu1ToCpu2Data.status_flags & 0x018FF800UL;
     if(g_inv.enabled)         { status |= CPU1_STATUS_INV_RUNNING; }
     if(g_rect.enabled)        { status |= CPU1_STATUS_RECT_RUNNING; }
     if(g_bb.enabled)          { status |= CPU1_STATUS_BB_RUNNING; }
     if(g_dcbal.enabled)       { status |= CPU1_STATUS_DCBAL_RUNNING; }
     {
         uint16_t slow_input_stsw = GPIO_readPin(90U);
-        uint16_t bypass_stsw = BypassStswIsOn();
+        /* GPIO16 = bypass STSW wired-AND bus status. Read-only feedback,
+         * not core-gated -- still readable directly here even though
+         * GPIO17/48 (the STSW drive pins themselves) are CPU2-owned now
+         * (see bypass_sequencer.c, which reads this same pin). */
+        uint16_t bypass_stsw = (GPIO_readPin(16U) != 0U) ? 1U : 0U;
         if(slow_input_stsw || bypass_stsw) { status |= CPU1_STATUS_STSW_CLOSED; }
     }
     if(g_inv.bypass_synced)   { status |= CPU1_STATUS_BYPASS_SYNC; }
@@ -908,6 +563,12 @@ static void PublishCpu1Telemetry(void)
     Cpu1ToCpu2Data.grid_angle_rad   = g_rect.spll_angle;
     Cpu1ToCpu2Data.grid_freq_nom_hz = g_rect.grid_freq_nom_hz;
     Cpu1ToCpu2Data.bb_duty          = g_bb.duty;
+    Cpu1ToCpu2Data.rect_input_ok    = g_rect.input_ok;
+    Cpu1ToCpu2Data.rect_sync_ok     = g_rect.sync_ok;
+    Cpu1ToCpu2Data.sync_filt_diff_u_V    = g_inv.sync_filt_diff_u_V;
+    Cpu1ToCpu2Data.sync_filt_diff_v_V    = g_inv.sync_filt_diff_v_V;
+    Cpu1ToCpu2Data.sync_filt_diff_w_V    = g_inv.sync_filt_diff_w_V;
+    Cpu1ToCpu2Data.bypass_phase_reversed = g_inv.bypass_phase_reversed;
 #if CPU1_MONITOR_TEST_BITS_ENABLE
     Cpu1ToCpu2Data.status_flags     = CPU1_MONITOR_TEST_STATUS_FLAGS;
     Cpu1ToCpu2Data.fault_flags      = CPU1_MONITOR_TEST_FAULT_FLAGS;
@@ -939,22 +600,23 @@ static void PublishCpu1Telemetry(void)
     Cpu1ToCpu2Data.tx_count++;
 }
 
-static void PublishCpu1TelemetryAtEpwmRate(void)
+static void PublishCpu1TelemetryEachIsr(void)
 {
-    static uint32_t s_telemetry_phase = 0UL;
-    /* Decimate the live ISR_EPWM1 rate (PWM_GetIsrRateHz() -- 2×Fsw double-
-     * update or 1×Fsw single-update) to an average 10 kHz telemetry
-     * publish rate for CPU2 metering. */
-    uint32_t source_rate_hz = PWM_GetIsrRateHz();
-    if(source_rate_hz == 0UL) { return; }
-
-    s_telemetry_phase += 10000UL;
-    if(s_telemetry_phase >= source_rate_hz)
+    /* Publish and trigger CPU2 once per CPU1 EPWM ISR.  CPU2 acknowledges
+     * this flag after copying the snapshot, so its IPC ISR follows the live
+     * CPU1 ISR cadence (2×Fsw double-update or 1×Fsw single-update). */
+    g_cpu1_telemetry_flag_busy =
+        IPC_isFlagBusyLtoR(IPC_CPU1_L_CPU2_R_BASE,
+                           IPC_FLAG_CPU1_TELEMETRY) ? 1U : 0U;
+    if(g_cpu1_telemetry_flag_busy != 0U)
     {
-        s_telemetry_phase -= source_rate_hz;
-        PublishCpu1Telemetry();
-        IPC_setFlagLtoR(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU1_TELEMETRY);
+        g_cpu1_telemetry_busy_count++;
+        return;
     }
+
+    PublishCpu1Telemetry();
+    g_cpu1_telemetry_request_count++;
+    IPC_setFlagLtoR(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU1_TELEMETRY);
 }
 
 static void ApplyCpu2StageState(uint16_t seq_state)
@@ -963,7 +625,11 @@ static void ApplyCpu2StageState(uint16_t seq_state)
     {
         case CPU2_SEQ_RECT_STARTING:
         case CPU2_SEQ_DC_BUS_OK:
-            g_rectseq.enable_req = 1U;   /* Sequencer manages contactor + PWM */
+            /* Rectifier precharge sequencing is entirely CPU2-side now
+             * (rect_sequencer.c there) -- it reacts to its own *state
+             * transitions directly (no IPC round-trip needed for that),
+             * not to this relayed copy of its own state. Nothing to do
+             * here for the rectifier. */
             break;
 
         case CPU2_SEQ_INV_STARTING:
@@ -971,13 +637,11 @@ static void ApplyCpu2StageState(uint16_t seq_state)
         case CPU2_SEQ_XFER_TO_INV:
         case CPU2_SEQ_XFER_TO_BYP:
         case CPU2_SEQ_BATT_LOW:
-            g_rectseq.enable_req = 1U;
             if(!g_inv.enabled)   { Inverter_Enable(&g_inv); }
             if(!g_dcbal.enabled) { DcBalancer_Enable(&g_dcbal); }
             break;
 
         case CPU2_SEQ_BATT_MODE:
-            g_rectseq.enable_req = 0U;   /* Sequencer will disable rect + open contactor */
             if(!g_inv.enabled)   { Inverter_Enable(&g_inv); }
             if(!g_bb.enabled)    { BuckBoost_Enable(&g_bb); }
             if(!g_dcbal.enabled) { DcBalancer_Enable(&g_dcbal); }
@@ -985,8 +649,9 @@ static void ApplyCpu2StageState(uint16_t seq_state)
             break;
 
         case CPU2_SEQ_BYPASS:
-            g_stsw.bypass_state = BYPASS_STATE_TRANSFER_TRACK;
-            Inverter_RequestBypassSync(&g_inv);
+            /* Bypass transfer orchestration (CPU2-side) reacts to its own
+             * seq_state directly now -- see bypass_sequencer.c's
+             * transfer_request check. Nothing to do here. */
             break;
 
         case CPU2_SEQ_INIT:
@@ -994,18 +659,13 @@ static void ApplyCpu2StageState(uint16_t seq_state)
         case CPU2_SEQ_SHUTDOWN:
         case CPU2_SEQ_FAULT:
         default:
-            g_rectseq.enable_req = 0U;   /* Sequencer opens contactor + disables rect */
+            /* Rectifier precharge sequencer and bypass transfer sequencer
+             * (both CPU2-side) react to these states on their own -- see
+             * the RECT_STARTING/DC_BUS_OK case above and bypass_sequencer.c's
+             * own SEQ_INIT/IDLE/SHUTDOWN/FAULT guard. */
             if(g_dcbal.enabled) { DcBalancer_Disable(&g_dcbal); }
             if(g_bb.enabled)    { BuckBoost_Disable(&g_bb); }
             if(g_inv.enabled)   { Inverter_Disable(&g_inv); }
-            SetBypassStsw(0U);
-            SetOutputContactor(0U);
-            g_stsw.bypass_state = BYPASS_STATE_IDLE;
-            g_stsw.hold_reason  = BYPASS_HOLD_NONE;
-            g_stsw.bypass_held  = 0U;
-            g_stsw.track_enable = 0U;
-            g_inv.bypass_sync_req = 0U;
-            g_inv.bypass_synced   = 0U;
             break;
     }
 }
@@ -1028,7 +688,6 @@ static void ApplyCpu2CommandUpdate(void)
     }
 
     Rectifier_SetVdcRef(&g_rect, Cpu2ToCpu1Data.vdc_ref_V);
-    CpuToClaData.vdc_ref_V = g_rect.vdc_ref_V;
     g_rect.vdc_variable_mode = (Cpu2ToCpu1Data.vdc_ref_mode != 0.0f) ? 1U : 0U;
     /* NOTE: Cpu2ToCpu1Data.rect_sw_freq_hz (populated from the Modbus
      * sw_freq_rect register) is the one real switching-frequency path --
@@ -1041,13 +700,21 @@ static void ApplyCpu2CommandUpdate(void)
     g_bb.vbatt_ref_V   = Cpu2ToCpu1Data.batt_chg_volt_ref_V;
     g_bb.dod_target_pct = Cpu2ToCpu1Data.batt_test_dod_pct;
 
-    if(Cpu2ToCpu1Data.cmd_start_rectifier)
+    /* Rectifier precharge sequencing moved to CPU2 (rect_sequencer.c there);
+     * cmd_start_rectifier/cmd_stop_rectifier are no longer consumed here --
+     * the ported sequencer drives these three control-loop actions directly
+     * via its own one-shot commands instead. */
+    if(Cpu2ToCpu1Data.cmd_detect_grid_nominal)
     {
-        g_rectseq.enable_req = 1U;   /* Sequencer manages contactor + PWM enable */
+        Rectifier_DetectGridNominal(&g_rect);
     }
-    if(Cpu2ToCpu1Data.cmd_stop_rectifier)
+    if(Cpu2ToCpu1Data.cmd_rect_pwm_enable && !g_rect.enabled)
     {
-        g_rectseq.enable_req = 0U;   /* Sequencer will disable + open contactor  */
+        Rectifier_Enable(&g_rect);
+    }
+    if(Cpu2ToCpu1Data.cmd_rect_pwm_disable && g_rect.enabled)
+    {
+        Rectifier_Disable(&g_rect);
     }
     if(Cpu2ToCpu1Data.cmd_start_inverter && !g_inv.enabled)
     {
@@ -1068,20 +735,11 @@ static void ApplyCpu2CommandUpdate(void)
         BuckBoost_SetMode(&g_bb, BB_MODE_IDLE);
     }
 
-    if(Cpu2ToCpu1Data.cmd_close_stsw)
-    {
-        if(!g_inv.enabled)
-        {
-            SetBypassStsw(1U);
-        }
-    }
-    if(Cpu2ToCpu1Data.cmd_open_stsw)
-    {
-        if(!g_inv.enabled)
-        {
-            SetBypassStsw(0U);
-        }
-    }
+    /* cmd_close_stsw/cmd_open_stsw's manual-bypass-while-inverter-disabled
+     * path (direct SetBypassStsw() calls) moved out with GPIO17/48
+     * ownership -- bypass_sequencer.c (CPU2) already reads both flags as
+     * part of its own transfer_request/release_request. Nothing currently
+     * sets either flag (unused on both sides before and after this port). */
 
     if(Cpu2ToCpu1Data.bypass_sync_request)
     {
@@ -1118,19 +776,18 @@ static void ApplyCpu2CommandUpdate(void)
 static uint16_t s_rect_div = 0U;  /* Divider: run rectifier every 2nd call
                                     * (double-update mode only -- see below) */
 
-/* ── CPU1 / CLA utilization measurement ────────────────────────────────────
+/* ── CPU1 utilization measurement ──────────────────────────────────────────
  * CPUTIMER2 is configured as a free-running 200 MHz counter (no interrupt).
  * ISR execution time is captured at entry/exit each call.  Averages over
  * 16 000 calls (1 s at 16 kHz) are written to the IPC telemetry struct.   */
 static uint32_t s_cpu1_util_acc = 0UL;
-static uint32_t s_cla_util_acc  = 0UL;
 static uint16_t s_util_count    = 0U;
 
 __interrupt void ISR_EPWM1(void)
 {
 
     GPIO_writePin(84U, 1U);
-    uint32_t s_isr_t_start = CPUTimer_getTimerCount(CPUTIMER2_BASE);
+    uint32_t s_isr_t_start = CPUTimer_getTimerCount(CPUTIMER1_BASE);
 
     /* Step 1: Clear EPWM1 interrupt flag */
     EPWM_clearEventTriggerInterruptFlag(EPWM1_BASE);
@@ -1138,16 +795,8 @@ __interrupt void ISR_EPWM1(void)
     ADC_UpdateShadowFromResults();
     ADC_AutoOffsetService();
 
-    /* Step 2: Check CLA results (fast DC OV, CLA watchdog) */
-    if(ClaToCpuData.dc_ov_fast_flag)
-    {
-        Prot_TripAll(CPU1_FAULT_DC_OV_FAST, 0UL);
-        ClaToCpuData.dc_ov_fast_flag = 0U;
-    }
-    if(ClaToCpuData.wdg_trip_flag)
-    {
-        Prot_TripAll(CPU1_FAULT_CLA_WDG, 0UL);
-    }
+    /* Step 2: Fast DC OV check (plain C -- was CLA; see Prot_CheckDcOvFast()) */
+    Prot_CheckDcOvFast();
 
     /* Step 3: Rectifier + DC bus outer loop – run at Fsw. In single-update
      * mode the ISR already fires at 1×Fsw, so run every call; in double-
@@ -1164,8 +813,20 @@ __interrupt void ISR_EPWM1(void)
         run_rect_this_call = (s_rect_div >= 2U) ? 1U : 0U;
         if(run_rect_this_call) { s_rect_div = 0U; }
     }
+#if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
+    run_rect_this_call = 1U;
+#endif
     if(run_rect_this_call)
     {
+#if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
+        uint16_t rect_harm_enable_saved = g_rect.harm_enable;
+        uint16_t bb_enabled_saved       = g_bb.enabled;
+
+        g_rect.harm_enable = HARM_ENABLE_MASK_DEFAULT;
+        Rectifier_VdcStep(&g_rect);
+        Rectifier_Step(&g_rect);
+        Rectifier_AdaptiveStep(&g_rect);
+#else
         if(g_rect.enabled)
         {
             Rectifier_VdcStep(&g_rect);   /* DC bus outer PI → id_ref_A       */
@@ -1175,8 +836,22 @@ __interrupt void ISR_EPWM1(void)
                 Rectifier_AdaptiveStep(&g_rect);
             }
         }
+#endif
+        /* Grid sensing/detection -- always runs, regardless of g_rect.enabled.
+         * input_ok (set here) is what lets RECT_SEQ_WAIT_GRID (CPU2) ever
+         * call Rectifier_Enable() in the first place; gating this behind
+         * enabled would create a deadlock (see Rectifier_SenseGrid()'s
+         * header comment, rectifier_ctrl.c). */
+        Rectifier_SenseGrid(&g_rect);
         /* Buck-boost runs at Fsw alongside rectifier (same switching period) */
+#if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
+        g_bb.enabled = 1U;
+#endif
         BuckBoost_Step(&g_bb);
+#if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
+        g_bb.enabled       = bb_enabled_saved;
+        g_rect.harm_enable = rect_harm_enable_saved;
+#endif
     }
 
     /* Step 3b: Parallel-unit bus sync poll – runs before Inverter_Step so
@@ -1184,38 +859,74 @@ __interrupt void ISR_EPWM1(void)
     ParallelSync_Update();
 
     /* Step 4: Inverter – runs at 2×Fsw every call                          */
+#if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
+    {
+        uint16_t inv_harm_enable_saved = g_inv.harm_enable;
+        g_inv.harm_enable = HARM_ENABLE_MASK_DEFAULT;
+        Inverter_Step(&g_inv);
+        g_inv.harm_enable = inv_harm_enable_saved;
+    }
+#else
     if(g_inv.enabled)
     {
         Inverter_Step(&g_inv);
     }
+#endif
 
     /* Step 5: DC midpoint balancer – at 2×Fsw                              */
+#if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
+    {
+        uint16_t dcbal_enabled_saved = g_dcbal.enabled;
+        g_dcbal.enabled = 1U;
+        DcBalancer_Step(&g_dcbal);
+        g_dcbal.enabled = dcbal_enabled_saved;
+    }
+#else
     if(g_dcbal.enabled)
     {
         DcBalancer_Step(&g_dcbal);
     }
+#endif
 
     /* Step 6: Bypass synchronisation phase-lock */
+#if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
+    Inverter_BypassSyncStep(&g_inv);
+#else
     if(g_inv.bypass_sync_req)
     {
         Inverter_BypassSyncStep(&g_inv);
     }
+#endif
 
-    /* Step 7: Slow DC OV check and software OC confirm */
+    /* Step 7: Slow DC OV check, inverter-only DC UV check, software OC confirm */
     Prot_CheckDcOvSlow();
+    Prot_CheckInverterDcUv();
     Prot_CheckOcSoft();
 
-    /* Step 7b: Publish metering telemetry to CPU2 at 10 kHz. */
-    PublishCpu1TelemetryAtEpwmRate();
+    /* Step 7a: Temperature MUX scan -- one channel per call, pipelined (see
+     * fan_ctrl.c). Cheap (a few GPIO writes + one ADC trigger/read + a 14-
+     * point NTC lookup + IIR filter), same order of cost as the reference
+     * design's equivalent at this same ISR rate -- small next to the 45 µs
+     * budget below. */
+    TempMux_ScanStep(&g_fan);
+
+    /* Modbus-selectable DACA/DACC control diagnostics at the fast ISR rate. */
+    DAC_DiagUpdate();
+
+    /* Step 7b: Publish metering telemetry to CPU2 once per CPU1 ISR. */
+    PublishCpu1TelemetryEachIsr();
 
     /* Step 8: Acknowledge PIE */
     Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP3);
 
-    /* Step 9: Accumulate ISR and CLA execution cycles; publish util% every 1 s */
-    s_cpu1_util_acc += s_isr_t_start - CPUTimer_getTimerCount(CPUTIMER2_BASE);
-    s_cla_util_acc  += ClaToCpuData.cla_exec_cycles;
+    /* Step 9: Accumulate ISR execution cycles; publish util% every 1 s */
+    s_cpu1_util_acc += s_isr_t_start - CPUTimer_getTimerCount(CPUTIMER1_BASE);
     s_util_count++;
-    if(s_util_count >= 16000U)
+    if((s_util_count >= 16000U)
+#if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
+       || 1U
+#endif
+      )
     {
         uint32_t period = (uint32_t)EPWM_getTimeBasePeriod(EPWM1_BASE);
         /* The ISR's own available period is `period` ticks in double-
@@ -1228,12 +939,12 @@ __interrupt void ISR_EPWM1(void)
         if(period > 0UL)
         {
             uint32_t avg_isr = s_cpu1_util_acc / 16000UL;
-            uint32_t avg_cla = s_cla_util_acc  / 16000UL;
             Cpu1ToCpu2Data.cpu1_isr_util_pct10 = (uint16_t)((avg_isr * 1000UL) / period);
-            Cpu1ToCpu2Data.cla_util_pct10       = (uint16_t)((avg_cla * 1000UL) / period);
+            /* cla_util_pct10 left unwritten -- CLA unused for now (see
+             * Prot_CheckDcOvFast()), so it always reads 0%. Field kept on
+             * Cpu1ToCpu2_t/Modbus/HMI rather than removing the register. */
         }
         s_cpu1_util_acc = 0UL;
-        s_cla_util_acc  = 0UL;
         s_util_count    = 0U;
     }
 
@@ -1241,13 +952,16 @@ __interrupt void ISR_EPWM1(void)
 }
 
 /*============================================================================
- * ISR_CPUTIMER0  –  1 ms task (CPUTIMER0)
- * PIE group 1, channel 6.
+ * ISR_CPUTIMER2  –  1 ms task (CPUTIMER2 / CPU INT14)
  * Handles slow control, battery management, IPC, protection polling.
  * Budget: < 500 µs (leave room for background in main loop).
  *===========================================================================*/
-__interrupt void ISR_CPUTIMER0(void)
+__interrupt void ISR_CPUTIMER2(void)
 {
+    CPUTimer_clearOverflowFlag(CPUTIMER2_BASE);
+
+    /* Allow the higher-priority EPWM control ISR to preempt this 1 ms ISR. */
+    EINT;
 
     /* Step 1: DSAT polling and slow protection inputs (GPIO digital inputs)  */
     Prot_CheckDsat();
@@ -1257,14 +971,23 @@ __interrupt void ISR_CPUTIMER0(void)
     Prot_CheckOutputVoltage();
     Prot_CheckBypassVoltage();
     Prot_CheckRectifier();
-    BypassTransferStep();
 
-    /* Step 2: Rectifier sequencer (contactor state machine)                 */
-    RectSeq_Step(&g_rectseq, &g_rect);
+    /* Bypass transfer/retransfer orchestration moved to CPU2 -- see
+     * UPS_33_P65x_CPU2/source/bypass_sequencer.c. Only the per-ISR-tick
+     * voltage-tracking ramp stays here, gated by CPU2's track_enable level. */
+    Inverter_BypassTrackStep(&g_inv, Cpu2ToCpu1Data.track_enable);
 
-    /* Step 3a: Temperature MUX scan – advances one channel per call (every 1 ms).
-     * Full 16-channel scan completes in TMUX_SETTLE_MS × 16 = 32 ms.           */
-    TempMux_ScanStep(&g_fan);
+    /* VFF/Q/grid-export power ref soft-start ramps -- moved out of
+     * Inverter_Step() (ISR_EPWM1) since they're slow open-loop ramps that
+     * don't need to run at switching frequency. */
+    Inverter_RampStep(&g_inv);
+
+    /* Step 2: Rectifier sequencer (contactor state machine) moved to CPU2
+     * -- see UPS_33_P65x_CPU2/source/rect_sequencer.c. */
+
+    /* Step 3a: Temperature MUX scan moved to ISR_EPWM1 (~16 kHz, pipelined --
+     * matches UPS_Inv_P65x's readTempratureSignals()); full 16-channel scan
+     * now completes in ~1 ms instead of the previous 32 ms. */
 
     /* Step 3b: Fan speed update – every FAN_UPDATE_MS (100 ms).
      * Populate iout_max_A from the ADC shadow before calling UpdateDuty.        */
@@ -1320,7 +1043,6 @@ __interrupt void ISR_CPUTIMER0(void)
     if(IPC_isFlagBusyRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU2_HEARTBEAT))
     {
         IPC_ackFlagRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU2_HEARTBEAT);
-        CpuToClaData.cpu2_heartbeat_count++;
         s_cpu2_hb_miss_ms = 0U;
     }
     if(IPC_isFlagBusyRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU2_ESTOP))
@@ -1335,7 +1057,7 @@ __interrupt void ISR_CPUTIMER0(void)
         IPC_ackFlagRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
         Prot_UpdateAdvParams(&Cpu2ToCpu1Data);
         Inverter_ApplyParams(&g_inv, &Cpu2ToCpu1Data);
-        Rectifier_ApplyParams(&g_rect, &g_rectseq, &Cpu2ToCpu1Data);
+        Rectifier_ApplyParams(&g_rect, &Cpu2ToCpu1Data);
         BuckBoost_ApplyParams(&g_bb, &Cpu2ToCpu1Data);
         if(!g_rect.enabled && !g_inv.enabled && !g_bb.enabled && !g_dcbal.enabled)
         {
@@ -1346,6 +1068,13 @@ __interrupt void ISR_CPUTIMER0(void)
              * apply the stored value at most once per power-cycle. Any
              * later write to rect_sw_freq_hz over Modbus is still saved
              * (existing FRAM path) for the next boot, just not applied now. */
+#if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
+            if(!s_rect_sw_freq_applied)
+            {
+                rect_sw_freq_hz = (uint32_t)SW_FREQ_DEFAULT_HZ;
+                s_rect_sw_freq_applied = 1U;
+            }
+#else
             if(!s_rect_sw_freq_applied &&
                (Cpu2ToCpu1Data.rect_sw_freq_hz >= (float)SW_FREQ_MIN_HZ) &&
                (Cpu2ToCpu1Data.rect_sw_freq_hz <= (float)SW_FREQ_MAX_HZ))
@@ -1353,6 +1082,7 @@ __interrupt void ISR_CPUTIMER0(void)
                 rect_sw_freq_hz = (uint32_t)Cpu2ToCpu1Data.rect_sw_freq_hz;
                 s_rect_sw_freq_applied = 1U;
             }
+#endif
             if(Cpu2ToCpu1Data.rect_dead_band_ns > 0.0f)
             {
                 rect_dead_band_ns = (uint16_t)Cpu2ToCpu1Data.rect_dead_band_ns;
@@ -1363,7 +1093,6 @@ __interrupt void ISR_CPUTIMER0(void)
                 PWM_SetRectifierTiming(rect_sw_freq_hz, rect_dead_band_ns);
                 if(rect_sw_freq_hz != 0U)
                 {
-                    CpuToClaData.sw_freq_hz = (float)rect_sw_freq_hz;
                     /* Each control loop's PI ki was set once at boot,
                      * correct only for the compiled default Fsw -- rescale
                      * now that the period registers reflect the real one.
@@ -1380,6 +1109,24 @@ __interrupt void ISR_CPUTIMER0(void)
     {
         Prot_TripAll(CPU1_FAULT_CPU2_COMMS_LOSS, 0UL);
         s_cpu2_hb_miss_ms = 200U;
+
+        /* CPU2 is unreachable and can no longer drive the contactor/STSW
+         * GPIOs it owns (85/86 rectifier SS+main, transferred in
+         * gpio_setup_cpu2.c; 34/17/48 output/bypass STSW stay CPU1-owned
+         * until Phase 2's bypass-transfer port). Reclaim and force them
+         * open once, so this property holds regardless of which core
+         * failed. Deliberately not undone on comms recovery -- once
+         * tripped, a controlled restart/handshake is required, same as
+         * any other latched fault. */
+        if(!s_cpu2_dead_contactors_reclaimed)
+        {
+            s_cpu2_dead_contactors_reclaimed = 1U;
+
+            GPIO_setControllerCore(RECT_SS_CON_GPIO,   GPIO_CORE_CPU1);
+            GPIO_setControllerCore(RECT_MAIN_CON_GPIO, GPIO_CORE_CPU1);
+            GPIO_writePin(RECT_SS_CON_GPIO,   1U);   /* Open (active-low) */
+            GPIO_writePin(RECT_MAIN_CON_GPIO, 1U);   /* Open (active-low) */
+        }
     }
     s_cpu1_to_cpu2_hb_divider++;
     if(s_cpu1_to_cpu2_hb_divider >= 10U)
@@ -1388,11 +1135,6 @@ __interrupt void ISR_CPUTIMER0(void)
         IPC_setFlagLtoR(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_CPU1_HEARTBEAT);
     }
 
-    /* Step 7: Increment CPU1 heartbeat (CLA monitors) */
-    CpuToClaData.cpu1_heartbeat_count++;
-
-    /* Step 8: Acknowledge PIE */
-    Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP1);
 }
 
 /*============================================================================
@@ -1403,63 +1145,6 @@ static void CopyRamfuncs(void)
     memcpy((void *)&RamfuncsRunStart,
            (const void *)&RamfuncsLoadStart,
            (size_t)&RamfuncsLoadSize);
-}
-
-static void CopyClaProg(void)
-{
-    uint16_t *cla_prog_cpu_alias =
-        (uint16_t *)((uintptr_t)&Cla1ProgRunStart + 0x1E000UL);
-    uint16_t *cla_const_cpu_alias =
-        (uint16_t *)((uintptr_t)&Cla1ConstRunStart + 0x1E000UL);
-
-    /* Copy to the CPU alias of LS8/LS9 exactly like the proven AHF path.
-     * The linker RUN address is the CLA-space view (0x004000), not directly
-     * CPU-addressable data space. */
-    memcpy((void *)cla_prog_cpu_alias,
-           (const void *)&Cla1ProgLoadStart,
-           (size_t)&Cla1ProgLoadSize);
-    memcpy((void *)cla_const_cpu_alias,
-           (const void *)&Cla1ConstLoadStart,
-           (size_t)&Cla1ConstLoadSize);
-}
-
-/*============================================================================
- * HELPER: CLA initialisation
- *===========================================================================*/
-static void CLA_Init(void)
-{
-    /* Configure LS0-LS2 as CPU+CLA1 shared RAM */
-    MemCfg_setLSRAMControllerSel(MEMCFG_SECT_LS0, MEMCFG_LSRAMCONTROLLER_CPU_CLA1);
-    MemCfg_setLSRAMControllerSel(MEMCFG_SECT_LS1, MEMCFG_LSRAMCONTROLLER_CPU_CLA1);
-    MemCfg_setLSRAMControllerSel(MEMCFG_SECT_LS2, MEMCFG_LSRAMCONTROLLER_CPU_CLA1);
-
-    /* Configure LS8-LS9 as CLA program RAM, matching the proven AHF path. */
-    MemCfg_setLSRAMControllerSel(MEMCFG_SECT_LS8, MEMCFG_LSRAMCONTROLLER_CPU_CLA1);
-    MemCfg_setLSRAMControllerSel(MEMCFG_SECT_LS9, MEMCFG_LSRAMCONTROLLER_CPU_CLA1);
-    MemCfg_setCLAMemType(MEMCFG_SECT_LS0, MEMCFG_CLA_MEM_DATA);
-    MemCfg_setCLAMemType(MEMCFG_SECT_LS1, MEMCFG_CLA_MEM_DATA);
-    MemCfg_setCLAMemType(MEMCFG_SECT_LS2, MEMCFG_CLA_MEM_DATA);
-    MemCfg_setCLAMemType(MEMCFG_SECT_LS8, MEMCFG_CLA_MEM_PROGRAM);
-    MemCfg_setCLAMemType(MEMCFG_SECT_LS9, MEMCFG_CLA_MEM_PROGRAM);
-
-    /* Map CLA tasks. Driverlib takes a 16-bit CLA program-space address. */
-#pragma diag_suppress 70
-    CLA_mapTaskVector(CLA1_BASE, CLA_MVECT_1, (uint16_t)((uintptr_t)&Cla1Task1));
-    CLA_mapTaskVector(CLA1_BASE, CLA_MVECT_8, (uint16_t)((uintptr_t)&Cla1Task8));
-#pragma diag_default 70
-    CLA_enableIACK(CLA1_BASE);
-    /* CLA Task1 trigger: ADCA INT1 (fires when SOC0 completes) */
-    CLA_setTriggerSource(CLA_TASK_1, CLA_TRIGGER_ADCA1);
-    CLA_enableTasks(CLA1_BASE, CLA_TASKFLAG_ALL);
-
-    /* Run CLA init task (Task8) to initialise CLA state variables */
-    CLA_forceTasks(CLA1_BASE, CLA_TASKFLAG_8);
-    {
-        uint32_t timeout = 2000000UL;
-        while(CLA_getTaskRunStatus(CLA1_BASE, CLA_TASK_8) && (--timeout != 0UL))
-        {
-        }
-    }
 }
 
 /*============================================================================
@@ -1522,6 +1207,12 @@ static void IPC_BootHandshake(void)
     if(IPC_isFlagBusyRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_BOOT_HANDSHAKE))
     {
         IPC_ackFlagRtoL(IPC_CPU1_L_CPU2_R_BASE, IPC_FLAG_BOOT_HANDSHAKE);
+
+        /* CPU2 boot also uses IPC flag 0.  Start application telemetry from
+         * a known clear state so the first publish creates a fresh CIPC0
+         * interrupt edge instead of rewriting a stale boot flag. */
+        IPC_clearFlagLtoR(IPC_CPU1_L_CPU2_R_BASE,
+                          IPC_FLAG_CPU1_TELEMETRY);
     }
 }
 
@@ -1540,33 +1231,32 @@ static void ISR_Register(void)
     Interrupt_register(INT_EPWM1, &ISR_EPWM1);
     Interrupt_enable(INT_EPWM1);
 
-    /* CPUTIMER0 interrupt: PIE group 1, channel 6 (1 ms scheduler). */
-    Interrupt_register(INT_TIMER0, &ISR_CPUTIMER0);
-    Interrupt_enable(INT_TIMER0);
+    /* CPUTIMER2 / CPU INT14: lowest-priority 1 ms scheduler. */
+    Interrupt_register(INT_TIMER2, &ISR_CPUTIMER2);
+    Interrupt_enable(INT_TIMER2);
 
 }
 
 /*============================================================================
- * HELPER: CPUTIMER1/0 initialisation
+ * HELPER: CPUTIMER1/2 initialisation
  *===========================================================================*/
 static void TimerSetup(void)
 {
-    /* CPUTIMER1 is not used for control — left stopped (EPWM1 runs at 2×Fsw) */
+    /* CPUTIMER1 – free-running 200 MHz counter for ISR/CLA utilization       */
+    CPUTimer_stopTimer(CPUTIMER1_BASE);
+    CPUTimer_setPeriod(CPUTIMER1_BASE, 0xFFFFFFFFUL);
+    CPUTimer_setPreScaler(CPUTIMER1_BASE, 0U);
+    CPUTimer_reloadTimerCounter(CPUTIMER1_BASE);
+    /* No interrupt — used as a read-only cycle counter                        */
+    CPUTimer_startTimer(CPUTIMER1_BASE);
 
-    /* CPUTIMER0 – 1 ms task (battery management, IPC, protection polling)  */
-    CPUTimer_stopTimer(CPUTIMER0_BASE);
-    CPUTimer_setPeriod(CPUTIMER0_BASE, CPUTIMER0_PERIOD_CNT);
-    CPUTimer_setPreScaler(CPUTIMER0_BASE, 0U);
-    CPUTimer_reloadTimerCounter(CPUTIMER0_BASE);
-    CPUTimer_enableInterrupt(CPUTIMER0_BASE);
-    CPUTimer_startTimer(CPUTIMER0_BASE);
-
-    /* CPUTIMER2 – free-running 200 MHz counter for ISR/CLA utilization       */
+    /* CPUTIMER2 / CPU INT14 – low-priority 1 ms task. */
     CPUTimer_stopTimer(CPUTIMER2_BASE);
-    CPUTimer_setPeriod(CPUTIMER2_BASE, 0xFFFFFFFFUL);
+    CPUTimer_setPeriod(CPUTIMER2_BASE, CPUTIMER2_PERIOD_CNT);
     CPUTimer_setPreScaler(CPUTIMER2_BASE, 0U);
     CPUTimer_reloadTimerCounter(CPUTIMER2_BASE);
-    /* No interrupt — used as a read-only cycle counter                        */
+    CPUTimer_clearOverflowFlag(CPUTIMER2_BASE);
+    CPUTimer_enableInterrupt(CPUTIMER2_BASE);
     CPUTimer_startTimer(CPUTIMER2_BASE);
 }
 
@@ -1607,10 +1297,9 @@ int main(void)
     SetupCpu2Resources();
 
     /* -----------------------------------------------------------------------
-     * 2. Copy hot-path code from flash to RAM and CLA program to CLA RAM
+     * 2. Copy hot-path code from flash to RAM
      * -------------------------------------------------------------------- */
     CopyRamfuncs();
-    CopyClaProg();
 
     /* -----------------------------------------------------------------------
      * 3. Initialise PIE and install default ISR for unregistered vectors
@@ -1650,7 +1339,6 @@ int main(void)
     memset(&g_inv,   0, sizeof(g_inv));
     memset(&g_bb,    0, sizeof(g_bb));
     memset(&g_dcbal, 0, sizeof(g_dcbal));
-    memset(&g_stsw,  0, sizeof(g_stsw));
     /* g_fan is initialised by FanCtrl_Init (not memset) – it sets GPIO MUX   */
 
     Rectifier_Init(&g_rect, DC_BUS_DEFAULT_REF_V);
@@ -1659,20 +1347,15 @@ int main(void)
     DcBalancer_Init(&g_dcbal);
     FanCtrl_Init(&g_fan);   /* Sets MUX GPIOs to ch0, starts fan at 25% duty  */
     Prot_Init();
-    RectSeq_Init(&g_rectseq);   /* Opens contactors, state = IDLE              */
+    /* RectSeq_Init() moved to CPU2 (rect_sequencer.c there) -- contactors
+     * 85/86 are CPU2-owned now and that side initializes them open. */
 
     /* -----------------------------------------------------------------------
-     * 9. CLA message RAM init and CLA start
+     * 9. CLA not used for now (fast DC-OV and watchdog moved to plain CPU1
+     *    code -- see Prot_CheckDcOvFast(), protection_cpu1.c). CLA usage to
+     *    be decided later; cla_tasks.cla/cla_shared.h are left in the
+     *    project, unreferenced.
      * -------------------------------------------------------------------- */
-    memset((void *)&CpuToClaData, 0, sizeof(CpuToClaData));
-    memset((void *)&ClaToCpuData, 0, sizeof(ClaToCpuData));
-    CpuToClaData.vdc_ref_V           = DC_BUS_DEFAULT_REF_V;
-    CpuToClaData.sw_freq_hz          = (float)SW_FREQ_DEFAULT_HZ;
-    CpuToClaData.dc_ov_fast_thresh_V = OVERVOLT_DC_FAST_V;
-    CpuToClaData.enable_dc_ov_check  = 1U;
-    CpuToClaData.enable_cpu_watchdog = 1U;
-
-    CLA_Init();
 
     /* -----------------------------------------------------------------------
      * 10. IPC message RAM init

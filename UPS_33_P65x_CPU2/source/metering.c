@@ -3,17 +3,40 @@
  * TMS320F28P650DK8  –  UPS_33_P65x  CPU2
  * Parameter metering: RMS, power, frequency, power factor, battery SOC.
  *
- * Called from the CPU1 telemetry IPC ISR at an average 10 kHz.
- * RMS computed over one 50 Hz grid cycle = 20 ms = 200 samples at 10 kHz.
- * Instantaneous samples come from CPU1 PWM-synchronous telemetry snapshots.
+ * The sine analyzers are staggered by phase across the 10 kHz telemetry
+ * calls.  Each individual phase analyzer therefore runs at 10 kHz / 3,
+ * while derived RMS/PF/load/battery publication runs separately at 1 kHz.
+ * This limits each IPC ISR call to five analyzer updates instead of fifteen.
+ * Per-phase RMS/power/frequency/line-to-line-voltage now come from TI's
+ * POWER_MEAS_SINE_ANALYZER (power_meas_sine_analyzer.h) -- ref's own
+ * modified copy (UPS_Rect_P65x/UPS_Inv_P65x's libraries/power_measurement/),
+ * not the generic SDK version -- ported here rather than reimplemented,
+ * matching this project's standing discipline of using ref's actual
+ * libraries, not approximations.
  *
- * Power calculation:
- *   P = (1/N) Σ v[k] × i[k]         (active power, W)
- *   Q = √(S² − P²)                   (reactive power, VAR)
+ * Why this replaces the old fixed-200-sample-window accumulator: that
+ * approach assumed exactly 50 Hz at a fixed sample window, so it drifted
+ * out of cycle alignment (and accuracy) at any other real frequency.
+ * POWER_MEAS_SINE_ANALYZER is zero-crossing-synchronized -- it measures
+ * the actual number of samples in each real cycle, so it stays accurate
+ * across its whole configured 40-70 Hz range, not just at exactly 50 Hz.
+ * It also computes a genuine line-to-line voltage (not a √3 approximation)
+ * for the mains and output buses, and per-phase power/power-factor,
+ * matching ref's ACTUAL_VALS.Input_PF_*ph/Output_PF_*ph outputs that our
+ * port previously only exposed as an aggregate.
+ *
+ * Power calculation (per the module, same formulas ref uses):
+ *   P = (1/N) Σ v[k] × i[k]         (active power, W, one cycle)
  *   S = Vrms × Irms                  (apparent power, VA)
- *   PF = P / S
+ *   PF = P / S                       (both P and S slewed over 100 cycles,
+ *                                      matching the module's own cadence)
+ *   Q = √(S² − P²)                   (reactive power, VAR, aggregate)
  *
- * Frequency measurement: zero-crossing detection on vout_u or grid input.
+ * Frequency measurement for grid_freq_hz/output_freq_hz/bypass_freq_hz is
+ * UNCHANGED (CPU1's SPLL / Meter_UpdateFreq()'s own zero-crossing detector)
+ * -- deliberately not replaced with the sine analyzer's .acFreqAvg, which
+ * only updates every 100 cycles (~2 s); those existing paths update every
+ * cycle (~20 ms) and other code may depend on that responsiveness.
  ******************************************************************************/
 
 #include "../include/F28P65x_Device.h"
@@ -22,12 +45,15 @@
 #include <math.h>
 #include <string.h>
 
-/* Samples per grid cycle at 10 kHz sample rate and 50 Hz */
-#define METER_SAMPLES_PER_CYCLE     200U
 #define METER_RATED_KVA             33.0f
 #define METER_MIN_FREQ_HZ           40.0f
 #define METER_MAX_FREQ_HZ           70.0f
-#define METER_SAMPLE_RATE_HZ        10000.0f
+#define METER_TELEMETRY_RATE_HZ     10000.0f
+#define METER_ANALYZER_RATE_HZ      (METER_TELEMETRY_RATE_HZ / 3.0f)
+#define METER_PUBLISH_RATE_HZ       1000.0f
+/* Zero-crossing deadband (V) -- same purpose as ref's 0.05 pu threshold,
+ * re-expressed in volts since our signals are physical volts, not pu. */
+#define METER_SA_THRESHOLD_V        2.0f
 #define METER_MAX_OUTPUT_RMS_V      330.0f
 #define METER_MIN_VALID_INPUT_RMS_V 60.0f
 #define METER_MAX_BYPASS_RMS_V      800.0f
@@ -53,7 +79,7 @@ static float Meter_UpdateFreq(float sample, float *prev_sample,
     (*since_cross_samples)++;
     if((*prev_sample <= 0.0f) && (sample > 0.0f) && (*since_cross_samples > 0U))
     {
-        float period_s = (float)(*since_cross_samples) / METER_SAMPLE_RATE_HZ;
+        float period_s = (float)(*since_cross_samples) / METER_PUBLISH_RATE_HZ;
         if(period_s > 0.0f)
         {
             freq_hz = 1.0f / period_s;
@@ -61,9 +87,9 @@ static float Meter_UpdateFreq(float sample, float *prev_sample,
         freq_hz = Meter_Clamp(freq_hz, METER_MIN_FREQ_HZ, METER_MAX_FREQ_HZ);
         *since_cross_samples = 0U;
     }
-    else if(*since_cross_samples > (uint16_t)METER_SAMPLE_RATE_HZ)
+    else if(*since_cross_samples > (uint16_t)METER_PUBLISH_RATE_HZ)
     {
-        *since_cross_samples = (uint16_t)METER_SAMPLE_RATE_HZ;
+        *since_cross_samples = (uint16_t)METER_PUBLISH_RATE_HZ;
     }
 
     *prev_sample = sample;
@@ -75,276 +101,222 @@ static float Meter_UpdateFreq(float sample, float *prev_sample,
  * ========================================================================== */
 void Meter_Init(MeteringData_t *m)
 {
+    uint16_t i;
+
     memset(m, 0, sizeof(MeteringData_t));
-    m->acc_cycle_samples = METER_SAMPLES_PER_CYCLE;
     m->grid_freq_hz      = 50.0f;
     m->output_freq_hz    = 50.0f;
+
+    for(i = 0U; i < 3U; i++)
+    {
+        POWER_MEAS_SINE_ANALYZER_reset(&m->sa_vin[i]);
+        POWER_MEAS_SINE_ANALYZER_config(&m->sa_vin[i], METER_ANALYZER_RATE_HZ,
+            METER_SA_THRESHOLD_V, METER_MAX_FREQ_HZ, METER_MIN_FREQ_HZ);
+        POWER_MEAS_SINE_ANALYZER_reset(&m->sa_vout[i]);
+        POWER_MEAS_SINE_ANALYZER_config(&m->sa_vout[i], METER_ANALYZER_RATE_HZ,
+            METER_SA_THRESHOLD_V, METER_MAX_FREQ_HZ, METER_MIN_FREQ_HZ);
+        POWER_MEAS_SINE_ANALYZER_reset(&m->sa_vbypass[i]);
+        POWER_MEAS_SINE_ANALYZER_config(&m->sa_vbypass[i], METER_ANALYZER_RATE_HZ,
+            METER_SA_THRESHOLD_V, METER_MAX_FREQ_HZ, METER_MIN_FREQ_HZ);
+        POWER_MEAS_SINE_ANALYZER_reset(&m->sa_vinv[i]);
+        POWER_MEAS_SINE_ANALYZER_config(&m->sa_vinv[i], METER_ANALYZER_RATE_HZ,
+            METER_SA_THRESHOLD_V, METER_MAX_FREQ_HZ, METER_MIN_FREQ_HZ);
+        POWER_MEAS_SINE_ANALYZER_reset(&m->sa_rect[i]);
+        POWER_MEAS_SINE_ANALYZER_config(&m->sa_rect[i], METER_ANALYZER_RATE_HZ,
+            METER_SA_THRESHOLD_V, METER_MAX_FREQ_HZ, METER_MIN_FREQ_HZ);
+    }
 }
 
 /* ============================================================================
- * Meter_Sample()  –  Called on each CPU1 telemetry update (~10 kHz)
- * cpu1: pointer to latest CPU1 telemetry snapshot
- *
- * sqrtf calls are staggered: one group of 3 per call over 6 consecutive
- * calls (rms_step 1–6) so no single invocation bears the full sqrt burst.
- * Power totals need no sqrt and are published immediately at cycle end.
+ * Meter_Sample10k()  –  High-rate analyzer accumulation only
+ * cpu1: pointer to the coherent CPU1 telemetry snapshot copied by the IPC ISR
  * ========================================================================== */
-void Meter_Sample(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
+void Meter_Sample10k(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
 {
+    static uint16_t s_phase = 0U;
+    uint16_t i = s_phase;
+
     /* -------------------------------------------------------------------
-     * Step A: Service one deferred sqrtf group from the previous cycle.
-     *         Exactly one case executes per call; rms_step advances by 1.
+     * Step A: Feed this tick's instantaneous samples into each analyzer,
+     * then run them. .vll (line-to-line) is only meaningful for the
+     * mains/output groups, matching ref's sine_mains/sine_output instances.
      * ------------------------------------------------------------------ */
-    switch(m->rms_step)
+    m->sa_vin[0].v = cpu1->vin_r_V;  m->sa_vin[0].i = cpu1->iin_r_A;
+    m->sa_vin[1].v = cpu1->vin_y_V;  m->sa_vin[1].i = cpu1->iin_y_A;
+    m->sa_vin[2].v = cpu1->vin_b_V;  m->sa_vin[2].i = cpu1->iin_b_A;
+    m->sa_vin[0].vll = cpu1->vin_r_V - cpu1->vin_y_V;   /* R-Y */
+    m->sa_vin[1].vll = cpu1->vin_y_V - cpu1->vin_b_V;   /* Y-B */
+    m->sa_vin[2].vll = cpu1->vin_b_V - cpu1->vin_r_V;   /* B-R */
+
+    m->sa_vout[0].v = cpu1->vout_u_V;  m->sa_vout[0].i = cpu1->iout_u_A;
+    m->sa_vout[1].v = cpu1->vout_v_V;  m->sa_vout[1].i = cpu1->iout_v_A;
+    m->sa_vout[2].v = cpu1->vout_w_V;  m->sa_vout[2].i = cpu1->iout_w_A;
+    m->sa_vout[0].vll = cpu1->vout_u_V - cpu1->vout_v_V; /* U-V */
+    m->sa_vout[1].vll = cpu1->vout_v_V - cpu1->vout_w_V; /* V-W */
+    m->sa_vout[2].vll = cpu1->vout_w_V - cpu1->vout_u_V; /* W-U */
+
+    m->sa_vbypass[0].v = cpu1->vbypass_r_V; m->sa_vbypass[0].i = cpu1->ibypass_r_A;
+    m->sa_vbypass[1].v = cpu1->vbypass_y_V; m->sa_vbypass[1].i = cpu1->ibypass_y_A;
+    m->sa_vbypass[2].v = cpu1->vbypass_b_V; m->sa_vbypass[2].i = cpu1->ibypass_b_A;
+
+    m->sa_vinv[0].v = cpu1->vinv_u_V; m->sa_vinv[0].i = cpu1->ibridge_inv_u_A;
+    m->sa_vinv[1].v = cpu1->vinv_v_V; m->sa_vinv[1].i = cpu1->ibridge_inv_v_A;
+    m->sa_vinv[2].v = cpu1->vinv_w_V; m->sa_vinv[2].i = cpu1->ibridge_inv_w_A;
+
+    /* Rectifier bridge current, paired with mains voltage -- matches ref's
+     * sine_rec_* (isr.c), which reuses the mains v for this group too. */
+    m->sa_rect[0].v = cpu1->vin_r_V; m->sa_rect[0].i = cpu1->ibridge_rect_r_A;
+    m->sa_rect[1].v = cpu1->vin_y_V; m->sa_rect[1].i = cpu1->ibridge_rect_y_A;
+    m->sa_rect[2].v = cpu1->vin_b_V; m->sa_rect[2].i = cpu1->ibridge_rect_b_A;
+
+    /* Stagger the three phases over consecutive 10 kHz telemetry calls.
+     * Every analyzer sees a uniform 3.333 kHz sample stream, matching the
+     * METER_ANALYZER_RATE_HZ value used by its frequency/RMS calculations. */
+    POWER_MEAS_SINE_ANALYZER_run(&m->sa_vin[i]);
+    POWER_MEAS_SINE_ANALYZER_run(&m->sa_vout[i]);
+    POWER_MEAS_SINE_ANALYZER_run(&m->sa_vbypass[i]);
+    POWER_MEAS_SINE_ANALYZER_run(&m->sa_vinv[i]);
+    POWER_MEAS_SINE_ANALYZER_run(&m->sa_rect[i]);
+
+    s_phase++;
+    if(s_phase >= 3U)
     {
-    case 1U:    /* Output voltages RMS + unbalance */
+        s_phase = 0U;
+    }
+}
+
+/* ============================================================================
+ * Meter_Publish1ms()  –  Low-rate publication and derived calculations
+ * cpu1: latest coherent CPU1 telemetry snapshot
+ * ========================================================================== */
+void Meter_Publish1ms(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
+{
+
+    /* -------------------------------------------------------------------
+     * Step B: Publish per-phase RMS, same field names/validity checks as
+     * before -- only the source (analyzer vs. fixed-window accumulator)
+     * changed.
+     * ------------------------------------------------------------------ */
+    m->vout_u_rms_V   = m->sa_vout[0].vRms;
+    m->vout_v_rms_V   = m->sa_vout[1].vRms;
+    m->vout_w_rms_V   = m->sa_vout[2].vRms;
+    m->vout_avg_rms_V = (m->vout_u_rms_V + m->vout_v_rms_V + m->vout_w_rms_V) / 3.0f;
+    {
+        float vmax = m->vout_u_rms_V;
+        float vmin = m->vout_u_rms_V;
+        if(m->vout_v_rms_V > vmax) { vmax = m->vout_v_rms_V; }
+        if(m->vout_w_rms_V > vmax) { vmax = m->vout_w_rms_V; }
+        if(m->vout_v_rms_V < vmin) { vmin = m->vout_v_rms_V; }
+        if(m->vout_w_rms_V < vmin) { vmin = m->vout_w_rms_V; }
+        m->vout_unbal_pct = (m->vout_avg_rms_V > 1.0f)
+            ? ((vmax - vmin) / m->vout_avg_rms_V * 100.0f) : 0.0f;
+
+        if(vmax > METER_MAX_OUTPUT_RMS_V)
         {
-            m->vout_u_rms_V   = sqrtf(m->ms_vout_u);
-            m->vout_v_rms_V   = sqrtf(m->ms_vout_v);
-            m->vout_w_rms_V   = sqrtf(m->ms_vout_w);
-            m->vout_avg_rms_V = (m->vout_u_rms_V + m->vout_v_rms_V + m->vout_w_rms_V) / 3.0f;
-
-            {
-                float vmax = m->vout_u_rms_V;
-                float vmin = m->vout_u_rms_V;
-                if(m->vout_v_rms_V > vmax) { vmax = m->vout_v_rms_V; }
-                if(m->vout_w_rms_V > vmax) { vmax = m->vout_w_rms_V; }
-                if(m->vout_v_rms_V < vmin) { vmin = m->vout_v_rms_V; }
-                if(m->vout_w_rms_V < vmin) { vmin = m->vout_w_rms_V; }
-                m->vout_unbal_pct = (m->vout_avg_rms_V > 1.0f)
-                    ? ((vmax - vmin) / m->vout_avg_rms_V * 100.0f) : 0.0f;
-
-                if(vmax > METER_MAX_OUTPUT_RMS_V)
-                {
-                    m->vout_u_rms_V = 0.0f;
-                    m->vout_v_rms_V = 0.0f;
-                    m->vout_w_rms_V = 0.0f;
-                    m->vout_avg_rms_V = 0.0f;
-                    m->vout_unbal_pct = 0.0f;
-                    m->ms_vout_u = 0.0f;
-                    m->ms_vout_v = 0.0f;
-                    m->ms_vout_w = 0.0f;
-                }
-            }
+            m->vout_u_rms_V   = 0.0f;
+            m->vout_v_rms_V   = 0.0f;
+            m->vout_w_rms_V   = 0.0f;
+            m->vout_avg_rms_V = 0.0f;
+            m->vout_unbal_pct = 0.0f;
         }
-        m->rms_step = 2U;
-        break;
+    }
 
-    case 2U:    /* Output currents RMS */
-        m->iout_u_rms_A   = sqrtf(m->ms_iout_u);
-        m->iout_v_rms_A   = sqrtf(m->ms_iout_v);
-        m->iout_w_rms_A   = sqrtf(m->ms_iout_w);
-        m->iout_avg_rms_A = (m->iout_u_rms_A + m->iout_v_rms_A + m->iout_w_rms_A) / 3.0f;
-        m->rms_step = 3U;
-        break;
+    m->iout_u_rms_A   = m->sa_vout[0].iRms;
+    m->iout_v_rms_A   = m->sa_vout[1].iRms;
+    m->iout_w_rms_A   = m->sa_vout[2].iRms;
+    m->iout_avg_rms_A = (m->iout_u_rms_A + m->iout_v_rms_A + m->iout_w_rms_A) / 3.0f;
 
-    case 3U:    /* Apparent / reactive / PF / load / efficiency (needs steps 1+2) */
+    m->vin_r_rms_V = m->sa_vin[0].vRms;
+    m->vin_y_rms_V = m->sa_vin[1].vRms;
+    m->vin_b_rms_V = m->sa_vin[2].vRms;
+    if(m->vin_r_rms_V < METER_MIN_VALID_INPUT_RMS_V) { m->vin_r_rms_V = 0.0f; }
+    if(m->vin_y_rms_V < METER_MIN_VALID_INPUT_RMS_V) { m->vin_y_rms_V = 0.0f; }
+    if(m->vin_b_rms_V < METER_MIN_VALID_INPUT_RMS_V) { m->vin_b_rms_V = 0.0f; }
+    m->vin_avg_rms_V = (m->vin_r_rms_V + m->vin_y_rms_V + m->vin_b_rms_V) / 3.0f;
+
+    m->vbypass_r_rms_V = m->sa_vbypass[0].vRms;
+    m->vbypass_y_rms_V = m->sa_vbypass[1].vRms;
+    m->vbypass_b_rms_V = m->sa_vbypass[2].vRms;
+    if((m->vbypass_r_rms_V < METER_MIN_VALID_BYPASS_RMS_V) ||
+       (m->vbypass_r_rms_V > METER_MAX_BYPASS_RMS_V)) { m->vbypass_r_rms_V = 0.0f; }
+    if((m->vbypass_y_rms_V < METER_MIN_VALID_BYPASS_RMS_V) ||
+       (m->vbypass_y_rms_V > METER_MAX_BYPASS_RMS_V)) { m->vbypass_y_rms_V = 0.0f; }
+    if((m->vbypass_b_rms_V < METER_MIN_VALID_BYPASS_RMS_V) ||
+       (m->vbypass_b_rms_V > METER_MAX_BYPASS_RMS_V)) { m->vbypass_b_rms_V = 0.0f; }
+
+    m->iin_r_rms_A = m->sa_vin[0].iRms;
+    m->iin_y_rms_A = m->sa_vin[1].iRms;
+    m->iin_b_rms_A = m->sa_vin[2].iRms;
+
+    m->ibypass_r_rms_A = m->sa_vbypass[0].iRms;
+    m->ibypass_y_rms_A = m->sa_vbypass[1].iRms;
+    m->ibypass_b_rms_A = m->sa_vbypass[2].iRms;
+
+    m->vinv_u_rms_V = m->sa_vinv[0].vRms;
+    m->vinv_v_rms_V = m->sa_vinv[1].vRms;
+    m->vinv_w_rms_V = m->sa_vinv[2].vRms;
+
+    m->ibridge_inv_u_rms_A  = m->sa_vinv[0].iRms;
+    m->ibridge_inv_v_rms_A  = m->sa_vinv[1].iRms;
+    m->ibridge_inv_w_rms_A  = m->sa_vinv[2].iRms;
+    m->ibridge_rect_r_rms_A = m->sa_rect[0].iRms;
+    m->ibridge_rect_y_rms_A = m->sa_rect[1].iRms;
+    m->ibridge_rect_b_rms_A = m->sa_rect[2].iRms;
+
+    /* --- Line-to-line voltage -- NEW, only mains/output (matches ref) --- */
+    m->vin_ry_vll_rms_V  = m->sa_vin[0].vllRms;
+    m->vin_yb_vll_rms_V  = m->sa_vin[1].vllRms;
+    m->vin_br_vll_rms_V  = m->sa_vin[2].vllRms;
+    m->vout_uv_vll_rms_V = m->sa_vout[0].vllRms;
+    m->vout_vw_vll_rms_V = m->sa_vout[1].vllRms;
+    m->vout_wu_vll_rms_V = m->sa_vout[2].vllRms;
+
+    /* -------------------------------------------------------------------
+     * Step C: Power / power factor -- per-phase values come straight from
+     * the analyzers' own .pRms/.vaRms/.powerFactor (slewed over 100 cycles,
+     * same cadence ref uses); totals/PF/load/efficiency derived the same
+     * way as before.
+     * ------------------------------------------------------------------ */
+    m->pout_u_kW = m->sa_vout[0].pRms * 0.001f;
+    m->pout_v_kW = m->sa_vout[1].pRms * 0.001f;
+    m->pout_w_kW = m->sa_vout[2].pRms * 0.001f;
+    m->pout_total_kW = m->pout_u_kW + m->pout_v_kW + m->pout_w_kW;
+    m->pout_u_pf = m->sa_vout[0].powerFactor;
+    m->pout_v_pf = m->sa_vout[1].powerFactor;
+    m->pout_w_pf = m->sa_vout[2].powerFactor;
+
+    m->pin_r_kW = m->sa_vin[0].pRms * 0.001f;
+    m->pin_y_kW = m->sa_vin[1].pRms * 0.001f;
+    m->pin_b_kW = m->sa_vin[2].pRms * 0.001f;
+    m->pin_total_kW = m->pin_r_kW + m->pin_y_kW + m->pin_b_kW;
+    m->pin_r_pf = m->sa_vin[0].powerFactor;
+    m->pin_y_pf = m->sa_vin[1].powerFactor;
+    m->pin_b_pf = m->sa_vin[2].powerFactor;
+
+    {
+        float s_u = m->sa_vout[0].vaRms * 0.001f;
+        float s_v = m->sa_vout[1].vaRms * 0.001f;
+        float s_w = m->sa_vout[2].vaRms * 0.001f;
+        m->sout_total_kVA = s_u + s_v + s_w;
+        float s2 = m->sout_total_kVA * m->sout_total_kVA;
+        float p2 = m->pout_total_kW  * m->pout_total_kW;
+        m->qout_total_kVAR = (s2 > p2) ? sqrtf(s2 - p2) : 0.0f;
+        m->pout_pf = (m->sout_total_kVA > METER_MIN_VALID_PF_KVA)
+            ? (m->pout_total_kW / m->sout_total_kVA) : 1.0f;
+        if(m->sout_total_kVA <= METER_MIN_VALID_PF_KVA)
         {
-            float s_u = m->vout_u_rms_V * m->iout_u_rms_A * 0.001f;
-            float s_v = m->vout_v_rms_V * m->iout_v_rms_A * 0.001f;
-            float s_w = m->vout_w_rms_V * m->iout_w_rms_A * 0.001f;
-            m->sout_total_kVA = s_u + s_v + s_w;
-            float s2 = m->sout_total_kVA * m->sout_total_kVA;
-            float p2 = m->pout_total_kW  * m->pout_total_kW;
-            m->qout_total_kVAR = (s2 > p2) ? sqrtf(s2 - p2) : 0.0f;
-            m->pout_pf = (m->sout_total_kVA > METER_MIN_VALID_PF_KVA)
-                ? (m->pout_total_kW / m->sout_total_kVA) : 1.0f;
-            if(m->sout_total_kVA <= METER_MIN_VALID_PF_KVA)
-            {
-                m->pout_pf = 0.0f;
-            }
-            m->pout_pf = Meter_Clamp(m->pout_pf, -1.0f, 1.0f);
-            m->pout_load_pct = (m->sout_total_kVA / METER_RATED_KVA) * 100.0f;
-            if(m->pout_load_pct > 150.0f) { m->pout_load_pct = 150.0f; }
-            m->efficiency_pct = (fabsf(m->pin_total_kW) > 0.10f)
-                ? (fabsf(m->pout_total_kW) / fabsf(m->pin_total_kW) * 100.0f) : 0.0f;
-            m->efficiency_pct = Meter_Clamp(m->efficiency_pct, 0.0f, 100.0f);
+            m->pout_pf = 0.0f;
         }
-        m->rms_step = 4U;
-        break;
-
-    case 4U:    /* Input voltages RMS */
-        m->vin_r_rms_V   = sqrtf(m->ms_vin_r);
-        m->vin_y_rms_V   = sqrtf(m->ms_vin_y);
-        m->vin_b_rms_V   = sqrtf(m->ms_vin_b);
-        if(m->vin_r_rms_V < METER_MIN_VALID_INPUT_RMS_V)
-        {
-            m->vin_r_rms_V = 0.0f;
-        }
-        if(m->vin_y_rms_V < METER_MIN_VALID_INPUT_RMS_V)
-        {
-            m->vin_y_rms_V = 0.0f;
-        }
-        if(m->vin_b_rms_V < METER_MIN_VALID_INPUT_RMS_V)
-        {
-            m->vin_b_rms_V = 0.0f;
-        }
-        m->vin_avg_rms_V = (m->vin_r_rms_V + m->vin_y_rms_V + m->vin_b_rms_V) / 3.0f;
-        m->rms_step = 5U;
-        break;
-
-    case 5U:    /* Bypass voltages RMS */
-        m->vbypass_r_rms_V = sqrtf(m->ms_vbypass_r);
-        m->vbypass_y_rms_V = sqrtf(m->ms_vbypass_y);
-        m->vbypass_b_rms_V = sqrtf(m->ms_vbypass_b);
-        if((m->vbypass_r_rms_V < METER_MIN_VALID_BYPASS_RMS_V) ||
-           (m->vbypass_r_rms_V > METER_MAX_BYPASS_RMS_V))
-        {
-            m->vbypass_r_rms_V = 0.0f;
-        }
-        if((m->vbypass_y_rms_V < METER_MIN_VALID_BYPASS_RMS_V) ||
-           (m->vbypass_y_rms_V > METER_MAX_BYPASS_RMS_V))
-        {
-            m->vbypass_y_rms_V = 0.0f;
-        }
-        if((m->vbypass_b_rms_V < METER_MIN_VALID_BYPASS_RMS_V) ||
-           (m->vbypass_b_rms_V > METER_MAX_BYPASS_RMS_V))
-        {
-            m->vbypass_b_rms_V = 0.0f;
-        }
-        m->rms_step = 6U;
-        break;
-
-    case 6U:    /* Input currents RMS */
-        m->iin_r_rms_A = sqrtf(m->ms_iin_r);
-        m->iin_y_rms_A = sqrtf(m->ms_iin_y);
-        m->iin_b_rms_A = sqrtf(m->ms_iin_b);
-        m->rms_step = 7U;
-        break;
-
-    case 7U:    /* Bypass currents RMS */
-        m->ibypass_r_rms_A = sqrtf(m->ms_ibypass_r);
-        m->ibypass_y_rms_A = sqrtf(m->ms_ibypass_y);
-        m->ibypass_b_rms_A = sqrtf(m->ms_ibypass_b);
-        m->rms_step = 8U;
-        break;
-
-    case 8U:    /* Inverter voltages RMS */
-        m->vinv_u_rms_V = sqrtf(m->ms_vinv_u);
-        m->vinv_v_rms_V = sqrtf(m->ms_vinv_v);
-        m->vinv_w_rms_V = sqrtf(m->ms_vinv_w);
-        m->rms_step = 9U;
-        break;
-
-    case 9U:    /* Bridge currents RMS */
-        m->ibridge_inv_u_rms_A  = sqrtf(m->ms_ibridge_inv_u);
-        m->ibridge_inv_v_rms_A  = sqrtf(m->ms_ibridge_inv_v);
-        m->ibridge_inv_w_rms_A  = sqrtf(m->ms_ibridge_inv_w);
-        m->ibridge_rect_r_rms_A = sqrtf(m->ms_ibridge_rect_r);
-        m->ibridge_rect_y_rms_A = sqrtf(m->ms_ibridge_rect_y);
-        m->ibridge_rect_b_rms_A = sqrtf(m->ms_ibridge_rect_b);
-        m->rms_step = 0U;
-        break;
-
-    default:    /* 0 = idle, nothing to do */
-        break;
+        m->pout_pf = Meter_Clamp(m->pout_pf, -1.0f, 1.0f);
+        m->pout_load_pct = (m->sout_total_kVA / METER_RATED_KVA) * 100.0f;
+        if(m->pout_load_pct > 150.0f) { m->pout_load_pct = 150.0f; }
+        m->efficiency_pct = (fabsf(m->pin_total_kW) > 0.10f)
+            ? (fabsf(m->pout_total_kW) / fabsf(m->pin_total_kW) * 100.0f) : 0.0f;
+        m->efficiency_pct = Meter_Clamp(m->efficiency_pct, 0.0f, 100.0f);
     }
 
     /* -------------------------------------------------------------------
-     * Step B: Accumulate sum-of-squares for RMS
-     * ------------------------------------------------------------------ */
-    m->acc_vout_u   += cpu1->vout_u_V * cpu1->vout_u_V;
-    m->acc_vout_v   += cpu1->vout_v_V * cpu1->vout_v_V;
-    m->acc_vout_w   += cpu1->vout_w_V * cpu1->vout_w_V;
-    m->acc_iout_u    += cpu1->iout_u_A   * cpu1->iout_u_A;
-    m->acc_iout_v    += cpu1->iout_v_A   * cpu1->iout_v_A;
-    m->acc_iout_w    += cpu1->iout_w_A   * cpu1->iout_w_A;
-    m->acc_vin_r     += cpu1->vin_r_V    * cpu1->vin_r_V;
-    m->acc_vin_y     += cpu1->vin_y_V    * cpu1->vin_y_V;
-    m->acc_vin_b     += cpu1->vin_b_V    * cpu1->vin_b_V;
-    m->acc_vbypass_r += cpu1->vbypass_r_V * cpu1->vbypass_r_V;
-    m->acc_vbypass_y += cpu1->vbypass_y_V * cpu1->vbypass_y_V;
-    m->acc_vbypass_b += cpu1->vbypass_b_V * cpu1->vbypass_b_V;
-    m->acc_vinv_u    += cpu1->vinv_u_V * cpu1->vinv_u_V;
-    m->acc_vinv_v    += cpu1->vinv_v_V * cpu1->vinv_v_V;
-    m->acc_vinv_w    += cpu1->vinv_w_V * cpu1->vinv_w_V;
-    m->acc_iin_r     += cpu1->iin_r_A    * cpu1->iin_r_A;
-    m->acc_iin_y     += cpu1->iin_y_A    * cpu1->iin_y_A;
-    m->acc_iin_b     += cpu1->iin_b_A    * cpu1->iin_b_A;
-    m->acc_ibypass_r += cpu1->ibypass_r_A * cpu1->ibypass_r_A;
-    m->acc_ibypass_y += cpu1->ibypass_y_A * cpu1->ibypass_y_A;
-    m->acc_ibypass_b += cpu1->ibypass_b_A * cpu1->ibypass_b_A;
-    m->acc_ibridge_inv_u  += cpu1->ibridge_inv_u_A * cpu1->ibridge_inv_u_A;
-    m->acc_ibridge_inv_v  += cpu1->ibridge_inv_v_A * cpu1->ibridge_inv_v_A;
-    m->acc_ibridge_inv_w  += cpu1->ibridge_inv_w_A * cpu1->ibridge_inv_w_A;
-    m->acc_ibridge_rect_r += cpu1->ibridge_rect_r_A * cpu1->ibridge_rect_r_A;
-    m->acc_ibridge_rect_y += cpu1->ibridge_rect_y_A * cpu1->ibridge_rect_y_A;
-    m->acc_ibridge_rect_b += cpu1->ibridge_rect_b_A * cpu1->ibridge_rect_b_A;
-
-    /* Active power accumulators: P = Σ v×i */
-    m->acc_pout_u += cpu1->vout_u_V * cpu1->iout_u_A;
-    m->acc_pout_v += cpu1->vout_v_V * cpu1->iout_v_A;
-    m->acc_pout_w += cpu1->vout_w_V * cpu1->iout_w_A;
-    m->acc_pin_r  += cpu1->vin_r_V  * cpu1->iin_r_A;
-    m->acc_pin_y  += cpu1->vin_y_V  * cpu1->iin_y_A;
-    m->acc_pin_b  += cpu1->vin_b_V  * cpu1->iin_b_A;
-
-    m->acc_count++;
-
-    /* -------------------------------------------------------------------
-     * Step C: End of cycle – snapshot mean-squares, publish power totals
-     *         (no sqrt), reset accumulators, schedule deferred sqrtf.
-     * ------------------------------------------------------------------ */
-    if(m->acc_count >= m->acc_cycle_samples)
-    {
-        float inv_n = 1.0f / (float)m->acc_count;
-
-        /* Save mean-squares; sqrtf applied in steps 1–6 above */
-        m->ms_vout_u    = m->acc_vout_u    * inv_n;
-        m->ms_vout_v    = m->acc_vout_v    * inv_n;
-        m->ms_vout_w    = m->acc_vout_w    * inv_n;
-        m->ms_iout_u    = m->acc_iout_u    * inv_n;
-        m->ms_iout_v    = m->acc_iout_v    * inv_n;
-        m->ms_iout_w    = m->acc_iout_w    * inv_n;
-        m->ms_vin_r     = m->acc_vin_r     * inv_n;
-        m->ms_vin_y     = m->acc_vin_y     * inv_n;
-        m->ms_vin_b     = m->acc_vin_b     * inv_n;
-        m->ms_vbypass_r = m->acc_vbypass_r * inv_n;
-        m->ms_vbypass_y = m->acc_vbypass_y * inv_n;
-        m->ms_vbypass_b = m->acc_vbypass_b * inv_n;
-        m->ms_vinv_u    = m->acc_vinv_u    * inv_n;
-        m->ms_vinv_v    = m->acc_vinv_v    * inv_n;
-        m->ms_vinv_w    = m->acc_vinv_w    * inv_n;
-        m->ms_iin_r     = m->acc_iin_r     * inv_n;
-        m->ms_iin_y     = m->acc_iin_y     * inv_n;
-        m->ms_iin_b     = m->acc_iin_b     * inv_n;
-        m->ms_ibypass_r = m->acc_ibypass_r * inv_n;
-        m->ms_ibypass_y = m->acc_ibypass_y * inv_n;
-        m->ms_ibypass_b = m->acc_ibypass_b * inv_n;
-        m->ms_ibridge_inv_u  = m->acc_ibridge_inv_u  * inv_n;
-        m->ms_ibridge_inv_v  = m->acc_ibridge_inv_v  * inv_n;
-        m->ms_ibridge_inv_w  = m->acc_ibridge_inv_w  * inv_n;
-        m->ms_ibridge_rect_r = m->acc_ibridge_rect_r * inv_n;
-        m->ms_ibridge_rect_y = m->acc_ibridge_rect_y * inv_n;
-        m->ms_ibridge_rect_b = m->acc_ibridge_rect_b * inv_n;
-
-        /* Active power needs no sqrt; publish immediately */
-        m->pout_u_kW     = m->acc_pout_u * inv_n * 0.001f;
-        m->pout_v_kW     = m->acc_pout_v * inv_n * 0.001f;
-        m->pout_w_kW     = m->acc_pout_w * inv_n * 0.001f;
-        m->pout_total_kW = m->pout_u_kW + m->pout_v_kW + m->pout_w_kW;
-        m->pin_total_kW  = (m->acc_pin_r + m->acc_pin_y + m->acc_pin_b) * inv_n * 0.001f;
-
-        /* Reset accumulators so next cycle starts immediately */
-        m->acc_vout_u = 0.0f; m->acc_vout_v = 0.0f; m->acc_vout_w = 0.0f;
-        m->acc_iout_u = 0.0f; m->acc_iout_v = 0.0f; m->acc_iout_w = 0.0f;
-        m->acc_vin_r  = 0.0f; m->acc_vin_y  = 0.0f; m->acc_vin_b  = 0.0f;
-        m->acc_vbypass_r = 0.0f; m->acc_vbypass_y = 0.0f; m->acc_vbypass_b = 0.0f;
-        m->acc_vinv_u = 0.0f; m->acc_vinv_v = 0.0f; m->acc_vinv_w = 0.0f;
-        m->acc_iin_r  = 0.0f; m->acc_iin_y  = 0.0f; m->acc_iin_b  = 0.0f;
-        m->acc_ibypass_r = 0.0f; m->acc_ibypass_y = 0.0f; m->acc_ibypass_b = 0.0f;
-        m->acc_ibridge_inv_u = 0.0f; m->acc_ibridge_inv_v = 0.0f; m->acc_ibridge_inv_w = 0.0f;
-        m->acc_ibridge_rect_r = 0.0f; m->acc_ibridge_rect_y = 0.0f; m->acc_ibridge_rect_b = 0.0f;
-        m->acc_pout_u = 0.0f; m->acc_pout_v = 0.0f; m->acc_pout_w = 0.0f;
-        m->acc_pin_r  = 0.0f; m->acc_pin_y  = 0.0f; m->acc_pin_b  = 0.0f;
-        m->acc_count  = 0U;
-
-        /* Trigger deferred sqrtf starting next call */
-        m->rms_step = 1U;
-    }
-
-    /* -------------------------------------------------------------------
-     * Step 3: Update instantaneous DC / battery values from CPU1 snapshot
+     * Step D: Update instantaneous DC / battery values from CPU1 snapshot
      * ------------------------------------------------------------------ */
     m->vdc_total_V = cpu1->vdc_total_V;
     m->vdc_pos_V   = cpu1->vdc_pos_V;
@@ -375,7 +347,10 @@ void Meter_Sample(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
     }
 
     /* -------------------------------------------------------------------
-     * Step 4: Frequency tracking
+     * Step E: Frequency tracking -- unchanged (CPU1 SPLL / own zero-
+     * crossing detector), deliberately not replaced with the sine
+     * analyzers' .acFreqAvg (100-cycle/~2s cadence -- too slow for these
+     * fields' existing consumers). See file header.
      * ------------------------------------------------------------------ */
     {
         uint16_t grid_valid = (m->vin_avg_rms_V > METER_MIN_VALID_FREQ_V_RMS) ? 1U : 0U;

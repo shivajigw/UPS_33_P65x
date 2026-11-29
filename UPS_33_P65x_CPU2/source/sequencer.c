@@ -5,8 +5,12 @@
  *
  * States:
  *   SEQ_INIT          Power-on; wait for CPU1 IPC handshake
- *   SEQ_IDLE          All power stages off; awaiting start command
- *   SEQ_RECT_STARTING Rectifier enabled; wait for DC bus to charge
+ *   SEQ_IDLE          Inverter/output off, awaiting start command -- the
+ *                      rectifier and battery charging may already be
+ *                      running here (see below)
+ *   SEQ_RECT_STARTING Confirming the DC bus is up before starting the
+ *                      inverter (often near-instant -- the rectifier may
+ *                      already be running from well before Start)
  *   SEQ_DC_BUS_OK     DC bus at reference; ready to start inverter
  *   SEQ_INV_STARTING  Inverter enabled; voltage ramp to reference
  *   SEQ_NORMAL        Full UPS operation (inverter on output, battery float)
@@ -15,8 +19,18 @@
  *   SEQ_XFER_TO_INV   Transferring from bypass back to inverter (sync required)
  *   SEQ_XFER_TO_BYP   Transferring from inverter to bypass
  *   SEQ_BATT_LOW      Battery near shutdown threshold; send alert
- *   SEQ_SHUTDOWN      Controlled shutdown (inverter ramp-down, open contactor)
+ *   SEQ_SHUTDOWN      Controlled shutdown of the inverter/output only
  *   SEQ_FAULT         Hard fault; all stages off; wait for manual reset
+ *
+ * Start/Stop (s_start_cmd/s_stop_cmd) gate the inverter/output only. The
+ * rectifier (DC bus) and buck-boost (battery charging) run autonomously
+ * whenever grid is present and the system isn't faulted/initializing --
+ * even before Start is pressed and even after Stop -- so the battery and
+ * DC bus stay maintained independent of whether the UPS output is
+ * commanded on. See the policy block at the top of Seq_Step(). A tripped
+ * rectifier (precharge failure or other rectifier fault) does not auto-
+ * retry; it requires an explicit fault-reset command, same as any other
+ * latched fault.
  *
  * Called from ISR_CPU2_TIMER0 every 1 ms.
  ******************************************************************************/
@@ -34,13 +48,16 @@ const char * const SEQ_STATE_NAMES[SEQ_NUM_STATES] = {
 };
 
 /* Timeout counters (in 1ms ticks) */
-#define SEQ_RECT_START_TIMEOUT_MS   5000U   /* DC bus must charge in 5 s      */
+/* SEQ_RECT_START_TIMEOUT_MS removed -- was a redundant outer backstop for
+ * SEQ_RECT_STARTING, in case rect_sequencer.c itself hung and never
+ * reported RECT_SEQ_RUNNING/RECT_SEQ_TRIP. Now that a precharge timeout
+ * is a real, correctly-latched fault there (precharge_fail_latched,
+ * RectSeqCtrl_t), rect_sequencer.c is guaranteed to reach one of those two
+ * states within its own bounded worst case (~9.1s) -- matches
+ * UPS_Rect_P65x, which has no equivalent outer watchdog either. */
 #define SEQ_INV_START_TIMEOUT_MS    2000U   /* Inverter must start in 2 s     */
 #define SEQ_XFER_TIMEOUT_MS          500U   /* Transfer must complete in 500ms */
 #define SEQ_SHUTDOWN_TIMEOUT_MS     3000U   /* Shutdown sequence 3 s          */
-
-/* DC bus 'charged' threshold: 95% of reference */
-#define DC_BUS_CHARGED_RATIO        0.95f
 
 /* Input voltage 'present' threshold */
 #define INPUT_VOLT_PRESENT_V        180.0f  /* Phase RMS must exceed this     */
@@ -56,15 +73,14 @@ static uint16_t s_bypass_cmd     = 0U;     /* Manual bypass command          */
 static uint16_t s_reset_cmd      = 0U;     /* Fault reset command            */
 
 extern volatile uint16_t g_pending_cmd;
+extern RectSeqCtrl_t     g_rectseq;
 
-/* GPIO helpers for contactors (CPU1 owns these GPIOs; CPU2 must IPC command) */
-/* These direct GPIO calls are valid only if CPU2 takes ownership; else use IPC */
-static inline void InputContactor_Close(void)   { GPIO_writePin(86U, 1U); }
-static inline void InputContactor_Open(void)    { GPIO_writePin(86U, 0U); }
-static inline void OutputContactor_Close(void)  { GPIO_writePin(62U, 1U); }
-static inline void OutputContactor_Open(void)   { GPIO_writePin(62U, 0U); }
-static inline void STSW_Close(void)             { GPIO_writePin(48U, 1U); }
-static inline void STSW_Open(void)              { GPIO_writePin(48U, 0U); }
+/* GPIO ownership: rectifier input contactors (85/86) and output
+ * contactor/STSW (34/17/48) are all CPU2-owned now. This file only sets
+ * g_rectseq.enable_req below (rect_sequencer.c drives GPIO85/86 directly);
+ * bypass_sequencer.c drives GPIO34/17/48 directly, reacting to this
+ * sequencer's own seq_state (published below, every call) and
+ * cmd_close_stsw/cmd_open_stsw. */
 
 /* ============================================================================
  * Seq_Init()
@@ -92,16 +108,58 @@ void Seq_SetResetCmd(void) { s_reset_cmd  = 1U; }
 void Seq_Step(SequencerState_t *state,
               const MeteringData_t *m,
               const Cpu1ToCpu2_t   *cpu1,
-              Cpu2ToCpu1_t         *cmd)
+              Cpu2ToCpu1_t         *cmd,
+              uint32_t             cpu2_fault_flags)
 {
+    /* cmd_start_rectifier/cmd_stop_rectifier are no longer written here --
+     * the rectifier precharge sequencer is local to CPU2 now, driven
+     * directly via g_rectseq.enable_req below (see ipc_shared.h). */
     cmd->cmd_start_inverter  = 0U;
     cmd->cmd_stop_inverter   = 0U;
-    cmd->cmd_start_rectifier = 0U;
-    cmd->cmd_stop_rectifier  = 0U;
     cmd->cmd_start_bb        = 0U;
     cmd->cmd_stop_bb         = 0U;
     cmd->cmd_fault_reset     = 0U;
     cmd->cmd_emergency_stop  = 0U;
+
+    /* -----------------------------------------------------------------------
+     * Autonomous rectifier + battery-charging policy -- runs every tick,
+     * independent of *state (except INIT/FAULT, where everything must stay
+     * off) and independent of the start/stop command below, which now only
+     * gates the inverter/output. The rectifier keeps the DC bus and battery
+     * maintained whenever grid is present -- even before Start is pressed
+     * and even after Stop -- and rect_sequencer.c's own WAIT_GRID state
+     * naturally holds (harmlessly) until grid is actually present/locked,
+     * so no separate grid-presence check is needed here. Buck-boost
+     * charging follows the DC bus the same way, excluded only while
+     * SEQ_BATT_MODE has it in DISCHARGE mode instead (driven by
+     * ApplyCpu2StageState() on CPU1, reacting to that seq_state).
+     * -------------------------------------------------------------------- */
+    if(*state != SEQ_INIT && *state != SEQ_FAULT)
+    {
+        g_rectseq.enable_req = 1U;
+        /* vdc_ref_V is deliberately NOT written here. Rectifier_Init() on
+         * CPU1 already seeds a sane boot default (DC_BUS_DEFAULT_REF_V),
+         * and the real, Modbus-settable DC bus reference is
+         * rect_dc_voltage_ref_V -> Rectifier_ApplyParams() (relayed on
+         * every Modbus write via IPC_FLAG_CPU2_PARAM_UPDATE). An earlier
+         * version of this block hardcoded cmd->vdc_ref_V = 800.0f every
+         * tick here -- that fed the *other*, legacy vdc_ref_V field via
+         * ApplyCpu2CommandUpdate()'s Rectifier_SetVdcRef(), continuously
+         * overwriting whatever the operator set via Modbus within ~1ms.
+         * The sequencer has no business competing with that path. */
+
+        if((*state != SEQ_BATT_MODE) && (g_rectseq.state == RECT_SEQ_RUNNING))
+        {
+            cmd->cmd_start_bb        = 1U;
+            cmd->batt_chg_curr_ref_A = 10.0f;   /* Default charge current */
+            cmd->batt_chg_volt_ref_V = 552.0f;  /* CV charge voltage      */
+            g_pending_cmd = 1U;
+        }
+    }
+    else
+    {
+        g_rectseq.enable_req = 0U;
+    }
 
     s_state_timer_ms++;
 
@@ -121,20 +179,16 @@ void Seq_Step(SequencerState_t *state,
             break;
 
         /* ---------------------------------------------------------------
-         * IDLE: Wait for start command
+         * IDLE: Wait for start command. The rectifier (and buck-boost
+         * charging, once the bus is up) may already be running here --
+         * the autonomous policy above runs regardless of this state --
+         * so by the time Start is pressed, SEQ_RECT_STARTING below may
+         * pass through almost immediately.
          * ------------------------------------------------------------- */
         case SEQ_IDLE:
             if(s_start_cmd)
             {
                 s_start_cmd = 0U;
-                /* Open all contactors, then enable rectifier */
-                InputContactor_Open();
-                OutputContactor_Open();
-                STSW_Open();
-                /* Command CPU1 to start rectifier */
-                cmd->cmd_start_rectifier = 1U;
-                cmd->vdc_ref_V           = 800.0f;   /* Default reference     */
-                g_pending_cmd = 1U;
                 next_state = SEQ_RECT_STARTING;
                 s_state_timer_ms = 0U;
             }
@@ -144,23 +198,23 @@ void Seq_Step(SequencerState_t *state,
          * RECT_STARTING: Rectifier PWM on, wait for DC bus to charge
          * ------------------------------------------------------------- */
         case SEQ_RECT_STARTING:
-            if(s_state_timer_ms > 200U)   /* Wait 200ms before closing input contactor */
-            {
-                InputContactor_Close();
-            }
-            if(m->vdc_total_V >= cmd->vdc_ref_V * DC_BUS_CHARGED_RATIO)
+            /* rect_sequencer.c closes the SS then main contactor itself,
+             * gated on grid lock and the DC bus actually reaching its
+             * precharge threshold, then releases rectifier PWM -- its own
+             * RECT_SEQ_RUNNING/RECT_SEQ_TRIP state is the authoritative
+             * completion signal, not a raw vdc_total_V read here (which
+             * could cross DC_BUS_CHARGED_RATIO before the main contactor
+             * has even closed). No outer timeout needed here any more --
+             * a precharge timeout is now a real, correctly-latched fault
+             * inside rect_sequencer.c itself (precharge_fail_latched), so
+             * RECT_SEQ_TRIP is guaranteed within its own bounded worst
+             * case; this just has to notice it. */
+            if(g_rectseq.state == RECT_SEQ_RUNNING)
             {
                 next_state = SEQ_DC_BUS_OK;
                 s_state_timer_ms = 0U;
             }
-            else if(s_state_timer_ms > SEQ_RECT_START_TIMEOUT_MS)
-            {
-                /* DC bus not charged in time – fault */
-                next_state = SEQ_FAULT;
-                s_state_timer_ms = 0U;
-            }
-            /* Fault from CPU1 */
-            if(cpu1->fault_flags || cpu1->fault_flags_ext)
+            else if(g_rectseq.state == RECT_SEQ_TRIP)
             {
                 next_state = SEQ_FAULT;
                 s_state_timer_ms = 0U;
@@ -186,14 +240,13 @@ void Seq_Step(SequencerState_t *state,
         case SEQ_INV_STARTING:
             if(m->vout_avg_rms_V >= OUTPUT_VOLT_OK_V)
             {
-                /* Output OK – close output contactor and switch to output   */
-                OutputContactor_Close();
-                STSW_Close();
-                /* Start battery charger */
-                cmd->cmd_start_bb            = 1U;
-                cmd->batt_chg_curr_ref_A     = 10.0f;   /* Default charge current */
-                cmd->batt_chg_volt_ref_V     = 552.0f;  /* CV charge voltage      */
-                g_pending_cmd = 1U;
+                /* Output OK -- BypassTransferStep() (main_cpu1.c) closes the
+                 * real output contactor on its own once it sees g_inv.enabled
+                 * && output_ok && bypass off; STSW stays open here since this
+                 * is a fresh inverter start, not a transfer from bypass.
+                 * Battery charging is already running autonomously by now
+                 * (the policy above started it as soon as the DC bus came
+                 * up, independent of the inverter) -- nothing to start here. */
                 next_state = SEQ_NORMAL;
                 s_state_timer_ms = 0U;
             }
@@ -202,7 +255,6 @@ void Seq_Step(SequencerState_t *state,
                 next_state = SEQ_FAULT;
                 s_state_timer_ms = 0U;
             }
-            if(cpu1->fault_flags || cpu1->fault_flags_ext) { next_state = SEQ_FAULT; }
             break;
 
         /* ---------------------------------------------------------------
@@ -213,16 +265,12 @@ void Seq_Step(SequencerState_t *state,
             /* Mains failure detection */
             if(m->vin_avg_rms_V < INPUT_VOLT_LOST_V)
             {
-                /* Mains lost – inverter continues from battery */
-                cmd->cmd_stop_rectifier = 1U;
-                g_pending_cmd = 1U;
+                /* Mains lost – inverter continues from battery. The
+                 * rectifier itself keeps enable_req=1 (autonomous policy
+                 * above) and simply sits in RECT_SEQ_WAIT_GRID until grid
+                 * returns -- this transition is only about the overall
+                 * sequencer/inverter side. */
                 next_state = SEQ_BATT_MODE;
-                s_state_timer_ms = 0U;
-            }
-            /* CPU1 hardware fault */
-            if(cpu1->fault_flags || cpu1->fault_flags_ext)
-            {
-                next_state = SEQ_FAULT;
                 s_state_timer_ms = 0U;
             }
             /* Manual bypass request */
@@ -256,15 +304,15 @@ void Seq_Step(SequencerState_t *state,
                 next_state = SEQ_SHUTDOWN;
                 s_state_timer_ms = 0U;
             }
-            /* Mains restored */
+            /* Mains restored -- the rectifier has been trying continuously
+             * the whole time (autonomous policy above), so it may already
+             * be at RECT_SEQ_RUNNING by now; this just resumes the overall
+             * sequencer/inverter side. */
             if(m->vin_avg_rms_V > INPUT_VOLT_PRESENT_V && s_state_timer_ms > 2000U)
             {
-                cmd->cmd_start_rectifier = 1U;
-                g_pending_cmd = 1U;
                 next_state = SEQ_RECT_STARTING;
                 s_state_timer_ms = 0U;
             }
-            if(cpu1->fault_flags || cpu1->fault_flags_ext) { next_state = SEQ_FAULT; }
             if(s_stop_cmd)        { s_stop_cmd = 0U; next_state = SEQ_SHUTDOWN; }
             break;
 
@@ -284,12 +332,16 @@ void Seq_Step(SequencerState_t *state,
          * XFER_TO_BYP: Transfer from inverter to bypass (sync first)
          * ------------------------------------------------------------- */
         case SEQ_XFER_TO_BYP:
+            /* BypassTransferStep() (main_cpu1.c) runs the actual transfer --
+             * it reads this sequencer's own seq_state (published below,
+             * every call) as its transfer_request condition, and drives the
+             * STSW/output-contactor GPIOs itself with proper bus-confirmation
+             * and overlap timing. This state only needs to request sync and
+             * wait for CPU1 to report it complete (or time out). */
             cmd->bypass_sync_request = 1U;
             /* Wait for CPU1 to signal sync complete */
             if(cpu1->status_flags & CPU1_STATUS_BYPASS_SYNC)
             {
-                STSW_Open();       /* Open inverter static switch            */
-                /* TODO: close bypass static switch (if separate GPIO)        */
                 cmd->bypass_sync_request = 0U;
                 next_state = SEQ_BYPASS;
                 s_state_timer_ms = 0U;
@@ -297,7 +349,6 @@ void Seq_Step(SequencerState_t *state,
             else if(s_state_timer_ms > SEQ_XFER_TIMEOUT_MS)
             {
                 /* Sync timed out – force transfer anyway */
-                STSW_Open();
                 next_state = SEQ_BYPASS;
                 s_state_timer_ms = 0U;
             }
@@ -307,10 +358,13 @@ void Seq_Step(SequencerState_t *state,
          * XFER_TO_INV: Transfer from bypass to inverter
          * ------------------------------------------------------------- */
         case SEQ_XFER_TO_INV:
+            /* Same note as XFER_TO_BYP -- BypassTransferStep() drives the
+             * actual retransfer (output contactor + STSW + overlap timing)
+             * from this sequencer's seq_state; nothing to do here but
+             * request sync and wait. */
             cmd->bypass_sync_request = 1U;
             if(cpu1->status_flags & CPU1_STATUS_BYPASS_SYNC)
             {
-                STSW_Close();
                 cmd->bypass_sync_request = 0U;
                 next_state = SEQ_NORMAL;
                 s_state_timer_ms = 0U;
@@ -334,37 +388,33 @@ void Seq_Step(SequencerState_t *state,
             {
                 next_state = SEQ_BATT_MODE;  /* SOC recovered                */
             }
-            if(cpu1->fault_flags || cpu1->fault_flags_ext) { next_state = SEQ_FAULT; }
             break;
 
         /* ---------------------------------------------------------------
-         * SHUTDOWN: Controlled shutdown sequence
+         * SHUTDOWN: Controlled shutdown of the inverter/output only.
+         * Stop now only gates the inverter -- the rectifier and buck-
+         * boost (battery charging) keep running autonomously (policy
+         * above), same as they do in SEQ_IDLE. Previously also stopped
+         * the rectifier (old Phase 3) and buck-boost (old Phase 4); both
+         * removed.
          * ------------------------------------------------------------- */
         case SEQ_SHUTDOWN:
             if(s_state_timer_ms < 1000U)
             {
-                /* Phase 1: Open output contactor (disconnect load)          */
-                OutputContactor_Open();
-                STSW_Open();
+                /* Phase 1: settle (1 s). Nothing to do here -- the output
+                 * contactor opens as part of Inverter_Disable() in Phase 2
+                 * below, not ahead of it; a true break-before-stop sequence
+                 * would need a dedicated pre-stop IPC step. */
             }
             else if(s_state_timer_ms < 2000U)
             {
-                /* Phase 2: Stop inverter                                    */
+                /* Phase 2: Stop inverter -- Inverter_Disable() (CPU1) opens
+                 * the output contactor itself. */
                 cmd->cmd_stop_inverter = 1U;
-                g_pending_cmd = 1U;
-            }
-            else if(s_state_timer_ms < 3000U)
-            {
-                /* Phase 3: Stop rectifier                                   */
-                cmd->cmd_stop_rectifier = 1U;
-                InputContactor_Open();
                 g_pending_cmd = 1U;
             }
             else
             {
-                /* Phase 4: Stop buck-boost                                  */
-                cmd->cmd_stop_bb = 1U;
-                g_pending_cmd = 1U;
                 next_state = SEQ_IDLE;
                 s_state_timer_ms = 0U;
             }
@@ -374,17 +424,25 @@ void Seq_Step(SequencerState_t *state,
          * FAULT: All stages off; wait for manual reset
          * ------------------------------------------------------------- */
         case SEQ_FAULT:
+            /* Prot_TripAll() (CPU1) opens the output contactor and bypass
+             * STSW itself on every fault path, including this emergency-
+             * stop command; rect_sequencer.c opens the input-side
+             * contactors on any latched fault independently (its own
+             * fault check at the top of RectSeq_Step(), same as this one).
+             * g_rectseq.enable_req is already forced 0 here by the
+             * autonomous policy above (its *state==SEQ_FAULT exclusion). */
             cmd->cmd_emergency_stop = 1U;
             g_pending_cmd = 1U;
-            OutputContactor_Open();
-            InputContactor_Open();
-            STSW_Open();
             if(s_reset_cmd)
             {
                 s_reset_cmd = 0U;
                 cmd->cmd_fault_reset    = 1U;
                 cmd->cmd_emergency_stop = 0U;
                 g_pending_cmd = 1U;
+                /* Direct equivalent of UPS_Rect_P65x's Reset_cmd handler
+                 * clearing FW1.Precharge_Fail (sm_rec.c) -- the one place
+                 * this latch is allowed to clear. */
+                g_rectseq.precharge_fail_latched = 0U;
                 next_state = SEQ_IDLE;
                 s_state_timer_ms = 0U;
             }
@@ -393,6 +451,26 @@ void Seq_Step(SequencerState_t *state,
         default:
             next_state = SEQ_FAULT;
             break;
+    }
+
+    /* Consolidated fault check -- covers both CPU1's hardware faults
+     * (relayed via IPC) and CPU2's own independent fault detection
+     * (ProtLogic_Step(), ISR_CPU2_TIMER0 -- DC OV/UV, input/output OV/UV,
+     * overload, overtemp, battery OV/UV, CPU1-comms-loss), plus a
+     * rectifier precharge timeout specifically (RectSeq_Step() sets only
+     * g_rectseq.state = RECT_SEQ_TRIP for that case, no fault-flag bit of
+     * its own yet -- see Phase 3's planned cmd_fault_code). SEQ_IDLE is
+     * no longer excluded: the rectifier (and battery charging) now run
+     * autonomously there too (independent of start/stop), so a fault
+     * during that background operation is real and must be visible, not
+     * silently left showing "IDLE". Applied uniformly to every state
+     * except the terminal ones where it's meaningless (already in FAULT,
+     * or still establishing the CPU1 IPC link in INIT). */
+    if(((cpu1->fault_flags || cpu1->fault_flags_ext || cpu2_fault_flags ||
+         (g_rectseq.state == RECT_SEQ_TRIP))) &&
+       *state != SEQ_FAULT && *state != SEQ_INIT)
+    {
+        next_state = SEQ_FAULT;
     }
 
     /* Publish sequencer state via IPC for CPU1 */

@@ -1,7 +1,7 @@
 /*******************************************************************************
  * hmi_comm.c
  * TMS320F28P650DK8  -  UPS_33_P65x  CPU2
- * HMI Modbus RTU Slave - SCIA (GPIO12 TX pin4, GPIO13 RX pin5, GPIO53 DE pin97)
+ * HMI Modbus RTU Slave - SCIB (GPIO14 TX pin6, GPIO11 RX pin2, GPIO51 DE pin95)
  * Baud rate: 38400, 8N1
  *
  * Supported Modbus functions:
@@ -73,7 +73,7 @@
                                              CPU1_FAULT_INV_OL | \
                                              CPU1_FAULT_RECT_CUR_IMBAL)
 
-#define HMI_RS485_GPIO_BIT       (1UL << (53U - 32U))
+#define HMI_RS485_GPIO_BIT       (1UL << (51U - 32U))
 
 static inline void HMI_TxEnable(void)
 {
@@ -336,14 +336,14 @@ static void HMI_ApplySeqCommandCoil(uint16_t coil_addr, uint16_t value)
 }
 void HMI_Init(void)
 {
-    SCI_setConfig(SCIA_BASE, LSPCLK_HZ, HMI_BAUD,
+    SCI_setConfig(SCIB_BASE, LSPCLK_HZ, HMI_BAUD,
                   SCI_CONFIG_WLEN_8 | SCI_CONFIG_STOP_ONE | SCI_CONFIG_PAR_NONE);
-    SCI_enableFIFO(SCIA_BASE);
-    SCI_setFIFOInterruptLevel(SCIA_BASE, SCI_FIFO_TX0, SCI_FIFO_RX1);
-    SCI_resetRxFIFO(SCIA_BASE);
-    SCI_resetTxFIFO(SCIA_BASE);
-    SCI_resetChannels(SCIA_BASE);
-    SCI_enableModule(SCIA_BASE);
+    SCI_enableFIFO(SCIB_BASE);
+    SCI_setFIFOInterruptLevel(SCIB_BASE, SCI_FIFO_TX0, SCI_FIFO_RX1);
+    SCI_resetRxFIFO(SCIB_BASE);
+    SCI_resetTxFIFO(SCIB_BASE);
+    SCI_resetChannels(SCIB_BASE);
+    SCI_enableModule(SCIB_BASE);
 
     HMI_RxEnable();
 
@@ -494,6 +494,23 @@ static void HMI_UpdateInputRegs(void)
     m->cla_utilization    = Cpu1ToCpu2Data.cla_util_pct10;
     m->cpu1_fault_lo2     = (uint16_t)(Cpu1ToCpu2Data.fault_flags_ext & 0xFFFFUL);
     m->cpu1_fault_hi2     = (uint16_t)(Cpu1ToCpu2Data.fault_flags_ext >> 16U);
+
+    m->vin_ry_vll_rms  = HMI_ToU16_0p1_U(g_meter.vin_ry_vll_rms_V);
+    m->vin_yb_vll_rms  = HMI_ToU16_0p1_U(g_meter.vin_yb_vll_rms_V);
+    m->vin_br_vll_rms  = HMI_ToU16_0p1_U(g_meter.vin_br_vll_rms_V);
+    m->vout_uv_vll_rms = HMI_ToU16_0p1_U(g_meter.vout_uv_vll_rms_V);
+    m->vout_vw_vll_rms = HMI_ToU16_0p1_U(g_meter.vout_vw_vll_rms_V);
+    m->vout_wu_vll_rms = HMI_ToU16_0p1_U(g_meter.vout_wu_vll_rms_V);
+
+    m->pin_r_kW  = HMI_ToU16Scaled_U(g_meter.pin_r_kW, 100.0f);
+    m->pin_y_kW  = HMI_ToU16Scaled_U(g_meter.pin_y_kW, 100.0f);
+    m->pin_b_kW  = HMI_ToU16Scaled_U(g_meter.pin_b_kW, 100.0f);
+    m->pin_r_pf  = HMI_ToU16Scaled_U(g_meter.pin_r_pf, 1000.0f);
+    m->pin_y_pf  = HMI_ToU16Scaled_U(g_meter.pin_y_pf, 1000.0f);
+    m->pin_b_pf  = HMI_ToU16Scaled_U(g_meter.pin_b_pf, 1000.0f);
+    m->pout_u_pf = HMI_ToU16Scaled_U(g_meter.pout_u_pf, 1000.0f);
+    m->pout_v_pf = HMI_ToU16Scaled_U(g_meter.pout_v_pf, 1000.0f);
+    m->pout_w_pf = HMI_ToU16Scaled_U(g_meter.pout_w_pf, 1000.0f);
 }
 
 static void HMI_FC03_ReadHolding(void)
@@ -800,7 +817,7 @@ void HMI_Comm_10ms(const MeteringData_t *m, SequencerState_t state)
 
     if(s_hmi_tx_shift_wait != 0U)
     {
-        if(SCI_isTransmitterBusy(SCIA_BASE))
+        if(SCI_isTransmitterBusy(SCIB_BASE))
         {
             return;
         }
@@ -817,8 +834,8 @@ void HMI_Comm_10ms(const MeteringData_t *m, SequencerState_t state)
 
     if(s_hmi_tx_guard_ticks > 0U)
     {
-        SCI_resetRxFIFO(SCIA_BASE);
-        SCI_clearInterruptStatus(SCIA_BASE, SCI_INT_RXFF);
+        SCI_resetRxFIFO(SCIB_BASE);
+        SCI_clearInterruptStatus(SCIB_BASE, SCI_INT_RXFF);
         s_hmi_rx_len = 0U;
         s_hmi_rx_silence = 0U;
         s_hmi_rx_timeout = 0U;
@@ -840,8 +857,8 @@ void HMI_Comm_10ms(const MeteringData_t *m, SequencerState_t state)
     {
         if(++s_hmi_rx_timeout >= HMI_RX_TIMEOUT_TICKS)
         {
-            SCI_resetRxFIFO(SCIA_BASE);
-            SCI_clearInterruptStatus(SCIA_BASE, SCI_INT_RXFF);
+            SCI_resetRxFIFO(SCIB_BASE);
+            SCI_clearInterruptStatus(SCIB_BASE, SCI_INT_RXFF);
             s_hmi_rx_len = 0U;
             s_hmi_rx_silence = 0U;
             s_hmi_rx_timeout = 0U;
@@ -853,19 +870,19 @@ void HMI_Comm_10ms(const MeteringData_t *m, SequencerState_t state)
         s_hmi_rx_timeout = 0U;
     }
 
-    while(SCI_getRxFIFOStatus(SCIA_BASE) != SCI_FIFO_RX0)
+    while(SCI_getRxFIFOStatus(SCIB_BASE) != SCI_FIFO_RX0)
     {
-        uint16_t rxst = SCI_getRxStatus(SCIA_BASE);
-        uint16_t rxbyte = SCI_readCharNonBlocking(SCIA_BASE);
+        uint16_t rxst = SCI_getRxStatus(SCIB_BASE);
+        uint16_t rxbyte = SCI_readCharNonBlocking(SCIB_BASE);
 
         if((rxst & SCI_RXSTATUS_ERROR) != 0U)
         {
             g_hmi_sci_error_count++;
-            SCI_performSoftwareReset(SCIA_BASE);
-            SCI_resetRxFIFO(SCIA_BASE);
-            SCI_resetTxFIFO(SCIA_BASE);
-            SCI_resetChannels(SCIA_BASE);
-            SCI_enableModule(SCIA_BASE);
+            SCI_performSoftwareReset(SCIB_BASE);
+            SCI_resetRxFIFO(SCIB_BASE);
+            SCI_resetTxFIFO(SCIB_BASE);
+            SCI_resetChannels(SCIB_BASE);
+            SCI_enableModule(SCIB_BASE);
             HMI_RxEnable();
             s_hmi_rx_len = 0U;
             s_hmi_rx_silence = 0U;
@@ -881,7 +898,7 @@ void HMI_Comm_10ms(const MeteringData_t *m, SequencerState_t state)
         }
         else
         {
-            SCI_resetRxFIFO(SCIA_BASE);
+            SCI_resetRxFIFO(SCIB_BASE);
             s_hmi_rx_len = 0U;
             s_hmi_rx_silence = 0U;
             s_hmi_rx_timeout = 0U;
@@ -889,7 +906,7 @@ void HMI_Comm_10ms(const MeteringData_t *m, SequencerState_t state)
         }
     }
 
-    SCI_clearInterruptStatus(SCIA_BASE, SCI_INT_RXFF);
+    SCI_clearInterruptStatus(SCIB_BASE, SCI_INT_RXFF);
 
     if(s_hmi_rx_len > 0U)
     {
@@ -906,11 +923,11 @@ void HMI_Task(void)
     {
         while(s_hmi_tx_ptr < s_hmi_tx_len)
         {
-            if(SCI_getTxFIFOStatus(SCIA_BASE) == SCI_FIFO_TX16)
+            if(SCI_getTxFIFOStatus(SCIB_BASE) == SCI_FIFO_TX16)
             {
                 return;
             }
-            SCI_writeCharNonBlocking(SCIA_BASE, s_hmi_tx_buf[s_hmi_tx_ptr++]);
+            SCI_writeCharNonBlocking(SCIB_BASE, s_hmi_tx_buf[s_hmi_tx_ptr++]);
         }
 
         s_hmi_tx_active = 0U;

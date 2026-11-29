@@ -35,7 +35,7 @@
  * (12–20 kHz) -- see PWM_SINGLE_UPDATE_THRESHOLD_HZ below for how the ISR/
  * ADC sampling scheme differs between them.
  *===========================================================================*/
-#define SW_FREQ_DEFAULT_HZ      6400U           /* Default switching frequency  */
+#define SW_FREQ_DEFAULT_HZ      5250U           /* Default switching frequency  */
 #define SW_FREQ_MIN_HZ          5000U           /* Minimum settable Fsw         */
 #define SW_FREQ_MAX_HZ          20000U          /* Maximum settable Fsw (20 kHz)*/
 
@@ -49,16 +49,16 @@
  * (≤6.4 kHz) stay double-update; SiC devices (12-20 kHz) use single-update. */
 #define PWM_SINGLE_UPDATE_THRESHOLD_HZ  10000U
 
-#define SAMP_FREQ_DEFAULT_HZ    (2U * SW_FREQ_DEFAULT_HZ)   /* 12.8 kHz default */
-#define TASK_1MS_FREQ_HZ        1000U           /* CPUTIMER0 1 ms task          */
+#define SAMP_FREQ_DEFAULT_HZ    (2U * SW_FREQ_DEFAULT_HZ)   /* 10.5 kHz default */
+#define TASK_1MS_FREQ_HZ        1000U           /* CPUTIMER2 1 ms task          */
 
 /* PWM period counts (up-down count → period = CPU_FREQ / (2 × Fsw))          */
-#define PWM_PERIOD_CNT_DEFAULT  (CPU_FREQ_HZ / (2U * SW_FREQ_DEFAULT_HZ))  /* 15625 @ 6.4kHz */
+#define PWM_PERIOD_CNT_DEFAULT  (CPU_FREQ_HZ / (2U * SW_FREQ_DEFAULT_HZ))  /* 19047 @ 5.25kHz */
 #define PWM_PERIOD_CNT_MIN      (CPU_FREQ_HZ / (2U * SW_FREQ_MAX_HZ))      /* 5000 @ 20kHz   */
 #define PWM_PERIOD_CNT_MAX      (CPU_FREQ_HZ / (2U * SW_FREQ_MIN_HZ))      /* 20000 @ 5kHz   */
 
-/* Timer period for 1 ms task (CPUTIMER0): 200 MHz / 1000 = 200000 - 1        */
-#define CPUTIMER0_PERIOD_CNT    (CPU_FREQ_HZ / TASK_1MS_FREQ_HZ - 1U)      /* 199999 */
+/* Timer period for 1 ms task (CPUTIMER2): 200 MHz / 1000 = 200000 - 1        */
+#define CPUTIMER2_PERIOD_CNT    (CPU_FREQ_HZ / TASK_1MS_FREQ_HZ - 1U)      /* 199999 */
 
 /*============================================================================
  * SYSTEM RATINGS
@@ -224,25 +224,34 @@ typedef enum
 
 /* --- DC Bus Overvoltage – two-tier, PER CAPACITOR (split sensing) -------- */
 /* Each NPC capacitor (positive rail and negative rail) is sensed separately.
- * Thresholds are per-capacitor, i.e. half the total bus OV level:
- *   Total OV 900 V → per-cap fast threshold 450 V
- *   Total OV 850 V → per-cap slow threshold 425 V
+ * Fast: fixed threshold AND fixed delay (not Modbus-settable) -- this
+ * board's own hardcoded value, 450 V/cap, independent of either single-
+ * board ref project's own rating. Trips rectifier, inverter, AND buck-
+ * boost together (Prot_TripAll() stops all of them unconditionally).
+ * Slow: threshold AND delay are both Modbus-settable, with separate
+ * rectifier and inverter+buck-boost (shared) settings -- see
+ * Prot_CheckDcOvSlow()/Prot_UpdateAdvParams() (protection_cpu1.c).
  * Protection trips if EITHER capacitor exceeds its threshold (catches imbalance
  * as well as bulk OV). */
 
-/* Fast (450 V per cap, 2 cycles ≈ 125–200 µs) → CLA Task1 (ADCA10 + ADCB10)
- * + CMPSS-8 COMPB (positive rail only – hardware limitation, negative rail
- * checked by CLA software path).                                              */
-#define OVERVOLT_DC_FAST_V      450.0f   /* Per-capacitor: half of 900 V total */
-#define OVERVOLT_DC_FAST_CYCLES 2U
+/* Fast → CLA Task1 (ADCA10 + ADCB10), EMA-filtered (alpha=0.9, fixed) then
+ * compared every tick -- filter method matches UPS_Rect_P65x's
+ * filterAndCheckForBusOverVoltage(); threshold is this board's own fixed
+ * 450 V/cap, not Modbus-settable. */
+#define OVERVOLT_DC_FAST_V      450.0f   /* Per-capacitor, fixed */
 
-/* Slow (425 V per cap, configurable delay) → ISR_EPWM1 (2×Fsw)
+/* Slow (configurable delay) → ISR_EPWM1 (2×Fsw)
  * Checked on both vdc_pos_V and vdc_neg_V individually.                      */
 #define OVERVOLT_DC_SLOW_V      425.0f   /* Per-capacitor: half of 850 V total */
 #define OVERVOLT_DC_SLOW_CYCLES 10U      /* 10 × 100 µs = 1 ms default        */
 
 /* DC Bus Undervoltage – per capacitor (half of 650 V total)                 */
 #define UNDERVOLT_DC_V          325.0f   /* Per-capacitor: half of 650 V total */
+/* Hysteresis margin above UNDERVOLT_DC_V (or its Modbus-settable override,
+ * inv_dc_uv_level_V) before Prot_CheckInverterDcUv() auto-restarts the
+ * inverter -- without this, recovery would re-trigger right at the trip
+ * threshold since dc_uv_percap_V defaults to exactly half of dc_ok_total_V. */
+#define DC_UV_RECOVERY_MARGIN_V 10.0f
 
 /* --- Temperature ------------------------------------------------------- */
 #define OT_IGBT_TRIP_C          85.0f
@@ -341,6 +350,12 @@ typedef enum
 #define INV_BLOCK               10U      /* DO - Inv Block                     */
 #define BB_BLOCK                38U      /* DO - BB Block                      */
 #define DCBAL_BLOCK             30U      /* DO - DCBal Block                   */
+
+/* Output contactor / bypass STSW -- same GPIOs as SetOutputContactor()/
+ * SetBypassStsw() (main_cpu1.c), both active-high (1=closed, 0=open). */
+#define OUTPUT_CON_GPIO         34U      /* DO - Output contactor (Inv STSW)   */
+#define BYP_STSW_GPIO1          17U      /* DO - Bypass STSW (paired w/ 48)    */
+#define BYP_STSW_GPIO2          48U      /* DO - Bypass STSW (paired w/ 17)    */
 
 /*============================================================================
  * PARALLEL BUS GPIO ASSIGNMENTS  (see parallel_sync.h)
@@ -446,7 +461,10 @@ typedef enum
 #define FAN_PWM_PERIOD_CNT      (CPU_FREQ_HZ / FAN_PWM_FREQ_HZ)             /* 8000 */
 #define FAN_PWM_DUTY_MIN_CNT    ((FAN_PWM_PERIOD_CNT * FAN_DUTY_MIN_PCT) / 100U)  /* 2000 */
 
-/* Temperature MUX scan: set MUX then wait TMUX_SETTLE_MS before reading ADC  */
+/* TMUX_SETTLE_MS is no longer used -- TempMux_ScanStep() (fan_ctrl.c) moved
+ * to ISR_EPWM1 (~16 kHz) and is pipelined (one channel settled per ISR
+ * period, no explicit wait state), matching UPS_Inv_P65x's
+ * readTempratureSignals() on the same mux circuit. Left defined, unused. */
 #define TMUX_SETTLE_MS          2U       /* MUX + RC settling time (ms)       */
 
 #endif /* SYSTEM_PARAMS_H */

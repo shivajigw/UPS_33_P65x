@@ -49,18 +49,39 @@ extern InverterCtrl_t g_inv;
 
 /* ============================================================================
  * Static: ADALINE harmonic estimator — one order, one phase (same as inverter)
+ * Matches UPS_Inv_P65x/UPS_Rect_P65x's harmonic_controller() exactly:
+ *
+ *   sin_dly[0]/cos_dly[0] = sin(h×θ)/cos(h×θ)     -- current-sample basis
+ *   W_sin += mu × error × sin_dly[3]              -- 3-sample-delayed basis
+ *   W_cos += mu × error × cos_dly[3]
+ *   W_sin, W_cos clamped to ±lim (anti-windup)
+ *   y_h = W_sin×sin_dly[0] + W_cos×cos_dly[0]     -- output uses CURRENT basis
+ *   shift sin_dly/cos_dly registers
+ *
+ * θ is the SAME shared base angle for all 3 phases of a given order (not a
+ * per-phase ±120°-shifted angle) -- see inverter_ctrl.c's Adaline_Step1 for
+ * why this is mathematically sufficient.
  * ========================================================================== */
-static inline void Adaline_Step1(AdalineHarm_t *h, float theta_phase,
+static inline void Adaline_Step1(AdalineHarm_t *h, float theta,
                                  float error, float *out)
 {
-    float ang  = (float)h->order * theta_phase;
-    float s    = sinf(ang);
-    float c_   = cosf(ang);
-    float y    = h->W_sin * s + h->W_cos * c_;
-    h->W_sin  += h->mu * error * s;
-    h->W_cos  += h->mu * error * c_;
-    h->y_h    = y;
-    *out      += y;
+    float ang = (float)h->order * theta;
+    h->sin_dly[0] = sinf(ang);
+    h->cos_dly[0] = cosf(ang);
+
+    h->W_sin += h->mu * error * h->sin_dly[3];
+    if(h->W_sin >  h->lim) { h->W_sin =  h->lim; }
+    if(h->W_sin < -h->lim) { h->W_sin = -h->lim; }
+
+    h->W_cos += h->mu * error * h->cos_dly[3];
+    if(h->W_cos >  h->lim) { h->W_cos =  h->lim; }
+    if(h->W_cos < -h->lim) { h->W_cos = -h->lim; }
+
+    h->y_h  = h->W_sin * h->sin_dly[0] + h->W_cos * h->cos_dly[0];
+    *out   += h->y_h;
+
+    h->sin_dly[3] = h->sin_dly[2]; h->sin_dly[2] = h->sin_dly[1]; h->sin_dly[1] = h->sin_dly[0];
+    h->cos_dly[3] = h->cos_dly[2]; h->cos_dly[2] = h->cos_dly[1]; h->cos_dly[1] = h->cos_dly[0];
 }
 
 /* ============================================================================
@@ -166,7 +187,6 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     p->ctrl_gain       = 1.0f;
     p->zero_seq_gain   = 0.0f;
     p->curr_ref_limit_A = (float)OC_INPUT_TRIP_A;
-    p->peak_curr_limit_A = (float)OC_INPUT_TRIP_A;
     p->rated_current_A = (float)UPS_RATED_CURRENT_A;
     p->power_import_limit_kW = (float)UPS_RATED_POWER_KVA;
     p->power_export_limit_kW = 3.3f;
@@ -205,28 +225,50 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     p->id_neg_pi = p->id_pi;
     p->iq_neg_pi = p->iq_pi;
 
-    /* SPLL PI: tuned for ~5 Hz phase-lock bandwidth.
-     * Clamp widened to 45-65 Hz so the PLL can physically track either a
-     * 50 Hz or 60 Hz grid -- see Rectifier_DetectGridNominal() for the
-     * tight acceptance window snapped around whichever is detected. */
-    p->spll_pi.kp     = 100.0f;
-    p->spll_pi.ki     = 1000.0f;
-    p->spll_pi.out_min = TWO_PI_F * 45.0f;   /* ω at 45 Hz                  */
-    p->spll_pi.out_max = TWO_PI_F * 65.0f;   /* ω at 65 Hz                  */
+    /* SPLL: TI's SPLL_3PH_SRF library, matching UPS_Rect_P65x's actual PLL
+     * (spll_3ph_srf.h, isr.c's SPLL_3PH_SRF_init/lpf_coeff) -- not a
+     * hand-rolled PI. Ref calls it at ISR1_FREQUENCY_HZ = 2×PWM_SWITCHING_
+     * FREQ_HZ (undivided); our Rectifier_SenseGrid() runs at Fsw (the
+     * run_rect_this_call divider in ISR_EPWM1 halves it in double-update
+     * mode) -- a different call rate, so ref's literal b0/b1 can't be
+     * reused verbatim (same coefficients at half the call rate would give
+     * half ref's intended integral gain). Re-derived for our rate via the
+     * standard bilinear-PI mapping (Kp=(b0-b1)/2, Ki=(b0+b1)/Ts):
+     *   Kp_ref = (333.807 - (-333.674))/2          = 333.7405
+     *   Ki_ref = (333.807 + (-333.674))/(1/12800)  = 1702.4
+     * then re-applied at our Ts = 1/SW_FREQ_DEFAULT_HZ (1/6400):
+     *   b0 = Kp_ref + Ki_ref×Ts/2, b1 = -Kp_ref + Ki_ref×Ts/2
+     * Rectifier_RescaleGains() further rescales Ki's contribution for any
+     * other Fsw, same as every other gain in this file. Grid range
+     * (45-65 Hz) is enforced separately by the existing input_ok/grid_locked
+     * frequency-window check below, not by this library (it has no such
+     * clamp -- see Rectifier_DetectGridNominal() for how 50/60 Hz auto-
+     * sensing now works without it). */
+    SPLL_3PH_SRF_init(GRID_FREQ_NOM_HZ, 1.0f / (float)SW_FREQ_DEFAULT_HZ, &p->spll_lib);
+    p->spll_lib.lpf_coeff.b0 =  333.8735f;
+    p->spll_lib.lpf_coeff.b1 = -333.6075f;
+    p->filtered_pll_q  = 0.0f;
+    p->sync_ok         = 0U;
+    p->sync_ok_count   = 0UL;
     p->spll_omega      = TWO_PI_F * GRID_FREQ_NOM_HZ;
     p->grid_freq_nom_hz = GRID_FREQ_NOM_HZ;  /* Default until auto-detected */
 
-    /* ADALINE harmonic current compensator slots — active: 3,5,7,11,13. */
-    uint16_t orders[HARM_NUM_ORDERS] = {3U, 5U, 7U, 9U, 11U, 13U};
-    float    mu_vals[HARM_NUM_ORDERS] = {0.25f, 0.2f, 0.15f, 0.1f, 0.08f, 0.06f};
+    /* ADALINE harmonic current compensator slots — active: 3,5,7,11,13.
+     * lim_vals: per-order weight clamp, matching UPS_Rect_P65x's
+     * harmonic_controller() call-site limits for orders 3,5,7 (0.5,0.3,0.2);
+     * orders 9/11/13 aren't in ref so they reuse the 7th-order limit as a
+     * conservative floor.                                                   */
+    uint16_t orders[HARM_NUM_ORDERS]   = {3U, 5U, 7U, 9U, 11U, 13U};
+    float    mu_vals[HARM_NUM_ORDERS]  = {0.25f, 0.2f, 0.15f, 0.1f, 0.08f, 0.06f};
+    float    lim_vals[HARM_NUM_ORDERS] = {0.5f, 0.3f, 0.2f, 0.2f, 0.2f, 0.2f};
     uint32_t i;
     for(i = 0U; i < HARM_NUM_ORDERS; i++)
     {
-        p->harm_r[i].order = orders[i];  p->harm_r[i].mu = mu_vals[i];
+        p->harm_r[i].order = orders[i];  p->harm_r[i].mu = mu_vals[i];  p->harm_r[i].lim = lim_vals[i];
         p->harm_r[i].W_sin = 0.0f;       p->harm_r[i].W_cos = 0.0f;
-        p->harm_y[i].order = orders[i];  p->harm_y[i].mu = mu_vals[i];
+        p->harm_y[i].order = orders[i];  p->harm_y[i].mu = mu_vals[i];  p->harm_y[i].lim = lim_vals[i];
         p->harm_y[i].W_sin = 0.0f;       p->harm_y[i].W_cos = 0.0f;
-        p->harm_b[i].order = orders[i];  p->harm_b[i].mu = mu_vals[i];
+        p->harm_b[i].order = orders[i];  p->harm_b[i].mu = mu_vals[i];  p->harm_b[i].lim = lim_vals[i];
         p->harm_b[i].W_sin = 0.0f;       p->harm_b[i].W_cos = 0.0f;
     }
     p->harm_enable = HARM_ENABLE_MASK_DEFAULT;
@@ -234,17 +276,17 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
 
 /* ============================================================================
  * Rectifier_RescaleGains()
- * Rectifier_Init() sets vdc_pi/id_pi/iq_pi/spll_pi.ki as literal constants
- * correct at Ts = 1/SW_FREQ_DEFAULT_HZ (Rectifier_Step runs once per Fsw
- * cycle). Those constants are only ever set once, at boot -- but a custom
- * Fsw is applied later (PWM_SetRectifierTiming(), main_cpu1.c), after
- * Rectifier_Init() has already run, so the ki values would otherwise stay
- * frozen at the default-Fsw tuning forever. Call this once, right after
- * PWM_SetRectifierTiming() actually changes Fsw, to rescale every affected
- * ki by (Ts_new/Ts_default) -- preserves today's tuning exactly at the
- * compiled default (ratio = 1) and scales it proportionally at any other
- * Fsw, keeping the same effective closed-loop bandwidth. Does not touch
- * kp (a per-call proportional gain, not Ts-dependent) or any Modbus-
+ * Rectifier_Init() sets vdc_pi/id_pi/iq_pi/spll_lib.lpf_coeff as literal
+ * constants correct at Ts = 1/SW_FREQ_DEFAULT_HZ (Rectifier_SenseGrid/Step
+ * run once per Fsw cycle). Those constants are only ever set once, at boot
+ * -- but a custom Fsw is applied later (PWM_SetRectifierTiming(),
+ * main_cpu1.c), after Rectifier_Init() has already run, so they'd otherwise
+ * stay frozen at the default-Fsw tuning forever. Call this once, right
+ * after PWM_SetRectifierTiming() actually changes Fsw, to rescale every
+ * affected gain by (Ts_new/Ts_default) -- preserves today's tuning exactly
+ * at the compiled default (ratio = 1) and scales it proportionally at any
+ * other Fsw, keeping the same effective closed-loop bandwidth. Does not
+ * touch kp (a per-call proportional gain, not Ts-dependent) or any Modbus-
  * settable parameter (Rectifier_ApplyParams() owns those).
  * ========================================================================== */
 void Rectifier_RescaleGains(RectifierCtrl_t *p)
@@ -259,13 +301,40 @@ void Rectifier_RescaleGains(RectifierCtrl_t *p)
     p->iq_pi.ki     *= ratio;
     p->id_neg_pi.ki *= ratio;
     p->iq_neg_pi.ki *= ratio;
-    p->spll_pi.ki   *= ratio;
+
+    /* SPLL loop filter: b0-b1 = 2×Kp (Ts-independent, unchanged);
+     * b0+b1 = Ki×Ts (rescales by `ratio`, same as every ki field above). */
+    {
+        float d = p->spll_lib.lpf_coeff.b0 - p->spll_lib.lpf_coeff.b1;
+        float s = (p->spll_lib.lpf_coeff.b0 + p->spll_lib.lpf_coeff.b1) * ratio;
+        p->spll_lib.lpf_coeff.b0 = (d + s) * 0.5f;
+        p->spll_lib.lpf_coeff.b1 = (s - d) * 0.5f;
+        p->spll_lib.delta_t      = ts_new;
+    }
 }
 
 /* ============================================================================
- * Rectifier_Step()  –  Called in ISR_EPWM1 at Fsw
+ * Rectifier_SenseGrid()  –  Called in ISR_EPWM1 at Fsw, UNCONDITIONALLY
+ * (regardless of g_rect.enabled).
+ *
+ * Pure sensing/detection -- ADC read, SPLL, phase-reversal detection,
+ * variable-DC-bus-ref tracking, input-window/input_ok detection. No PWM
+ * writes, no current-loop integrators, so it's safe to run continuously
+ * even while PWM is hardware-blocked (PWM_DisableRectifier()'s trip-zone
+ * force in Rectifier_Disable() is the actual safety gate, independent of
+ * this).
+ *
+ * Must run regardless of enabled: input_ok (set here) is what
+ * RECT_SEQ_WAIT_GRID (rect_sequencer.c, CPU2) waits on to ever call
+ * Rectifier_Enable() in the first place -- gating this behind `enabled`
+ * created a circular dependency where the rectifier could never start at
+ * all (detection never runs until enabled, enabled never happens until
+ * detection runs). Matches UPS_Rect_P65x's runISR1(), which runs
+ * readCurrentAndVoltageSignals()/runTransformOnSensedSignals()
+ * unconditionally every tick -- REC_PWM_ON only forces an
+ * EPWM_forceTripZoneEvent() (hardware PWM block), never skips detection.
  * ========================================================================== */
-void Rectifier_Step(RectifierCtrl_t *p)
+void Rectifier_SenseGrid(RectifierCtrl_t *p)
 {
     /* -------------------------------------------------------------------
      * Step 1: Read ADC results from shadow (written by CLA Task1 at 2×Fsw)
@@ -286,7 +355,8 @@ void Rectifier_Step(RectifierCtrl_t *p)
      * Clarke: αβ = (a − 0.5b − 0.5c, √3/2(b−c)) × 2/3
      * Park:  d = α cosθ + β sinθ;  q = −α sinθ + β cosθ
      * Error signal: v_q (should be 0 when locked)
-     * PI → ω → integrate → θ
+     * TI's SPLL_3PH_SRF library owns the loop filter + VCO/integration,
+     * matching UPS_Rect_P65x's actual PLL exactly (see Rectifier_Init()).
      * ------------------------------------------------------------------ */
     float inv_sqrt3 = 0.57735027f;
     p->vin_ab_V.alpha = (2.0f/3.0f)*(p->vin_V.a - 0.5f*p->vin_V.b - 0.5f*p->vin_V.c);
@@ -297,17 +367,35 @@ void Rectifier_Step(RectifierCtrl_t *p)
 
     ABC_To_DQ_Pos_Rect(&p->vin_V, p->spll_sin, p->spll_cos, &p->vin_dq_V);
 
-    /* SPLL error = vq (drive to zero) */
-    float spll_error = p->vin_dq_V.q;
-    p->spll_omega   = PI_Step(&p->spll_pi, spll_error);
-    p->spll_freq_hz = p->spll_omega / (2.0f * 3.14159265f);
+    /* Keep delta_t tracking the live Fsw every tick (old code recomputed
+     * ts_sw fresh every call too) -- Rectifier_RescaleGains() handles the
+     * b0/b1 coefficient rescale itself, a separate, infrequent operation. */
+    p->spll_lib.delta_t = 2.0f * (float)EPWM_getTimeBasePeriod(EPWM1_BASE)
+                                / (float)CPU_FREQ_HZ;
 
-    /* Integrate angle (Euler, Ts = 1/Fsw).
-     * EPWM1 period count = CPU_FREQ/(2×Fsw) → 2×period/CPU_FREQ = 1/Fsw.  */
-    float ts_sw = 2.0f * (float)EPWM_getTimeBasePeriod(EPWM1_BASE)
-                       / (float)CPU_FREQ_HZ;
-    p->spll_angle += p->spll_omega * ts_sw;
-    if(p->spll_angle > 2.0f * 3.14159265f) { p->spll_angle -= 2.0f * 3.14159265f; }
+    SPLL_3PH_SRF_run(p->vin_dq_V.q, &p->spll_lib);
+    p->spll_angle   = p->spll_lib.theta[1];
+    p->spll_freq_hz = p->spll_lib.fo;
+    p->spll_omega   = p->spll_freq_hz * (2.0f * 3.14159265f);
+
+    /* Lock confirmation (ref's SW1.Sync_ok, sm_rec.c) -- ADDITIONAL to
+     * input_ok/grid_locked below (the existing frequency-window check),
+     * not a replacement. EMAVG_MACRO: out = (out-in)×0.99 + in. */
+    p->filtered_pll_q = (p->filtered_pll_q - p->vin_dq_V.q) * 0.99f + p->vin_dq_V.q;
+    if(fabsf(p->filtered_pll_q) < 0.003f)
+    {
+        p->sync_ok_count++;
+        if(p->sync_ok_count >= RectMsToTicks(1000U))
+        {
+            p->sync_ok_count = 0UL;
+            p->sync_ok       = 1U;
+        }
+    }
+    else
+    {
+        p->sync_ok_count = 0UL;
+        p->sync_ok       = 0U;
+    }
 
     /* -------------------------------------------------------------------
      * D3: Grid phase reversal detection — atan2 of input αβ vector
@@ -350,6 +438,18 @@ void Rectifier_Step(RectifierCtrl_t *p)
         if(vdc_variable > (float)DC_BUS_MAX_V) { vdc_variable = (float)DC_BUS_MAX_V; }
         p->vdc_ref_V = vdc_variable;
     }
+    /* Fast mains-fail/OV detection (fast_mains_fail_V/fast_mains_ov_V)
+     * moved to CPU2's protection_logic.c -- protection/measurement
+     * decisions belong there, and RectSeq_Step() (the only consumer of
+     * rect_input_ok) already lives on CPU2 too, so there's no structural
+     * reason this needs to run on CPU1 and be relayed back. A severe
+     * mains loss now reaches CPU2_FAULT_INPUT_UV/OV directly (genuinely
+     * fast there now, not RMS-averaged) and trips the whole system via
+     * Seq_Step()'s consolidated fault check -- superseding whatever this
+     * sequencer-local flag was doing anyway. Only the slower window
+     * check below (in_window/ok_window) stays here, narrower in scope:
+     * it just gates RectSeq_Step()'s precharge start/continue decision,
+     * not a system-wide trip. */
     p->input_peak_V = sqrtf(p->vin_ab_V.alpha * p->vin_ab_V.alpha +
                             p->vin_ab_V.beta  * p->vin_ab_V.beta);
     {
@@ -359,38 +459,6 @@ void Rectifier_Step(RectifierCtrl_t *p)
         uint16_t ok_window = (p->grid_locked &&
                               (p->input_peak_V >= p->input_ok_V) &&
                               (p->input_peak_V <= p->input_ov_V)) ? 1U : 0U;
-
-        if((p->fast_mains_fail_V > 0.0f) &&
-           (p->input_peak_V <= p->fast_mains_fail_V))
-        {
-            p->fast_mains_fail_count++;
-            if(p->fast_mains_fail_count >= RectMsToTicks(p->fast_mains_fail_delay_ms))
-            {
-                p->input_ok = 0U;
-                p->input_fail_count = 0UL;
-                p->input_ok_count = 0UL;
-            }
-        }
-        else
-        {
-            p->fast_mains_fail_count = 0UL;
-        }
-
-        if((p->fast_mains_ov_V > 0.0f) &&
-           (p->input_peak_V >= p->fast_mains_ov_V))
-        {
-            p->fast_mains_ov_count++;
-            if(p->fast_mains_ov_count >= RectMsToTicks(p->fast_mains_fail_delay_ms))
-            {
-                p->input_ok = 0U;
-                p->input_fail_count = 0UL;
-                p->input_ok_count = 0UL;
-            }
-        }
-        else
-        {
-            p->fast_mains_ov_count = 0UL;
-        }
 
         if(!in_window)
         {
@@ -428,10 +496,19 @@ void Rectifier_Step(RectifierCtrl_t *p)
         {
             p->input_ok          = 1U;
             p->input_fail_count  = 0UL;
-            p->fast_mains_fail_count = 0UL;
-            p->fast_mains_ov_count   = 0UL;
         }
     }
+}
+
+/* ============================================================================
+ * Rectifier_Step()  –  Called in ISR_EPWM1 at Fsw, only while g_rect.enabled.
+ * Current-loop control + PWM writes. Assumes Rectifier_SenseGrid() has
+ * already run this tick (vin_V/iin_A/vdc_meas_V/spll_sin/spll_cos/
+ * input_ok/grid_locked etc. are fresh).
+ * ========================================================================== */
+void Rectifier_Step(RectifierCtrl_t *p)
+{
+    float inv_sqrt3 = 0.57735027f;
 
     /* -------------------------------------------------------------------
      * Step 4: Clarke + Park on input current, then EMAVG filter (α=0.9)
@@ -555,55 +632,77 @@ void Rectifier_Step(RectifierCtrl_t *p)
     if(p->mod_b < -1.0f) p->mod_b = -1.0f;
 
     /* -------------------------------------------------------------------
-     * Step 8: Write PWM compare values (3-level NPC modulation)
-     * For 3-level NPC:
-     *   If mod >= 0: T1_CMP = period*(1-mod), T2_CMP = period
-     *   If mod < 0:  T1_CMP = period,         T2_CMP = period*(1+mod)
-     * TBPRD is the half-period for up-down count.
+     * Step 8: Write PWM compare values (3-level NPC modulation).
+     *
+     * Matches ref's actual mechanism (UPS_Rect_P65x device_init.h's
+     * HAL_updatePWMDuty() -- the same shared HAL function already ported
+     * for the inverter, byte-identical in structure): the inactive leg is
+     * disabled via an explicit Action-Qualifier continuous software force
+     * (AQCSFRC = 0x09: A forced LOW, B forced HIGH), not by pinning its
+     * compare value to a boundary. CMPA is the HALF-period-scaled,
+     * magnitude-only duty, written to BOTH legs of a pair every call --
+     * harmless on the forced leg, whose output is statically overridden
+     * regardless of its own CMPA.
      * ------------------------------------------------------------------ */
     uint16_t period = EPWM_getTimeBasePeriod(EPWM1_BASE);
 
+    uint16_t duty_r_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_r));
+    uint16_t duty_y_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_y));
+    uint16_t duty_b_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_b));
+
     /* Rectifier R phase (EPWM1: T1/T3, EPWM2: T2/T4) */
-    if(p->mod_r >= 0.0f)
+    if(p->mod_r > 0.0f)
     {
-        EPWM_setCounterCompareValue(EPWM1_BASE, EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f - p->mod_r)));
-        EPWM_setCounterCompareValue(EPWM2_BASE, EPWM_COUNTER_COMPARE_A, period);
+        EPWM_setActionQualifierContSWForceAction(EPWM2_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM2_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM1_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM1_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
     else
     {
-        EPWM_setCounterCompareValue(EPWM1_BASE, EPWM_COUNTER_COMPARE_A, period);
-        EPWM_setCounterCompareValue(EPWM2_BASE, EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f + p->mod_r)));
+        EPWM_setActionQualifierContSWForceAction(EPWM1_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM1_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM2_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM2_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
+    EPWM_setCounterCompareValue(EPWM1_BASE, EPWM_COUNTER_COMPARE_A, duty_r_ticks);
+    EPWM_setCounterCompareValue(EPWM2_BASE, EPWM_COUNTER_COMPARE_A, duty_r_ticks);
 
     /* Rectifier Y phase (EPWM3: T1/T3, EPWM4: T2/T4) */
-    if(p->mod_y >= 0.0f)
+    if(p->mod_y > 0.0f)
     {
-        EPWM_setCounterCompareValue(EPWM3_BASE, EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f - p->mod_y)));
-        EPWM_setCounterCompareValue(EPWM4_BASE, EPWM_COUNTER_COMPARE_A, period);
+        EPWM_setActionQualifierContSWForceAction(EPWM4_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM4_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM3_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM3_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
     else
     {
-        EPWM_setCounterCompareValue(EPWM3_BASE, EPWM_COUNTER_COMPARE_A, period);
-        EPWM_setCounterCompareValue(EPWM4_BASE, EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f + p->mod_y)));
+        EPWM_setActionQualifierContSWForceAction(EPWM3_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM3_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM4_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM4_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
+    EPWM_setCounterCompareValue(EPWM3_BASE, EPWM_COUNTER_COMPARE_A, duty_y_ticks);
+    EPWM_setCounterCompareValue(EPWM4_BASE, EPWM_COUNTER_COMPARE_A, duty_y_ticks);
 
     /* Rectifier B phase (EPWM5: T1/T3, EPWM14: T2/T4) */
-    if(p->mod_b >= 0.0f)
+    if(p->mod_b > 0.0f)
     {
-        EPWM_setCounterCompareValue(EPWM5_BASE, EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f - p->mod_b)));
-        EPWM_setCounterCompareValue(EPWM14_BASE, EPWM_COUNTER_COMPARE_A, period);
+        EPWM_setActionQualifierContSWForceAction(EPWM14_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM14_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM5_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM5_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
     else
     {
-        EPWM_setCounterCompareValue(EPWM5_BASE, EPWM_COUNTER_COMPARE_A, period);
-        EPWM_setCounterCompareValue(EPWM14_BASE, EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f + p->mod_b)));
+        EPWM_setActionQualifierContSWForceAction(EPWM5_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM5_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM14_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM14_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
+    EPWM_setCounterCompareValue(EPWM5_BASE, EPWM_COUNTER_COMPARE_A, duty_b_ticks);
+    EPWM_setCounterCompareValue(EPWM14_BASE, EPWM_COUNTER_COMPARE_A, duty_b_ticks);
 }
 
 /* ============================================================================
@@ -612,23 +711,28 @@ void Rectifier_Step(RectifierCtrl_t *p)
  *
  * Estimates per-phase harmonic content in the current tracking error and
  * injects a compensation signal into the modulation indices, reducing input
- * current THD.  The R phase drives weight adaptation; Y/B use phase-shifted
- * basis with the same weights (balanced grid assumption for current harmonics).
+ * current THD. Matches UPS_Rect_P65x's harmonic_controller() call pattern:
+ * all three phases share the SAME base angle (p->spll_angle, matching ref's
+ * single angleSPLL_radians) for a given harmonic order's trig basis -- only
+ * the per-phase error input differs.
  * ========================================================================== */
 void Rectifier_AdaptiveStep(RectifierCtrl_t *p)
 {
     if((p->harm_enable & HARM_ENABLE_MASK_DEFAULT) == 0U) { return; }
 
-    /* Current tracking errors in abc frame (id/iq error mapped back to abc) */
-    /* Use bridge current − reference (in abc) as the harmonic error signal. */
-    float theta_r = p->spll_angle;
-    float theta_y = p->spll_angle - (2.0f * PI_F / 3.0f);
-    float theta_b = p->spll_angle + (2.0f * PI_F / 3.0f);
+    /* sin(spll_angle ± 2π/3) via angle-shift identity from spll_sin/spll_cos
+     * (already computed by the SPLL) -- used only for the sinusoidal
+     * current reference below, not for the harmonic basis. */
+    float sr = p->spll_sin, cr = p->spll_cos;
+    float sy = -0.5f*sr - 0.8660254f*cr;   /* sin(spll_angle - 2π/3) */
+    float sb = -0.5f*sr + 0.8660254f*cr;   /* sin(spll_angle + 2π/3) */
 
-    /* Error: measured abc current minus sinusoidal reference (id_ref mapped)  */
-    float er = p->iin_A.a - p->id_ref_A * p->spll_cos;
-    float ey = p->iin_A.b - p->id_ref_A * cosf(theta_y + PI_F / 2.0f);
-    float eb = p->iin_A.c - p->id_ref_A * cosf(theta_b + PI_F / 2.0f);
+    /* Error: measured abc current minus sinusoidal reference (id_ref mapped).
+     * cos(θ+π/2) = -sin(θ), so this reuses sy/sb above instead of its own
+     * cosf() call. */
+    float er = p->iin_A.a - p->id_ref_A * cr;
+    float ey = p->iin_A.b - p->id_ref_A * (-sy);
+    float eb = p->iin_A.c - p->id_ref_A * (-sb);
 
     float harm_r = 0.0f, harm_y = 0.0f, harm_b = 0.0f;
     uint32_t i;
@@ -636,9 +740,9 @@ void Rectifier_AdaptiveStep(RectifierCtrl_t *p)
     {
         if(p->harm_enable & (1U << i))
         {
-            Adaline_Step1(&p->harm_r[i], theta_r, er, &harm_r);
-            Adaline_Step1(&p->harm_y[i], theta_y, ey, &harm_y);
-            Adaline_Step1(&p->harm_b[i], theta_b, eb, &harm_b);
+            Adaline_Step1(&p->harm_r[i], p->spll_angle, er, &harm_r);
+            Adaline_Step1(&p->harm_y[i], p->spll_angle, ey, &harm_y);
+            Adaline_Step1(&p->harm_b[i], p->spll_angle, eb, &harm_b);
         }
     }
 
@@ -697,10 +801,6 @@ void Rectifier_VdcStep(RectifierCtrl_t *p)
         float power_vd = fabsf(p->vin_dq_V.d);
 
         if(curr_limit <= 0.0f) { curr_limit = (float)OC_INPUT_TRIP_A; }
-        if((p->peak_curr_limit_A > 0.0f) && (curr_limit > p->peak_curr_limit_A))
-        {
-            curr_limit = p->peak_curr_limit_A;
-        }
 
         import_limit_A = curr_limit;
         export_limit_A = curr_limit;
@@ -770,9 +870,9 @@ void Rectifier_SetVdcRef(RectifierCtrl_t *p, float vdc_ref_V)
 
 /* ============================================================================
  * Rectifier_DetectGridNominal()
- * 50/60 Hz auto-sensing. By the time this is called, the SPLL has already
- * held lock inside the broad 45-65 Hz band (p->spll_pi.out_min/out_max,
- * see Rectifier_Init()) for the sequencer's grid-qualify duration, so
+ * 50/60 Hz auto-sensing. By the time this is called, input_ok's frequency-
+ * window check (p->input_freq_min_hz/max_hz, see Rectifier_Init()) has
+ * already held true for the sequencer's grid-qualify duration, so
  * p->spll_freq_hz is a settled estimate. 55 Hz is the midpoint between the
  * two standards. Snaps to a tight +-1 Hz window unless the technician has
  * already set a custom window via Modbus (input_freq_window_custom).
@@ -789,7 +889,7 @@ void Rectifier_DetectGridNominal(RectifierCtrl_t *p)
     }
 }
 
-void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
+void Rectifier_ApplyParams(RectifierCtrl_t *p,
                            const volatile Cpu2ToCpu1_t *par)
 {
     if(par->rect_dc_voltage_ref_V >= (float)DC_BUS_MIN_V &&
@@ -802,7 +902,6 @@ void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
     if(par->rect_g_recc > 0.0f)            { p->ctrl_gain = par->rect_g_recc; }
     if(par->rect_g_iz > 0.0f)              { p->zero_seq_gain = par->rect_g_iz; }
     if(par->rect_curr_ref_limit_A > 0.0f)  { p->curr_ref_limit_A = par->rect_curr_ref_limit_A; }
-    if(par->rect_peak_curr_limit_A > 0.0f) { p->peak_curr_limit_A = par->rect_peak_curr_limit_A; }
     if(par->rect_rated_current_A > 0.0f)   { p->rated_current_A = par->rect_rated_current_A; }
     if(par->rect_power_import_kW > 0.0f)   { p->power_import_limit_kW = par->rect_power_import_kW; }
     if(par->rect_power_export_kW > 0.0f)   { p->power_export_limit_kW = par->rect_power_export_kW; }
@@ -826,9 +925,11 @@ void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
     if(par->input_ok_V > 0.0f)             { p->input_ok_V = par->input_ok_V; }
     if(par->input_ok_delay_ms > 0U)        { p->input_ok_delay_ms = par->input_ok_delay_ms; }
     if(par->input_fail_delay_ms > 0U)      { p->input_fail_delay_ms = par->input_fail_delay_ms; }
-    if(par->fast_mains_fail_V > 0.0f)      { p->fast_mains_fail_V = par->fast_mains_fail_V; }
-    if(par->fast_mains_fail_delay_ms > 0U) { p->fast_mains_fail_delay_ms = par->fast_mains_fail_delay_ms; }
-    if(par->fast_mains_ov_V > 0.0f)        { p->fast_mains_ov_V = par->fast_mains_ov_V; }
+    /* par->fast_mains_fail_V/fast_mains_fail_delay_ms/fast_mains_ov_V are no
+     * longer consumed here -- that detection moved to CPU2's
+     * protection_logic.c (see the comment above the removed fast-fail
+     * blocks in this file). CPU2 still relays these 3 fields (harmless,
+     * just unused on this end now). */
     p->harm_enable = par->rect_harm_enable & HARM_ENABLE_MASK_DEFAULT;
 
     /* test_mode: unconditional -- 0 is a valid, meaningful value, unlike
@@ -884,8 +985,10 @@ void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
         p->vdc_pi.out_max = par->dc_v_out_max;
     }
 
-    if(par->rect_ss_con_on_v_V > 0.0f)      { s->precharge_thresh_V = par->rect_ss_con_on_v_V; }
-    if(par->rect_precharge_holdoff_ms > 0U) { s->precharge_hold_ms_cfg = par->rect_precharge_holdoff_ms; }
+    /* rect_ss_con_on_v_V/rect_precharge_holdoff_ms used to update the
+     * rectifier precharge sequencer's config here -- that sequencer is now
+     * CPU2-side (rect_sequencer.c there) and reads its own Modbus-held
+     * ss_con_on_v/precharge_holdoff_dly directly, no relay needed. */
 }
 
 /* ============================================================================

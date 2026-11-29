@@ -94,6 +94,25 @@ typedef struct
     float   grid_angle_rad;     /* Grid angle from SPLL (0..2π)               */
     float   grid_freq_nom_hz;   /* Auto-detected grid nominal (50.0/60.0 Hz)  */
     float   bb_duty;            /* Buck-boost duty cycle (0..1)               */
+    /* Rectifier input-voltage/frequency window qualified (RectifierCtrl_t's
+     * own input_ok) -- the precharge sequencer (now CPU2-side,
+     * rect_sequencer.c) needs this to decide when to start precharge. */
+    uint16_t rect_input_ok;
+    /* PLL lock confirmed for 1 s (RectifierCtrl_t's own sync_ok, matching
+     * UPS_Rect_P65x's SW1.Sync_ok) -- ADDITIONAL to rect_input_ok, both
+     * required before rect_sequencer.c starts precharge. */
+    uint16_t rect_sync_ok;
+
+    /* --- Bypass transfer orchestration (now CPU2-side, bypass_sequencer.c) --
+     * sync_filt_diff_*: IIR-filtered (alpha=0.98) per-phase bypass/inverter
+     * voltage sync error, computed every 2xFsw tick in Inverter_BypassSyncStep().
+     * bypass_phase_reversed: A4 bypass phase-sequence-reversal detection latch.
+     * Both were previously read directly off g_inv (same core as the state
+     * machine); relayed now that the state machine moved to CPU2. */
+    float    sync_filt_diff_u_V;
+    float    sync_filt_diff_v_V;
+    float    sync_filt_diff_w_V;
+    uint16_t bypass_phase_reversed;
 
     /* --- Status flags (bitfield) ----------------------------------------- */
     uint32_t status_flags;      /* See CPU1_STATUS_* defines below            */
@@ -159,10 +178,24 @@ typedef struct
 #define CPU1_STATUS_REV_PWR         (1UL << 19) /* Reverse active power detected */
 #define CPU1_STATUS_BYP_FREQ        (1UL << 20) /* Bypass frequency out of range */
 #define CPU1_STATUS_BYP_FAIL        (1UL << 21) /* Bypass source unavailable     */
+#define CPU1_STATUS_GRID_PHASE_REV  (1UL << 22) /* D3: grid phase sequence reversed */
+#define CPU1_STATUS_DC_EARTH_FAULT  (1UL << 23) /* D6: DC earth fault (framework)   */
+/* Inverter-only DC bus undervoltage trip (Prot_CheckInverterDcUv(),
+ * protection_cpu1.c). Status-only, deliberately NOT a fault_flags bit --
+ * self-recovering, mirrors UPS_Inv_P65x's FW1.Inv_DCUV being excluded from
+ * FW1.Inv_Fault. Must stay out of fault_flags/fault_flags_ext: those drive
+ * CPU2's Seq_Step() consolidated fault check straight into a full
+ * Prot_TripAll() via cmd_emergency_stop, which this is explicitly meant to
+ * avoid. */
+#define CPU1_STATUS_INV_DC_UV_TRIP  (1UL << 24)
 
 /* CPU1 Fault Flags (fault_flags bitfield) */
 #define CPU1_FAULT_DC_OV_FAST       (1UL << 0)
 #define CPU1_FAULT_DC_OV_SLOW       (1UL << 1)
+/* CPU1_FAULT_DC_UV (bit 2) is no longer set anywhere -- DC bus
+ * undervoltage trips only the inverter now, via CPU1_STATUS_INV_DC_UV_TRIP
+ * (status-only, self-recovering), not this fault bit. Left defined,
+ * unused, rather than removed/renumbered. */
 #define CPU1_FAULT_DC_UV            (1UL << 2)
 #define CPU1_FAULT_INV_OC           (1UL << 3)
 #define CPU1_FAULT_RECT_OC          (1UL << 4)
@@ -177,7 +210,7 @@ typedef struct
 #define CPU1_FAULT_DSAT_BB          (1UL << 13)
 #define CPU1_FAULT_DSAT_DCBAL       (1UL << 14)
 #define CPU1_FAULT_CBC_EXCESSIVE    (1UL << 15)
-#define CPU1_FAULT_CLA_WDG          (1UL << 16)
+/* Bit 16 retired: was CPU1_FAULT_CLA_WDG (CLA unused for now). */
 #define CPU1_FAULT_CPU2_COMMS_LOSS  (1UL << 17)
 #define CPU1_FAULT_PRECHARGE_FAIL   (1UL << 18)  /* SS precharge timed out      */
 #define CPU1_FAULT_EPO              (1UL << 19)  /* Emergency power-off         */
@@ -212,6 +245,17 @@ typedef struct
     uint16_t cmd_stop_inverter;     /* 1 = stop inverter PWM                  */
     uint16_t cmd_start_rectifier;   /* 1 = start rectifier PWM                */
     uint16_t cmd_stop_rectifier;    /* 1 = stop rectifier PWM                 */
+    /* One-shot commands from the CPU2-side rectifier precharge sequencer
+     * (rect_sequencer.c, ported from CPU1 -- see ApplyCpu2CommandUpdate() on
+     * CPU1): the sequencer itself, its timing, and its contactor GPIOs
+     * (85/86) are entirely CPU2-side now; only these three control-loop
+     * actions still need to cross back to CPU1. cmd_start_rectifier/
+     * cmd_stop_rectifier above are unused by this path (left declared,
+     * harmless) -- the ported sequencer drives Rectifier_Enable/Disable
+     * directly via the two cmd_rect_pwm_* commands instead. */
+    uint16_t cmd_detect_grid_nominal; /* 1 = call Rectifier_DetectGridNominal() */
+    uint16_t cmd_rect_pwm_enable;      /* 1 = Rectifier_Enable() (one-shot)     */
+    uint16_t cmd_rect_pwm_disable;     /* 1 = Rectifier_Disable() (one-shot)    */
     uint16_t cmd_start_bb;          /* 1 = start buck-boost                   */
     uint16_t cmd_stop_bb;           /* 1 = stop buck-boost                    */
     uint16_t cmd_close_stsw;        /* 1 = close static switch                */
@@ -232,6 +276,13 @@ typedef struct
     /* --- Sequencer state (for CPU1 to adapt control mode) --------------- */
     uint16_t seq_state;             /* SequencerState_t value from CPU2       */
     uint16_t bypass_sync_request;   /* 1 = CPU2 requests sync to bypass       */
+    /* Level (not one-shot): 1 = ramp bypass_vtrack_V toward the bypass
+     * voltage match -- Inverter_BypassTrackStep() (inverter_ctrl.c), called
+     * from ISR_CPUTIMER0. Driven every tick by BypassSeq_Step() (CPU2,
+     * bypass_sequencer.c), the only remaining consumer of the old
+     * StaticSwitchCtrl_t.track_enable field (now CPU2-local). Not zeroed by
+     * Seq_Step()'s one-shot-command reset block. */
+    uint16_t track_enable;
 
     /* =========================================================================
      * INVERTER CONTROL PARAMETERS  (from Inv Expert + Op Mode groups)
@@ -489,6 +540,10 @@ typedef struct
     MbRectAdcCal_t  rect_adc_cal;
     uint16_t inv_auto_offset_req;   /* 1 = capture inverter offset registers  */
     uint16_t rect_auto_offset_req;  /* 1 = capture rectifier offset registers */
+
+    /* --- Diagnostic DAC selections (from Modbus 1034/1035) ------------- */
+    uint16_t dac_a_select;
+    uint16_t dac_c_select;
 
     /* --- Sequence counter ----------------------------------------------- */
     uint32_t tx_count;              /* Incremented each CPU2 update           */

@@ -15,17 +15,51 @@
 #include "cla_shared.h"     /* Vec3ph_t, VecAlBe_t, VecDQ_t, PICtrl_t        */
 #include "system_params.h"
 #include "ipc_shared.h"     /* Cpu2ToCpu1_t — needed for ApplyParams/UpdateAdvParams */
+#include "spll_3ph_srf.h"   /* SPLL_3PH_SRF — TI library, matches UPS_Rect_P65x's PLL */
+
+/*============================================================================
+ * CPU2's SequencerState_t, mirrored for CPU1's own use decoding the relayed
+ * Cpu2ToCpu1Data.seq_state field. Shared (moved here from main_cpu1.c) so
+ * ApplyCpu2StageState() (main_cpu1.c) and Prot_CheckInverterDcUv()
+ * (protection_cpu1.c) can't drift apart on what "CPU2 wants the inverter
+ * running" means -- both switch on this same type.
+ *===========================================================================*/
+typedef enum
+{
+    CPU2_SEQ_INIT          = 0U,
+    CPU2_SEQ_IDLE          = 1U,
+    CPU2_SEQ_RECT_STARTING = 2U,
+    CPU2_SEQ_DC_BUS_OK     = 3U,
+    CPU2_SEQ_INV_STARTING  = 4U,
+    CPU2_SEQ_NORMAL        = 5U,
+    CPU2_SEQ_BATT_MODE     = 6U,
+    CPU2_SEQ_BYPASS        = 7U,
+    CPU2_SEQ_XFER_TO_INV   = 8U,
+    CPU2_SEQ_XFER_TO_BYP   = 9U,
+    CPU2_SEQ_BATT_LOW      = 10U,
+    CPU2_SEQ_SHUTDOWN      = 11U,
+    CPU2_SEQ_FAULT         = 12U
+} Cpu2SeqState_t;
 
 /*============================================================================
  * ADALINE HARMONIC ESTIMATOR  (shared by rectifier and inverter)
  * Adaptive Linear Neuron for one harmonic order.
  * Widrow-Hoff update: W += μ × e × X  where X = [sin(hθ), cos(hθ)].
  * μ is dimensionless — tracks correctly at any switching frequency.
+ *
+ * Matches UPS_Inv_P65x/UPS_Rect_P65x's harmonic_controller()/ANN_struct:
+ * the trig basis is delayed by 3 samples before use in the weight update
+ * (sin_dly/cos_dly shift register, [0]=current...[3]=3-sample-old) while
+ * the compensation output uses the current (undelayed) basis; weights are
+ * clamped to ±lim (anti-windup).
  *===========================================================================*/
 typedef struct
 {
     uint16_t order;             /* Harmonic order slot (3, 5, 7, 9, 11, 13)   */
     float    mu;                /* Learning rate (dimensionless, 0 < μ < 1)   */
+    float    lim;               /* Weight clamp, ± lim (anti-windup)           */
+    float    sin_dly[4];        /* Trig-basis shift register — sin(h×θ)        */
+    float    cos_dly[4];        /* Trig-basis shift register — cos(h×θ)        */
     float    W_sin;             /* Adaptive weight — sin(h×θ) component        */
     float    W_cos;             /* Adaptive weight — cos(h×θ) component        */
     float    y_h;               /* Estimated harmonic output (compensation)    */
@@ -91,13 +125,20 @@ typedef struct
  *===========================================================================*/
 typedef struct
 {
-    /* --- SPLL (Software Phase-Locked Loop for grid sync) ----------------- */
-    float   spll_angle;         /* Estimated grid angle (rad, 0..2π)          */
-    float   spll_freq_hz;       /* Estimated grid frequency (Hz)              */
-    float   spll_omega;         /* Angular frequency (rad/s)                  */
+    /* --- SPLL (Software Phase-Locked Loop for grid sync) -----------------
+     * TI's SPLL_3PH_SRF library (spll_3ph_srf.h), matching UPS_Rect_P65x's
+     * actual PLL exactly -- not a hand-rolled PI+integrator. */
+    SPLL_3PH_SRF spll_lib;      /* TI library state (loop filter, VCO)        */
+    float   spll_angle;         /* Estimated grid angle (rad, 0..2π) = spll_lib.theta[1] */
+    float   spll_freq_hz;       /* Estimated grid frequency (Hz) = spll_lib.fo */
+    float   spll_omega;         /* Angular frequency (rad/s) = spll_freq_hz × 2π */
     float   spll_sin;           /* sin(angle) for dq transform                */
     float   spll_cos;           /* cos(angle) for dq transform                */
-    PICtrl_t spll_pi;           /* SPLL phase error PI controller             */
+    /* Lock confirmation (ref's SW1.Sync_ok) -- ADDITIONAL to input_ok/
+     * grid_locked (the existing frequency-window check), not a replacement. */
+    float    filtered_pll_q;    /* EMA of vin_dq_V.q (ref's filtered_pll_q)   */
+    uint16_t sync_ok;           /* 1 = PLL lock confirmed for 1 s             */
+    uint32_t sync_ok_count;     /* 1 s confirm counter, at Fsw tick rate      */
 
     /* --- Measured quantities (from ADC shadow) --------------------------- */
     Vec3ph_t  vin_V;            /* Input voltages R/Y/B (V)                   */
@@ -188,7 +229,6 @@ typedef struct
     float   ctrl_gain;          /* Current-loop controller gain trim          */
     float   zero_seq_gain;      /* DC midpoint balance bias gain              */
     float   curr_ref_limit_A;   /* Current reference clamp (A)                */
-    float   peak_curr_limit_A;  /* Absolute rectifier current ceiling (A)     */
     float   rated_current_A;    /* Rated input current (A)                    */
     float   power_import_limit_kW; /* Forward power import limit (kW)         */
     float   power_export_limit_kW; /* Reverse power export limit (kW)         */
@@ -499,7 +539,6 @@ typedef struct
     float   batt_nominal_v_V;   /* Battery nominal voltage (V)                */
     float   charge_curr_limit_A;/* Max charging current (A)                   */
     float   discharge_curr_limit_A; /* Max discharge current (A)             */
-    float   bridge_peak_curr_limit_A; /* Buck-boost bridge current ceiling   */
     float   boost_voltage_ref_V;/* DC bus support / boost target (V)          */
     float   buck_to_boost_v_V;  /* Enable support below this DC level (V)     */
     float   boost_to_buck_v_V;  /* Disable support above this DC level (V)    */
@@ -585,6 +624,11 @@ typedef struct
 
 /*============================================================================
  * STATIC SWITCH CONTROLLER
+ * Moved to CPU2 -- see UPS_33_P65x_CPU2/source/bypass_sequencer.c and the
+ * matching type definitions in ups_metering.h there. These type definitions
+ * (not the g_stsw instance, which is gone) are deliberately left in place
+ * here, unused but harmless, matching the same pattern RectSeqCtrl_t/
+ * RectSeqState_t followed in Phase 1 -- pending further cleanup.
  * Controls the output static transfer switch (IGBT-based).
  *===========================================================================*/
 typedef enum
@@ -669,9 +713,12 @@ typedef struct
     /* --- Hysteresis state -------------------------------------------------- */
     uint16_t at_full_speed;     /* 1 = currently running at 100% duty         */
 
-    /* --- Scan state (used by TempMux_ScanStep) ----------------------------- */
+    /* --- Scan state (used by TempMux_ScanStep) -----------------------------
+     * Pipelined, one ISR_EPWM1 tick per channel: this call reads the result
+     * triggered last call (for mux_channel, not yet advanced), then advances
+     * and triggers the next channel's conversion -- no explicit settle wait,
+     * matching UPS_Inv_P65x's readTempratureSignals(). */
     uint16_t mux_channel;       /* Current MUX channel being scanned (0–15)   */
-    uint16_t mux_settle_tick;   /* Counts up to TMUX_SETTLE_MS then reads ADC */
 
     /* --- 1ms fan update counter -------------------------------------------- */
     uint16_t update_tick;       /* Counts to FAN_UPDATE_MS, then calls Update  */
@@ -684,7 +731,9 @@ typedef struct
 /* --- adc_setup.c --------------------------------------------------------- */
 void ADC_Setup(void);
 void DAC_DiagSetup(void);
+void DAC_DiagUpdate(void);
 void CMPSS_Setup(void);
+void CMPSS_SetOcThreshold(uint32_t base, float trip_limit_A, float fullscale_A);
 void ADC_UpdateShadowFromResults(void);
 void ADC_AutoOffsetService(void);
 
@@ -710,10 +759,11 @@ void GPIO_Setup(void);
 void GPIO_Setup_CPU2(void);
 /* --- rectifier_ctrl.c ---------------------------------------------------- */
 void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V);
-/* Rescale vdc/id/iq/spll_pi.ki for a newly-applied Fsw -- call once, right
- * after PWM_SetRectifierTiming() changes it (main_cpu1.c). See the
+/* Rescale vdc/id/iq/spll_lib gains for a newly-applied Fsw -- call once,
+ * right after PWM_SetRectifierTiming() changes it (main_cpu1.c). See the
  * function's own header comment in rectifier_ctrl.c. */
 void Rectifier_RescaleGains(RectifierCtrl_t *p);
+void Rectifier_SenseGrid(RectifierCtrl_t *p);  /* ISR_EPWM1 at Fsw, unconditional */
 void Rectifier_Step(RectifierCtrl_t *p);       /* Called in ISR_EPWM1 at Fsw  */
 void Rectifier_AdaptiveStep(RectifierCtrl_t *p); /* ADALINE harmonic comp.    */
 void Rectifier_VdcStep(RectifierCtrl_t *p);    /* Outer voltage loop, Fsw     */
@@ -723,7 +773,7 @@ void Rectifier_SetVdcRef(RectifierCtrl_t *p, float vdc_ref_V);
  * has already set a custom window via Modbus. Call once per grid-
  * acquisition cycle (rect_sequencer.c, on WAIT_GRID -> PRECHARGE exit). */
 void Rectifier_DetectGridNominal(RectifierCtrl_t *p);
-void Rectifier_ApplyParams(RectifierCtrl_t *p, RectSeqCtrl_t *s,
+void Rectifier_ApplyParams(RectifierCtrl_t *p,
                            const volatile Cpu2ToCpu1_t *par);
 void Rectifier_Enable(RectifierCtrl_t *p);
 void Rectifier_Disable(RectifierCtrl_t *p);
@@ -741,14 +791,16 @@ void Inverter_BypassSyncStep(InverterCtrl_t *p);/* Bypass phase-lock (2×Fsw)   
 void Inverter_Enable(InverterCtrl_t *p);
 void Inverter_Disable(InverterCtrl_t *p);
 void Inverter_RequestBypassSync(InverterCtrl_t *p);
+void Inverter_BypassTrackStep(InverterCtrl_t *p, uint16_t track_enable); /* 1 ms, CPU2-gated */
+void Inverter_RampStep(InverterCtrl_t *p); /* 1 ms -- VFF/Q/grid-export power ref ramps */
 /* Apply advanced parameters received from CPU2 via IPC_FLAG_CPU2_PARAM_UPDATE */
 void Inverter_ApplyParams(InverterCtrl_t *p, const volatile Cpu2ToCpu1_t *par);
 
-/* --- rect_sequencer.c ---------------------------------------------------- */
-void RectSeq_Init(RectSeqCtrl_t *s);
-/* RectSeq_Step: call every 1 ms. Drives contactor GPIOs, enables/disables
- * rectifier PWM. Reads g_rect.grid_locked, vdc_total_V, g_cpu1_fault_flags. */
-void RectSeq_Step(RectSeqCtrl_t *s, RectifierCtrl_t *r);
+/* rect_sequencer.c (precharge/contactor state machine) moved to CPU2 --
+ * see UPS_33_P65x_CPU2/source/rect_sequencer.c. RectSeqCtrl_t/RectSeqState_t
+ * stay defined below since other CPU1 code still references the type name
+ * in a couple of places pending further cleanup; RectSeq_Init()/
+ * RectSeq_Step() themselves no longer exist on CPU1. */
 
 /* --- buckboost_ctrl.c ---------------------------------------------------- */
 void BuckBoost_Init(BuckBoostCtrl_t *p);
@@ -778,7 +830,9 @@ void DcBalancer_Disable(DcBalancerCtrl_t *p);
 void Prot_Init(void);
 void Prot_CheckDsat(void);         /* Poll DSAT GPIO inputs in ISR_CPUTIMER0  */
 void Prot_CheckOcSoft(void);       /* Software OC confirm in ISR_EPWM1        */
+void Prot_CheckDcOvFast(void);     /* Fast DC OV in ISR_EPWM1 (was CLA)      */
 void Prot_CheckDcOvSlow(void);     /* Slow DC OV in ISR_EPWM1                */
+void Prot_CheckInverterDcUv(void); /* Inverter-only DC UV, self-recovering, ISR_EPWM1 */
 void Prot_TripAll(uint32_t fault, uint32_t fault_ext); /* Force all PWMs off, latch fault flags (fault_ext: see CPU1_FAULT2_*) */
 void Prot_Reset(void);             /* Clear latched faults (guarded by seq)   */
 /* Prot_CheckSlowInputs: call every 1 ms. Debounces EPO (GPIO91), wound OT
@@ -807,8 +861,9 @@ void Prot_CheckDcEarth(void);        /* D6: DC earth fault monitor (framework st
 
 /* --- fan_ctrl.c ---------------------------------------------------------- */
 void FanCtrl_Init(FanCtrl_t *p);
-/* TempMux_ScanStep: call every 1 ms. Steps MUX one channel per TMUX_SETTLE_MS
- * ticks; reads ADCB SOC11 result and applies IIR filter into p->temp_C[].   */
+/* TempMux_ScanStep: call every ISR_EPWM1 tick. Pipelined -- advances the MUX
+ * by one channel per call (~16 channels per full sweep), reads ADCB SOC11
+ * result and applies IIR filter into p->temp_C[].                          */
 void TempMux_ScanStep(FanCtrl_t *p);
 /* FanCtrl_UpdateDuty: call every FAN_UPDATE_MS (100 ms). Computes duty from
  * max IGBT temp and load; applies hysteresis; writes EPWM18 CMPA/CMPB;

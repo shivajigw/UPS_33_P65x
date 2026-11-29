@@ -60,7 +60,7 @@ These flags are reported in `Cpu1ToCpu2Data.fault_flags` and latched in `g_cpu1_
 | 13 | `0x00002000` | `CPU1_FAULT_DSAT_BB` | Buck-boost desaturation. Active-low DSAT input asserted. |
 | 14 | `0x00004000` | `CPU1_FAULT_DSAT_DCBAL` | DC balancer desaturation. Active-low DSAT input asserted. |
 | 15 | `0x00008000` | `CPU1_FAULT_CBC_EXCESSIVE` | Excessive cycle-by-cycle trips. Set when the CBC trip counter exceeds `CBC_TRIP_COUNT_MAX`. |
-| 16 | `0x00010000` | `CPU1_FAULT_CLA_WDG` | CLA watchdog fault. Set when CPU1 detects CLA Task 1 heartbeat/watchdog failure. |
+| 16 | `0x00010000` | (retired) | Was `CPU1_FAULT_CLA_WDG`. CLA unused for now; bit not reused. |
 | 17 | `0x00020000` | `CPU1_FAULT_CPU2_COMMS_LOSS` | CPU2 communication loss. Set when CPU2 heartbeat is missed for more than 200 ms. |
 | 18 | `0x00040000` | `CPU1_FAULT_PRECHARGE_FAIL` | Rectifier soft-start precharge failed. Set when DC bus does not reach the precharge threshold before the rectifier precharge timeout. |
 | 19 | `0x00080000` | `CPU1_FAULT_EPO` | Emergency power-off input asserted. |

@@ -78,6 +78,11 @@ SECTIONS
    .reset              : > RESET,         PAGE = 0, TYPE = DSECT
    .const              : > FLASH_BANK0,   PAGE = 0, ALIGN(8)
    .econst             : > FLASH_BANK0,   PAGE = 0, ALIGN(8)
+   /* FastRTS log/exp lookup tables must be stored in flash for standalone
+    * boot.  If left unassigned, the linker auto-places this initialized
+    * section in RAMLS8/9 and hex2000 emits a non-flash range that C2Prog
+    * rejects as a sector violation. */
+   FPUmathTables       : > FLASH_BANK0,   PAGE = 0, ALIGN(8)
 
    /* -------------------------------------------------------------------------
     * Hot-path code: LOAD from flash, RUN in RAMD0

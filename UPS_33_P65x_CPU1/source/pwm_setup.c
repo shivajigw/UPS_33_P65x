@@ -50,11 +50,11 @@
  *
  * Trip zones:
  *   - CBC: stage-local CMPSS trips routed through dedicated EPWM XBAR lines
- *          and armed on DCAEVT2, following the proven AHF separation between
- *          current limiting and hard shutdown paths. Each TRIPn line now
- *          carries BOTH the high (positive-half OC) and low (negative-half
- *          OC) comparator outputs for every bridge-current channel on that
- *          line, OR'd together by the X-BAR.
+ *          and armed on DCAEVT2, matching UPS_Rect_P65x's HAL_setupPWMforTrip()
+ *          and AHF_P65x's per-phase scheme exactly: each phase gets its own
+ *          TRIPn line, carrying only that phase's own CMPSS high+low
+ *          (positive/negative-half OC) outputs, so CBC trips only that
+ *          phase's two legs -- not the whole bridge.
  *   - OST: software/DSAT hard faults force a one-shot trip via
  *          EPWM_TZ_FORCE_EVENT_OST (PWM_ForceOST(), PWM_DisableInverter(),
  *          etc.). There is no hardware-sourced OST line (OSHT5/XBAR_TRIP5
@@ -74,26 +74,20 @@ static void PWM_SetupXBAR(void)
     XBAR_disableEPWMMux(XBAR_TRIP3, 0xFFFFFFFFUL);
     XBAR_disableEPWMMux(XBAR_TRIP4, 0xFFFFFFFFUL);
     XBAR_disableEPWMMux(XBAR_TRIP5, 0xFFFFFFFFUL);
+    XBAR_disableEPWMMux(XBAR_TRIP6, 0xFFFFFFFFUL);
+    XBAR_disableEPWMMux(XBAR_TRIP7, 0xFFFFFFFFUL);
+    XBAR_disableEPWMMux(XBAR_TRIP8, 0xFFFFFFFFUL);
+    XBAR_disableEPWMMux(XBAR_TRIP9, 0xFFFFFFFFUL);
 
-    /* TRIP1: Rectifier bridge OC, all three phases, both current directions. */
-    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX02_CMPSS2_CTRIPH);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX03_CMPSS2_CTRIPL);
+    /* TRIP1: Rectifier R phase OC, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX14_CMPSS8_CTRIPH);
     XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX15_CMPSS8_CTRIPL);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX60_CMPSS10_CTRIPH);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX61_CMPSS10_CTRIPL);
-    XBAR_enableEPWMMux(XBAR_TRIP1, XBAR_MUX02 | XBAR_MUX03 | XBAR_MUX14 |
-                                   XBAR_MUX15 | XBAR_MUX60 | XBAR_MUX61);
+    XBAR_enableEPWMMux(XBAR_TRIP1, XBAR_MUX14 | XBAR_MUX15);
 
-    /* TRIP2: Inverter bridge OC, all three phases, both current directions. */
-    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX12_CMPSS7_CTRIPH);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX13_CMPSS7_CTRIPL);
+    /* TRIP2: Inverter U phase OC, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX58_CMPSS9_CTRIPH);
     XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX59_CMPSS9_CTRIPL);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX62_CMPSS11_CTRIPH);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX63_CMPSS11_CTRIPL);
-    XBAR_enableEPWMMux(XBAR_TRIP2, XBAR_MUX12 | XBAR_MUX13 | XBAR_MUX58 |
-                                   XBAR_MUX59 | XBAR_MUX62 | XBAR_MUX63);
+    XBAR_enableEPWMMux(XBAR_TRIP2, XBAR_MUX58 | XBAR_MUX59);
 
     /* TRIP3: Buck-boost bridge OC, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP3, XBAR_EPWM_MUX08_CMPSS5_CTRIPH);
@@ -104,6 +98,26 @@ static void PWM_SetupXBAR(void)
     XBAR_setEPWMMuxConfig(XBAR_TRIP4, XBAR_EPWM_MUX06_CMPSS4_CTRIPH);
     XBAR_setEPWMMuxConfig(XBAR_TRIP4, XBAR_EPWM_MUX07_CMPSS4_CTRIPL);
     XBAR_enableEPWMMux(XBAR_TRIP4, XBAR_MUX06 | XBAR_MUX07);
+
+    /* TRIP6: Rectifier Y phase OC, both current directions. */
+    XBAR_setEPWMMuxConfig(XBAR_TRIP6, XBAR_EPWM_MUX02_CMPSS2_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP6, XBAR_EPWM_MUX03_CMPSS2_CTRIPL);
+    XBAR_enableEPWMMux(XBAR_TRIP6, XBAR_MUX02 | XBAR_MUX03);
+
+    /* TRIP7: Rectifier B phase OC, both current directions. */
+    XBAR_setEPWMMuxConfig(XBAR_TRIP7, XBAR_EPWM_MUX60_CMPSS10_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP7, XBAR_EPWM_MUX61_CMPSS10_CTRIPL);
+    XBAR_enableEPWMMux(XBAR_TRIP7, XBAR_MUX60 | XBAR_MUX61);
+
+    /* TRIP8: Inverter V phase OC, both current directions. */
+    XBAR_setEPWMMuxConfig(XBAR_TRIP8, XBAR_EPWM_MUX12_CMPSS7_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP8, XBAR_EPWM_MUX13_CMPSS7_CTRIPL);
+    XBAR_enableEPWMMux(XBAR_TRIP8, XBAR_MUX12 | XBAR_MUX13);
+
+    /* TRIP9: Inverter W phase OC, both current directions. */
+    XBAR_setEPWMMuxConfig(XBAR_TRIP9, XBAR_EPWM_MUX62_CMPSS11_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP9, XBAR_EPWM_MUX63_CMPSS11_CTRIPL);
+    XBAR_enableEPWMMux(XBAR_TRIP9, XBAR_MUX62 | XBAR_MUX63);
 
     /* TRIP5 retired: CMPSS8's low comparator moved to TRIP1 above (it is
      * physically wired to ADCA8, the Rectifier-R current pin, not ADCA10).
@@ -245,6 +259,11 @@ static void EPWM_ConfigPowerLeg(uint32_t base, uint16_t period, uint16_t dt_cnt,
                                  EPWM_TZ_FLAG_OST |
                                  EPWM_TZ_INTERRUPT);
     EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_DCAEVT2);
+    /* Emulator-stop: force a trip when the debugger halts the CPU, so PWM
+     * doesn't keep outputting a frozen duty cycle on real hardware while
+     * halted at a breakpoint. Present in both UPS_Inv_P65x/UPS_Rect_P65x's
+     * HAL_setupPWMforTrip(); was missing here. */
+    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_CBC6);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZA, EPWM_TZ_ACTION_LOW);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZB, EPWM_TZ_ACTION_LOW);
     EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO);
@@ -300,6 +319,11 @@ static void EPWM_ConfigDcBalancer(uint32_t base, uint16_t period,
                                  EPWM_TZ_FLAG_OST |
                                  EPWM_TZ_INTERRUPT);
     EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_DCAEVT2);
+    /* Emulator-stop: force a trip when the debugger halts the CPU, so PWM
+     * doesn't keep outputting a frozen duty cycle on real hardware while
+     * halted at a breakpoint. Present in both UPS_Inv_P65x/UPS_Rect_P65x's
+     * HAL_setupPWMforTrip(); was missing here. */
+    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_CBC6);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZA, EPWM_TZ_ACTION_LOW);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZB, EPWM_TZ_ACTION_LOW);
     EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO);
@@ -384,6 +408,11 @@ static void EPWM_ConfigBuckBoost(uint32_t base, uint16_t period, uint16_t dt_cnt
                                  EPWM_TZ_FLAG_OST |
                                  EPWM_TZ_INTERRUPT);
     EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_DCAEVT2);
+    /* Emulator-stop: force a trip when the debugger halts the CPU, so PWM
+     * doesn't keep outputting a frozen duty cycle on real hardware while
+     * halted at a breakpoint. Present in both UPS_Inv_P65x/UPS_Rect_P65x's
+     * HAL_setupPWMforTrip(); was missing here. */
+    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_CBC6);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZA, EPWM_TZ_ACTION_LOW);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZB, EPWM_TZ_ACTION_LOW);
     EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO);
@@ -439,19 +468,19 @@ void PWM_Setup(void)
 
     /* EPWM3: Rectifier Y T1(GPIO04 pin164) / T3(GPIO05 pin165) */
     EPWM_ConfigPowerLeg(EPWM3_BASE, period, dt_rect, 0U, 0U, 0U,
-                        EPWM_DC_TRIP_TRIPIN1);
+                        EPWM_DC_TRIP_TRIPIN6);
 
     /* EPWM4: Rectifier Y T2(GPIO06 pin166) / T4(GPIO07 pin167) */
     EPWM_ConfigPowerLeg(EPWM4_BASE, period, dt_rect, 0U, 0U, 0U,
-                        EPWM_DC_TRIP_TRIPIN1);
+                        EPWM_DC_TRIP_TRIPIN6);
 
     /* EPWM5: Rectifier B T1(GPIO08 pin18) / T3(GPIO09 pin19) */
     EPWM_ConfigPowerLeg(EPWM5_BASE, period, dt_rect, 0U, 0U, 0U,
-                        EPWM_DC_TRIP_TRIPIN1);
+                        EPWM_DC_TRIP_TRIPIN7);
 
     /* EPWM14: Rectifier B T2(GPIO26 pin82) / T4(GPIO27 pin125) */
     EPWM_ConfigPowerLeg(EPWM14_BASE, period, dt_rect, 0U, 0U, 0U,
-                        EPWM_DC_TRIP_TRIPIN1);
+                        EPWM_DC_TRIP_TRIPIN7);
 
     /* -------------------------------------------------------------------
      * INVERTER  –  3-phase NPC (U/V/W, each phase = two EPWM modules)
@@ -466,19 +495,19 @@ void PWM_Setup(void)
 
     /* EPWM10: Inverter V T1(GPIO18 pin10) / T3(GPIO19 pin12) */
     EPWM_ConfigPowerLeg(EPWM10_BASE, period, dt_inv, 0U, 0U, 0U,
-                        EPWM_DC_TRIP_TRIPIN2);
+                        EPWM_DC_TRIP_TRIPIN8);
 
     /* EPWM11: Inverter V T2(GPIO69 pin134) / T4(GPIO70 pin135) */
     EPWM_ConfigPowerLeg(EPWM11_BASE, period, dt_inv, 0U, 0U, 0U,
-                        EPWM_DC_TRIP_TRIPIN2);
+                        EPWM_DC_TRIP_TRIPIN8);
 
     /* EPWM12: Inverter W T1(GPIO22 pin11) / T3(GPIO23 pin21) */
     EPWM_ConfigPowerLeg(EPWM12_BASE, period, dt_inv, 0U, 0U, 0U,
-                        EPWM_DC_TRIP_TRIPIN2);
+                        EPWM_DC_TRIP_TRIPIN9);
 
     /* EPWM13: Inverter W T2(GPIO24 pin159) / T4(GPIO25 pin153) */
     EPWM_ConfigPowerLeg(EPWM13_BASE, period, dt_inv, 0U, 0U, 0U,
-                        EPWM_DC_TRIP_TRIPIN2);
+                        EPWM_DC_TRIP_TRIPIN9);
 
     /* -------------------------------------------------------------------
      * BUCK-BOOST  –  3-level DC-DC. Dead-band complementary leg (A=master,

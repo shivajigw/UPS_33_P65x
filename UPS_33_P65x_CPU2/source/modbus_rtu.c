@@ -1,20 +1,19 @@
 /*******************************************************************************
  * modbus_rtu.c
  * TMS320F28P650DK8  –  UPS_33_P65x  CPU2
- * Modbus RTU Slave – SCIB (GPIO14 TX pin6, GPIO11 RX pin2, GPIO51 DE pin95)
+ * Modbus RTU Slave – SCIA (GPIO12 TX pin4, GPIO13 RX pin5, GPIO53 DE pin97)
  * Baud rate: 38400 (fixed at MB_Init() call site in main_cpu2.c; 9600/19200
  * are also supported by SCI_SetupPort() below but not Modbus-settable --
  * there is no holding register or FRAM field for it today, just this
  * compile-time choice)
- * RS-485 direction: GPIO51 (1=TX, 0=RX)
+ * RS-485 direction: GPIO53 (1=TX, 0=RX)
  *
  * Architecture (follows AHF_P65x modbus_rtu.c pattern):
- *   MB_Init()      – one-shot init: configure SCIB, zero state
- *   MB_RxTick()    – called from ISR_CPU2_TIMER0 every 1 ms; drains RX FIFO,
- *                    maintains silence/timeout counters, handles TX shift-reg
- *                    drain and RS-485 turnaround, sets frame_ready
- *   MB_Task()      – called from background loop; feeds TX FIFO (non-blocking)
- *                    and dispatches completed frames to per-FC handlers
+ *   MB_Init()      – one-shot init: configure SCIA, zero state
+ *   MB_RxTick()    – polls/drains RX FIFO from CPU1 IPC and CPU2 Timer0 ISRs
+ *   MB_TimeTick1ms()– stable CPU2 Timer0 protocol timebase, independent of PWM
+ *   MB_Task()      – called from background loop; feeds TX FIFO, performs the
+ *                    time-critical RS-485 turnaround, and dispatches frames
  *
  * Register map:
  * ─────────────────────────────────────────────────────────────────────────────
@@ -109,17 +108,11 @@ uint16_t *MB_RegPtr(uint16_t addr)
 #define MB_SLAVE_ADDR_MAX       247U
 #define MB_BAUD_DEFAULT         38400UL   /* Matches MB_Init() in main_cpu2.c */
 
-/* Silence gap: 3.5 char times at lowest supported baud -- stays safe at any
- * higher baud too, since the required gap only gets shorter.
- *   9600  baud: 3.5 × (10 /  9600) ≈ 3.65 ms → 5 ticks (5 ms) is safe.
- *   19200 baud: 3.5 × (10 / 19200) ≈ 1.82 ms → 3 ticks (3 ms) is safe.
- *   38400 baud: 3.5 × (10 / 38400) ≈ 0.91 ms → 2 ticks (2 ms) is safe.
- * Use 5 ticks so the same value works across the whole 9600-38400 range.    */
-#define MB_RX_SILENCE_TICKS     5U
+/* Stable 1 ms protocol timebase.  At 38400 baud the Modbus RTU 3.5-character
+ * interval is about 0.91 ms; two ticks guarantee at least one complete gap. */
+#define MB_RX_SILENCE_TICKS     2U
 /* Incomplete-frame watchdog: discard partial frame after 1 s.                */
 #define MB_RX_TIMEOUT_TICKS     1000U
-/* Echo-flush guard: discard RS-485 echo bytes for N ms after TX complete.    */
-#define MB_TX_GUARD_TICKS       4U
 #define MB_MAX_PDU              256U
 
 /* Function codes */
@@ -164,7 +157,6 @@ typedef struct
     volatile uint16_t tx_shift_wait;  /* 1 = FIFO empty, waiting shift reg   */
     uint16_t rx_silence;              /* ticks since last byte received       */
     uint16_t rx_timeout;              /* ticks since first byte of frame      */
-    uint16_t tx_guard;                /* ticks to flush echo after TX done   */
     uint32_t rx_frame_count;
     uint32_t crc_error_count;
     uint32_t exception_count;
@@ -177,11 +169,20 @@ static uint8_t   s_req_slave_addr;
 
 static inline void MB_TxEnable(void)
 {
-    GPIO_writePin(51U, 1U);
+    GPIO_writePin(53U, 1U);
 }
 static inline void MB_RxEnable(void)
 {
-    GPIO_writePin(51U, 0U);
+    GPIO_writePin(53U, 0U);
+}
+
+/* SCI_isTransmitterBusy() checks only TX FIFO occupancy when FIFO mode is
+ * enabled.  RS-485 DE must remain asserted until both the FIFO and the shift
+ * register are empty, otherwise the final response byte can be truncated. */
+static inline uint16_t MB_TxCompletelyIdle(void)
+{
+    return (uint16_t)((SCI_getTxFIFOStatus(SCIA_BASE) == SCI_FIFO_TX0) &&
+                      ((HWREGH(SCIA_BASE + SCI_O_CTL2) & SCI_CTL2_TXEMPTY) != 0U));
 }
 
 /*============================================================================
@@ -541,6 +542,23 @@ void MB_UpdateInputRegs(void)
     m->cla_utilization    = Cpu1ToCpu2Data.cla_util_pct10;
     m->cpu1_fault_lo2     = (uint16_t)(Cpu1ToCpu2Data.fault_flags_ext & 0xFFFFUL);
     m->cpu1_fault_hi2     = (uint16_t)(Cpu1ToCpu2Data.fault_flags_ext >> 16U);
+
+    m->vin_ry_vll_rms  = MB_ToU16_0p1_U(g_meter.vin_ry_vll_rms_V);
+    m->vin_yb_vll_rms  = MB_ToU16_0p1_U(g_meter.vin_yb_vll_rms_V);
+    m->vin_br_vll_rms  = MB_ToU16_0p1_U(g_meter.vin_br_vll_rms_V);
+    m->vout_uv_vll_rms = MB_ToU16_0p1_U(g_meter.vout_uv_vll_rms_V);
+    m->vout_vw_vll_rms = MB_ToU16_0p1_U(g_meter.vout_vw_vll_rms_V);
+    m->vout_wu_vll_rms = MB_ToU16_0p1_U(g_meter.vout_wu_vll_rms_V);
+
+    m->pin_r_kW  = MB_ToU16_Scaled_U(g_meter.pin_r_kW, 100.0f);
+    m->pin_y_kW  = MB_ToU16_Scaled_U(g_meter.pin_y_kW, 100.0f);
+    m->pin_b_kW  = MB_ToU16_Scaled_U(g_meter.pin_b_kW, 100.0f);
+    m->pin_r_pf  = MB_ToU16_Scaled_U(g_meter.pin_r_pf, 1000.0f);
+    m->pin_y_pf  = MB_ToU16_Scaled_U(g_meter.pin_y_pf, 1000.0f);
+    m->pin_b_pf  = MB_ToU16_Scaled_U(g_meter.pin_b_pf, 1000.0f);
+    m->pout_u_pf = MB_ToU16_Scaled_U(g_meter.pout_u_pf, 1000.0f);
+    m->pout_v_pf = MB_ToU16_Scaled_U(g_meter.pout_v_pf, 1000.0f);
+    m->pout_w_pf = MB_ToU16_Scaled_U(g_meter.pout_w_pf, 1000.0f);
 }
 
 /*============================================================================
@@ -567,7 +585,7 @@ void SCI_SetupPort(uint32_t sci_base, uint32_t baud, uint8_t use_rs485,
 }
 
 /*============================================================================
- * MB_Init() — one-time init: zero state, configure SCIB for Modbus.
+ * MB_Init() — one-time init: zero state, configure SCIA for Modbus.
  * Called from main() before FRAM_LoadParams() so default holding regs are
  * available before the FRAM load overwrites them.
  *===========================================================================*/
@@ -578,7 +596,7 @@ void MB_Init(uint8_t addr, uint32_t baud)
 
     s_mb.slave_addr = (uint8_t)((MB_IsValidSlaveAddr(addr) != 0U) ? addr : MB_SLAVE_ADDR_DEFAULT);
 
-    SCI_SetupPort(SCIB_BASE, baud, 1U, 51U);
+    SCI_SetupPort(SCIA_BASE, baud, 1U, 53U);
 
     MB_RxEnable();   /* RS-485 default: receive */
 }
@@ -985,80 +1003,36 @@ static void MB_ProcessFrame(void)
 }
 
 /*============================================================================
- * MB_RxTick()  –  Called from ISR_CPU2_TIMER0 every 1 ms
+ * MB_RxTick()  –  Poll/drain SCIA RX FIFO
  *
- * Handles three phases:
- *  1. TX shift-register drain:  polls SCI_isTransmitterBusy, releases DE pin,
- *                               starts echo-flush guard period.
- *  2. Echo-flush guard:         discards RS-485 echo bytes for MB_TX_GUARD_TICKS.
- *  3. RX receive:               drains FIFO, detects silence gap, sets frame_ready.
+ * TX completion and DE release are serviced by MB_Task() in the fast
+ * background loop.  This routine has no event-count timing dependency.
  *===========================================================================*/
 #pragma CODE_SECTION(MB_RxTick, ".TI.ramfunc")
 void MB_RxTick(void)
 {
 
-    /* ── Phase 1: wait for shift register to empty after FIFO drained           */
-    if(s_mb.tx_shift_wait)
-    {
-        if(SCI_isTransmitterBusy(SCIB_BASE))
-            return;   /* Shift register still active — check again next tick   */
-        MB_RxEnable();
-        s_mb.tx_shift_wait = 0U;
-        s_mb.tx_guard      = MB_TX_GUARD_TICKS;
-        return;
-    }
-
-    /* ── Phase 2: echo-flush guard — discard any RS-485 echo bytes             */
-    if(s_mb.tx_guard > 0U)
-    {
-        SCI_resetRxFIFO(SCIB_BASE);
-        SCI_clearInterruptStatus(SCIB_BASE, SCI_INT_RXFF);
-        s_mb.rx_len     = 0U;
-        s_mb.rx_silence = 0U;
-        s_mb.rx_timeout = 0U;
-        s_mb.tx_guard--;
-        return;
-    }
-
-    /* Skip RX while FIFO is being drained by MB_Task                          */
-    if(s_mb.tx_active) return;
+    /* Skip RX for the complete transmit/turnaround interval. */
+    if(s_mb.tx_active || s_mb.tx_shift_wait) return;
 
     /* MB_Task has not yet consumed the last complete frame                    */
     if(s_mb.frame_ready) return;
 
-    /* ── Incomplete-frame watchdog                                              */
-    if(s_mb.rx_len > 0U)
-    {
-        if(++s_mb.rx_timeout >= MB_RX_TIMEOUT_TICKS)
-        {
-            SCI_resetRxFIFO(SCIB_BASE);
-            SCI_clearInterruptStatus(SCIB_BASE, SCI_INT_RXFF);
-            s_mb.rx_len     = 0U;
-            s_mb.rx_silence = 0U;
-            s_mb.rx_timeout = 0U;
-            return;
-        }
-    }
-    else
-    {
-        s_mb.rx_timeout = 0U;
-    }
-
-    /* ── Drain SCIB RX FIFO                                                    */
-    while((SCI_getRxFIFOStatus(SCIB_BASE) != SCI_FIFO_RX0) &&
+    /* ── Drain SCIA RX FIFO                                                    */
+    while((SCI_getRxFIFOStatus(SCIA_BASE) != SCI_FIFO_RX0) &&
           (s_mb.rx_len < MB_MAX_PDU))
     {
-        uint16_t rxst   = SCI_getRxStatus(SCIB_BASE);
-        uint16_t rxbyte = SCI_readCharNonBlocking(SCIB_BASE);
+        uint16_t rxst   = SCI_getRxStatus(SCIA_BASE);
+        uint16_t rxbyte = SCI_readCharNonBlocking(SCIA_BASE);
 
         if(rxst & SCI_RXSTATUS_ERROR)
         {
             s_mb.sci_error_count++;
-            SCI_performSoftwareReset(SCIB_BASE);
-            SCI_resetRxFIFO(SCIB_BASE);
-            SCI_resetTxFIFO(SCIB_BASE);
-            SCI_resetChannels(SCIB_BASE);
-            SCI_enableModule(SCIB_BASE);
+            SCI_performSoftwareReset(SCIA_BASE);
+            SCI_resetRxFIFO(SCIA_BASE);
+            SCI_resetTxFIFO(SCIA_BASE);
+            SCI_resetChannels(SCIA_BASE);
+            SCI_enableModule(SCIA_BASE);
             MB_RxEnable();
             s_mb.rx_len     = 0U;
             s_mb.rx_silence = 0U;
@@ -1069,9 +1043,9 @@ void MB_RxTick(void)
         s_mb.rx_buf[s_mb.rx_len++] = (uint8_t)(rxbyte & 0xFFU);
         s_mb.rx_silence = 0U;   /* Reset silence counter on each received byte */
     }
-    SCI_clearInterruptStatus(SCIB_BASE, SCI_INT_RXFF);
+    SCI_clearInterruptStatus(SCIA_BASE, SCI_INT_RXFF);
 
-    /* Mark common Modbus request frames complete by length. This keeps SCIB
+    /* Mark common Modbus request frames complete by length. This keeps SCIA
      * responsive even if the 1 ms timer cadence is disturbed. */
     {
         uint16_t expected_len = MB_ExpectedRxLen();
@@ -1082,22 +1056,48 @@ void MB_RxTick(void)
         }
     }
 
-    /* Silence fallback for unsupported/partial frames. */
-    if(s_mb.rx_len >= 6U)
+}
+
+/*============================================================================
+ * MB_TimeTick1ms() – Stable Modbus timing from CPU2 Timer0
+ *
+ * RX polling may run faster from the CPU1 IPC ISR, but silence and timeout
+ * durations must never vary with CPU1 switching/PWM frequency.
+ *===========================================================================*/
+#pragma CODE_SECTION(MB_TimeTick1ms, ".TI.ramfunc")
+void MB_TimeTick1ms(void)
+{
+    if(s_mb.tx_active || s_mb.tx_shift_wait || s_mb.frame_ready)
+        return;
+
+    if(s_mb.rx_len == 0U)
     {
-        if(++s_mb.rx_silence >= MB_RX_SILENCE_TICKS)
-        {
-            s_mb.frame_ready = 1U;
-        }
-    }}
+        s_mb.rx_silence = 0U;
+        s_mb.rx_timeout = 0U;
+        return;
+    }
+
+    if(++s_mb.rx_timeout >= MB_RX_TIMEOUT_TICKS)
+    {
+        SCI_resetRxFIFO(SCIA_BASE);
+        SCI_clearInterruptStatus(SCIA_BASE, SCI_INT_RXFF);
+        s_mb.rx_len     = 0U;
+        s_mb.rx_silence = 0U;
+        s_mb.rx_timeout = 0U;
+        return;
+    }
+
+    if((s_mb.rx_len >= 6U) && (++s_mb.rx_silence >= MB_RX_SILENCE_TICKS))
+    {
+        s_mb.frame_ready = 1U;
+    }
+}
 
 /*============================================================================
  * MB_Task()  –  Called from the background loop
  *
- * Stage 1 (TX): Feed bytes from tx_buf into the SCI FIFO non-blocking.
- *               Returns early when FIFO full; resumes on next call.
- *               When all bytes queued, arms the shift-register drain in
- *               MB_RxTick() (sets tx_shift_wait).
+ * Stage 1 (TX): Feed bytes from tx_buf into the SCI FIFO non-blocking, then
+ *               poll true hardware TX completion and release RS-485 DE.
  *
  * Stage 2 (RX): Process a completed frame when MB_RxTick() sets frame_ready.
  *               Validates address and CRC, dispatches to MB_ProcessFrame().
@@ -1110,18 +1110,33 @@ void MB_Task(void)
     {
         while(s_mb.tx_ptr < s_mb.tx_len)
         {
-            if(SCI_getTxFIFOStatus(SCIB_BASE) == SCI_FIFO_TX16)
+            if(SCI_getTxFIFOStatus(SCIA_BASE) == SCI_FIFO_TX16)
                 return;   /* FIFO full — resume next MB_Task call */
-            SCI_writeCharNonBlocking(SCIB_BASE, s_mb.tx_buf[s_mb.tx_ptr++]);
+            SCI_writeCharNonBlocking(SCIA_BASE, s_mb.tx_buf[s_mb.tx_ptr++]);
         }
         /* All bytes queued into FIFO — transition to shift-register drain     */
-        s_mb.tx_active     = 0U;
         s_mb.tx_shift_wait = 1U;
+        s_mb.tx_active     = 0U;
         return;
     }
 
-    /* Shift-register drain is handled in MB_RxTick; wait for it to clear     */
-    if(s_mb.tx_shift_wait) return;
+    /* Poll in the fast background loop so DE is released promptly after the
+     * final stop bit.  Keep tx_shift_wait asserted until the one-time echo
+     * flush is complete, so the RX ISR cannot race this handoff. */
+    if(s_mb.tx_shift_wait)
+    {
+        if(MB_TxCompletelyIdle() == 0U)
+            return;
+
+        MB_RxEnable();
+        SCI_resetRxFIFO(SCIA_BASE);
+        SCI_clearInterruptStatus(SCIA_BASE, SCI_INT_RXFF);
+        s_mb.rx_len       = 0U;
+        s_mb.rx_silence   = 0U;
+        s_mb.rx_timeout   = 0U;
+        s_mb.tx_shift_wait = 0U;
+        return;
+    }
 
     /* ── Stage 2: process frame flagged by MB_RxTick()                         */
     if(!s_mb.frame_ready)
@@ -1146,9 +1161,10 @@ void MB_Task(void)
         }
     }
 
-    /* Reset RX state — MB_RxTick can start collecting the next frame         */
-    s_mb.frame_ready = 0U;
+    /* Reset data first and release frame_ready last.  This flag is the
+     * ISR/background ownership handoff for the RX buffer and counters. */
     s_mb.rx_len      = 0U;
     s_mb.rx_silence  = 0U;
     s_mb.rx_timeout  = 0U;
+    s_mb.frame_ready = 0U;
 }

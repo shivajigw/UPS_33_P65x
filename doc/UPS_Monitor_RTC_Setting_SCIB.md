@@ -1,9 +1,9 @@
-# UPS Monitor RTC Setting on SCIA
+# UPS Monitor RTC Setting on SCIB
 
 ## 1. Purpose
 
 This document defines the Modbus RTU sequence used by UPS Monitor to set and
-read the DS1390 RTC time through the UPS HMI communication port on SCIA.
+read the DS1390 RTC time through the UPS HMI communication port on SCIB.
 
 It is based on the current CPU2 source:
 
@@ -15,39 +15,39 @@ It is based on the current CPU2 source:
 
 ## 2. Current Firmware Status
 
-SCIA is configured as a Modbus RTU slave in `hmi_comm.c`. The SCIA handler now
+SCIB is configured as a Modbus RTU slave in `hmi_comm.c`. The SCIB handler
 routes the RTC window `3000..3007` to the same RTC helper functions used by the
-SCIB Modbus handler in `modbus_rtu.c`.
+SCIA Modbus handler in `modbus_rtu.c`.
 
 Therefore, as the code stands today:
 
 | Port | Source file | RTC register `3000..3007` support |
 | --- | --- | --- |
-| SCIA HMI / UPS Monitor | `hmi_comm.c` | Implemented |
-| SCIB Modbus | `modbus_rtu.c` | Implemented |
+| SCIB HMI / UPS Monitor | `hmi_comm.c` | Implemented |
+| SCIA Modbus | `modbus_rtu.c` | Implemented |
 
-The SCIA path mirrors the RTC range handling already present in `modbus_rtu.c`:
+The SCIB path mirrors the RTC range handling already present in `modbus_rtu.c`:
 
 - Include `rtc_ds1390.h`.
 - Treat `3000..3007` as a valid holding-register range.
 - On FC03, call `MB_RTC_ReadRegister()`.
 - On FC06 and FC10, call `MB_RTC_WriteRegisters()`.
 
-## 3. SCIA Port Settings
+## 3. SCIB Port Settings
 
 | Item | Value |
 | --- | --- |
 | CPU | CPU2 |
-| SCI peripheral | SCIA |
+| SCI peripheral | SCIB |
 | Physical layer | RS-485 half duplex |
-| TX | GPIO12, board pin 4 |
-| RX | GPIO13, board pin 5 |
-| RS-485 direction | GPIO53, board pin 97 |
+| TX | GPIO14, board pin 6 |
+| RX | GPIO11, board pin 2 |
+| RS-485 direction | GPIO51, board pin 95 |
 | Baud rate | 38400 |
 | Format | 8 data bits, no parity, 1 stop bit |
 | Default slave ID | 1 |
 
-The SCIA slave also accepts slave ID `1` as the default address. The configured
+The SCIB slave also accepts slave ID `1` as the default address. The configured
 Modbus ID comes from inverter nominal register `MB_REG_INV_MODBUS_ID`.
 
 ## 4. RTC Holding Register Map
@@ -174,8 +174,7 @@ For example, 29-Feb-2024 is valid and 29-Feb-2025 is invalid.
 
 ## 10. Modbus Exceptions
 
-If the SCIA handler is updated to support the RTC window, expected exception
-behavior should match SCIB:
+The SCIB HMI handler's exception behavior matches the SCIA Modbus handler:
 
 | Exception | Meaning |
 | ---: | --- |
@@ -183,15 +182,12 @@ behavior should match SCIB:
 | `0x03` | Illegal value or malformed FC10 byte count |
 | `0x04` | RTC write/read failure |
 
-In the current SCIA code, accessing register `3000` returns illegal address
-because `hmi_comm.c` has not yet routed the RTC window.
+## 11. SCIB Implementation Notes
 
-## 11. SCIA Implementation Notes
-
-The SCIA implementation uses this structure:
+The SCIB implementation uses this structure:
 
 1. `#include "../include/rtc_ds1390.h"` is included in `hmi_comm.c`.
-2. `HMI_IsRtcRange(start_reg, count)` uses the same limits as SCIB.
+2. `HMI_IsRtcRange(start_reg, count)` uses the same limits as SCIA.
 3. `HMI_IsHoldingRange()` treats `3000..3007` as valid.
 4. In FC03, if an address is in the RTC range, return
    `MB_RTC_ReadRegister(addr, &val)`.
@@ -199,4 +195,4 @@ The SCIA implementation uses this structure:
    `MB_RTC_WriteRegisters(reg_addr, 1, &val)` and echo the write on success.
 6. In FC10, if the full write range is in the RTC range, build the value array,
    call `MB_RTC_WriteRegisters()`, and return the standard FC10 response.
-7. Test with UPS Monitor at `38400 8N1`, slave ID `1`, on SCIA RS-485.
+7. Test with UPS Monitor at `38400 8N1`, slave ID `1`, on SCIB RS-485.

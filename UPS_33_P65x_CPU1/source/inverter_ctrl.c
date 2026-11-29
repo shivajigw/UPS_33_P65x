@@ -426,29 +426,41 @@ static void SogiPll_Update(SogiPll_t *pll, float va, float vb, float vc, float t
 
 /* ============================================================================
  * Static: ADALINE Widrow-Hoff update for one harmonic order, one phase.
+ * Matches UPS_Inv_P65x/UPS_Rect_P65x's harmonic_controller() exactly:
  *
- * Algorithm:
- *   sin_ref = sin(h × theta_phase)        (phase-specific angle)
- *   cos_ref = cos(h × theta_phase)
- *   y_h     = W_sin × sin_ref + W_cos × cos_ref  (estimated harmonic)
- *   W_sin  += mu × error × sin_ref
- *   W_cos  += mu × error × cos_ref
- *   *out   += y_h                          (accumulate compensation)
+ *   sin_dly[0]/cos_dly[0] = sin(h×θ)/cos(h×θ)     -- current-sample basis
+ *   W_sin += mu × error × sin_dly[3]              -- 3-sample-delayed basis
+ *   W_cos += mu × error × cos_dly[3]
+ *   W_sin, W_cos clamped to ±lim (anti-windup)
+ *   y_h = W_sin×sin_dly[0] + W_cos×cos_dly[0]     -- output uses CURRENT basis
+ *   shift sin_dly/cos_dly registers
  *
- * Each phase uses independent weights so unbalanced harmonic loads are handled.
- * μ is dimensionless — not a function of Ts — so no retuning when Fsw changes.
+ * θ is the SAME shared base angle for all 3 phases of a given order (not a
+ * per-phase ±120°-shifted angle) -- ref correlates each phase's own error
+ * against one common basis and lets W_sin/W_cos absorb the phase; a 2-weight
+ * ADALINE against a fixed-frequency basis can represent any phase/amplitude
+ * sinusoid at that frequency regardless of the basis's own phase reference.
  * ========================================================================== */
-static inline void Adaline_Step1(AdalineHarm_t *h, float theta_phase,
+static inline void Adaline_Step1(AdalineHarm_t *h, float theta,
                                  float error, float *out)
 {
-    float ang  = (float)h->order * theta_phase;
-    float s    = sinf(ang);
-    float c_   = cosf(ang);
-    float y    = h->W_sin * s + h->W_cos * c_;
-    h->W_sin  += h->mu * error * s;
-    h->W_cos  += h->mu * error * c_;
-    h->y_h    = y;
-    *out      += y;
+    float ang = (float)h->order * theta;
+    h->sin_dly[0] = sinf(ang);
+    h->cos_dly[0] = cosf(ang);
+
+    h->W_sin += h->mu * error * h->sin_dly[3];
+    if(h->W_sin >  h->lim) { h->W_sin =  h->lim; }
+    if(h->W_sin < -h->lim) { h->W_sin = -h->lim; }
+
+    h->W_cos += h->mu * error * h->cos_dly[3];
+    if(h->W_cos >  h->lim) { h->W_cos =  h->lim; }
+    if(h->W_cos < -h->lim) { h->W_cos = -h->lim; }
+
+    h->y_h  = h->W_sin * h->sin_dly[0] + h->W_cos * h->cos_dly[0];
+    *out   += h->y_h;
+
+    h->sin_dly[3] = h->sin_dly[2]; h->sin_dly[2] = h->sin_dly[1]; h->sin_dly[1] = h->sin_dly[0];
+    h->cos_dly[3] = h->cos_dly[2]; h->cos_dly[2] = h->cos_dly[1]; h->cos_dly[1] = h->cos_dly[0];
 }
 
 /* ============================================================================
@@ -505,17 +517,23 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
 
     /* ADALINE harmonic compensator slots (active: 3,5,7,11,13).
      * μ is frequency-independent — no retuning needed when Fsw changes.
-     * Lower orders get higher learning rates (they carry more energy).      */
-    uint16_t orders[HARM_NUM_ORDERS] = {3U, 5U, 7U, 9U, 11U, 13U};
-    float    mu_vals[HARM_NUM_ORDERS] = {0.3f, 0.25f, 0.2f, 0.15f, 0.1f, 0.08f};
+     * Lower orders get higher learning rates (they carry more energy).
+     * lim_vals: per-order weight clamp, matching UPS_Inv_P65x's
+     * harmonic_controller() call-site limits for orders 3,5,7 (0.2,0.2,0.1);
+     * orders 9/11/13 aren't in ref (9 is disabled here anyway, 11/13 are
+     * this port's own extension) so they reuse the 7th-order limit as a
+     * conservative floor.                                                   */
+    uint16_t orders[HARM_NUM_ORDERS]   = {3U, 5U, 7U, 9U, 11U, 13U};
+    float    mu_vals[HARM_NUM_ORDERS]  = {0.3f, 0.25f, 0.2f, 0.15f, 0.1f, 0.08f};
+    float    lim_vals[HARM_NUM_ORDERS] = {0.2f, 0.2f, 0.1f, 0.1f, 0.1f, 0.1f};
     uint32_t i;
     for(i = 0U; i < HARM_NUM_ORDERS; i++)
     {
-        p->harm_u[i].order = orders[i];  p->harm_u[i].mu = mu_vals[i];
+        p->harm_u[i].order = orders[i];  p->harm_u[i].mu = mu_vals[i];  p->harm_u[i].lim = lim_vals[i];
         p->harm_u[i].W_sin = 0.0f;       p->harm_u[i].W_cos = 0.0f;
-        p->harm_v[i].order = orders[i];  p->harm_v[i].mu = mu_vals[i];
+        p->harm_v[i].order = orders[i];  p->harm_v[i].mu = mu_vals[i];  p->harm_v[i].lim = lim_vals[i];
         p->harm_v[i].W_sin = 0.0f;       p->harm_v[i].W_cos = 0.0f;
-        p->harm_w[i].order = orders[i];  p->harm_w[i].mu = mu_vals[i];
+        p->harm_w[i].order = orders[i];  p->harm_w[i].mu = mu_vals[i];  p->harm_w[i].lim = lim_vals[i];
         p->harm_w[i].W_sin = 0.0f;       p->harm_w[i].W_cos = 0.0f;
     }
     p->harm_enable = HARM_ENABLE_MASK_DEFAULT;
@@ -689,9 +707,14 @@ void Inverter_Step(InverterCtrl_t *p)
     {
         float ref_amp = p->vout_ref_amp_V + p->bypass_vtrack_V;
         if(ref_amp < 0.0f) { ref_amp = 0.0f; }
-        p->vout_ref_V.a = ref_amp * sinf(p->vout_angle);
-        p->vout_ref_V.b = ref_amp * sinf(p->vout_angle - 2.0f*PI_F/3.0f);
-        p->vout_ref_V.c = ref_amp * sinf(p->vout_angle + 2.0f*PI_F/3.0f);
+        /* sin(θ∓2π/3) via angle-shift identity from vout_sin/vout_cos --
+         * avoids 2 extra sinf() calls (vout_ref_V.a reuses vout_sin
+         * directly, so this avoids all 3 of the original sinf() calls). */
+        float s_shift_neg = -0.5f*p->vout_sin - 0.8660254f*p->vout_cos; /* sin(θ-2π/3) */
+        float s_shift_pos = -0.5f*p->vout_sin + 0.8660254f*p->vout_cos; /* sin(θ+2π/3) */
+        p->vout_ref_V.a = ref_amp * p->vout_sin;
+        p->vout_ref_V.b = ref_amp * s_shift_neg;
+        p->vout_ref_V.c = ref_amp * s_shift_pos;
 
         ABC_To_DQ_Pos(&p->vout_V, p->vout_sin, p->vout_cos, &p->vout_dq_pos_V);
         ABC_To_DQ_Neg(&p->vout_V, p->vout_sin, p->vout_cos, &p->vout_dq_neg_V);
@@ -714,60 +737,10 @@ void Inverter_Step(InverterCtrl_t *p)
         p->filt_vout_pos_d += 0.02f * (p->vout_dq_pos_V.d - p->filt_vout_pos_d);
         p->filt_vout_pos_q += 0.02f * (p->vout_dq_pos_V.q - p->filt_vout_pos_q);
     }
-    /* A8: VFF gain soft ramp-in (0.0001 pu/sample).
-     * Inverter_Enable() resets vff_gain to 0; Inverter_ApplyParams() sets
-     * vff_target.  The ramp prevents a voltage step on first enable.          */
-#define VFF_RAMP_RATE  0.0001f
-    if(p->vff_gain < p->vff_target)
-    {
-        p->vff_gain += VFF_RAMP_RATE;
-        if(p->vff_gain > p->vff_target) { p->vff_gain = p->vff_target; }
-    }
-    else if(p->vff_gain > p->vff_target)
-    {
-        p->vff_gain -= VFF_RAMP_RATE;
-        if(p->vff_gain < p->vff_target) { p->vff_gain = p->vff_target; }
-    }
-
-    /* A9: Reactive power reference ramp (0.00001 pu/sample).
-     * Prevents a step change in Q setpoint from causing an output voltage bump.
-     * q_ref_V = q_ref_pu × vout_ref_amp_V applied as q-axis voltage reference. */
-#define Q_REF_RAMP_RATE  0.00001f
-    if(p->q_ref_pu < p->q_ref_target_pu)
-    {
-        p->q_ref_pu += Q_REF_RAMP_RATE;
-        if(p->q_ref_pu > p->q_ref_target_pu) { p->q_ref_pu = p->q_ref_target_pu; }
-    }
-    else if(p->q_ref_pu > p->q_ref_target_pu)
-    {
-        p->q_ref_pu -= Q_REF_RAMP_RATE;
-        if(p->q_ref_pu < p->q_ref_target_pu) { p->q_ref_pu = p->q_ref_target_pu; }
-    }
-
-    /* Grid-export power reference ramps (test_mode==3), same rate/pattern
-     * as the Q ramp above -- avoids a step change in exported power. */
-#define PWR_REF_RAMP_RATE_KW    0.001f
-#define PWR_REF_RAMP_RATE_KVAR  0.001f
-    if(p->active_pwr_ref_kW < p->active_pwr_ref_target_kW)
-    {
-        p->active_pwr_ref_kW += PWR_REF_RAMP_RATE_KW;
-        if(p->active_pwr_ref_kW > p->active_pwr_ref_target_kW) { p->active_pwr_ref_kW = p->active_pwr_ref_target_kW; }
-    }
-    else if(p->active_pwr_ref_kW > p->active_pwr_ref_target_kW)
-    {
-        p->active_pwr_ref_kW -= PWR_REF_RAMP_RATE_KW;
-        if(p->active_pwr_ref_kW < p->active_pwr_ref_target_kW) { p->active_pwr_ref_kW = p->active_pwr_ref_target_kW; }
-    }
-    if(p->reactive_pwr_ref_kvar < p->reactive_pwr_ref_target_kvar)
-    {
-        p->reactive_pwr_ref_kvar += PWR_REF_RAMP_RATE_KVAR;
-        if(p->reactive_pwr_ref_kvar > p->reactive_pwr_ref_target_kvar) { p->reactive_pwr_ref_kvar = p->reactive_pwr_ref_target_kvar; }
-    }
-    else if(p->reactive_pwr_ref_kvar > p->reactive_pwr_ref_target_kvar)
-    {
-        p->reactive_pwr_ref_kvar -= PWR_REF_RAMP_RATE_KVAR;
-        if(p->reactive_pwr_ref_kvar < p->reactive_pwr_ref_target_kvar) { p->reactive_pwr_ref_kvar = p->reactive_pwr_ref_target_kvar; }
-    }
+    /* A8/A9/grid-export power ref ramps moved to Inverter_RampStep(), called
+     * once per ms from ISR_CPUTIMER0 -- these are slow open-loop soft-start
+     * ramps with no need to run at switching frequency. See
+     * Inverter_RampStep() below for the rates. */
 
     /* UPS_Inv-style positive/negative sequence dq voltage control */
     {
@@ -839,7 +812,17 @@ void Inverter_Step(InverterCtrl_t *p)
     }
 
     /* -------------------------------------------------------------------
-     * Step 7: 3-level NPC PWM update (EPWM8-13)
+     * Step 7: 3-level NPC PWM update (EPWM8-13).
+     *
+     * Matches ref's actual mechanism (UPS_Inv_P65x device_init.h's
+     * HAL_updatePWMDuty(), cross-checked against AHF_P65x's
+     * NPC_WRITE_PHASE -- same technique, independently written): the
+     * inactive leg is disabled via an explicit Action-Qualifier
+     * continuous software force (AQCSFRC = 0x09: A forced LOW, B forced
+     * HIGH), not by pinning its compare value to a boundary. CMPA is the
+     * HALF-period-scaled, magnitude-only duty, written to BOTH legs of a
+     * pair every call -- harmless on the forced leg, whose output is
+     * statically overridden regardless of its own CMPA.
      * ------------------------------------------------------------------ */
     uint16_t period = EPWM_getTimeBasePeriod(EPWM8_BASE);
 
@@ -850,45 +833,63 @@ void Inverter_Step(InverterCtrl_t *p)
     if(p->mod_w >  1.0f) p->mod_w =  1.0f;
     if(p->mod_w < -1.0f) p->mod_w = -1.0f;
 
+    uint16_t duty_u_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_u));
+    uint16_t duty_v_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_v));
+    uint16_t duty_w_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_w));
+
     /* U phase: EPWM8 (T1/T3), EPWM9 (T2/T4) */
-    if(p->mod_u >= 0.0f)
+    if(p->mod_u > 0.0f)
     {
-        EPWM_setCounterCompareValue(EPWM8_BASE,  EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f - p->mod_u)));
-        EPWM_setCounterCompareValue(EPWM9_BASE,  EPWM_COUNTER_COMPARE_A, period);
+        EPWM_setActionQualifierContSWForceAction(EPWM9_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM9_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM8_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM8_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
     else
     {
-        EPWM_setCounterCompareValue(EPWM8_BASE,  EPWM_COUNTER_COMPARE_A, period);
-        EPWM_setCounterCompareValue(EPWM9_BASE,  EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f + p->mod_u)));
+        EPWM_setActionQualifierContSWForceAction(EPWM8_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM8_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM9_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM9_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
+    EPWM_setCounterCompareValue(EPWM8_BASE, EPWM_COUNTER_COMPARE_A, duty_u_ticks);
+    EPWM_setCounterCompareValue(EPWM9_BASE, EPWM_COUNTER_COMPARE_A, duty_u_ticks);
+
     /* V phase: EPWM10 (T1/T3), EPWM11 (T2/T4) */
-    if(p->mod_v >= 0.0f)
+    if(p->mod_v > 0.0f)
     {
-        EPWM_setCounterCompareValue(EPWM10_BASE, EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f - p->mod_v)));
-        EPWM_setCounterCompareValue(EPWM11_BASE, EPWM_COUNTER_COMPARE_A, period);
+        EPWM_setActionQualifierContSWForceAction(EPWM11_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM11_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM10_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM10_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
     else
     {
-        EPWM_setCounterCompareValue(EPWM10_BASE, EPWM_COUNTER_COMPARE_A, period);
-        EPWM_setCounterCompareValue(EPWM11_BASE, EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f + p->mod_v)));
+        EPWM_setActionQualifierContSWForceAction(EPWM10_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM10_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM11_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM11_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
+    EPWM_setCounterCompareValue(EPWM10_BASE, EPWM_COUNTER_COMPARE_A, duty_v_ticks);
+    EPWM_setCounterCompareValue(EPWM11_BASE, EPWM_COUNTER_COMPARE_A, duty_v_ticks);
+
     /* W phase: EPWM12 (T1/T3), EPWM13 (T2/T4) */
-    if(p->mod_w >= 0.0f)
+    if(p->mod_w > 0.0f)
     {
-        EPWM_setCounterCompareValue(EPWM12_BASE, EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f - p->mod_w)));
-        EPWM_setCounterCompareValue(EPWM13_BASE, EPWM_COUNTER_COMPARE_A, period);
+        EPWM_setActionQualifierContSWForceAction(EPWM13_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM13_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM12_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM12_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
     else
     {
-        EPWM_setCounterCompareValue(EPWM12_BASE, EPWM_COUNTER_COMPARE_A, period);
-        EPWM_setCounterCompareValue(EPWM13_BASE, EPWM_COUNTER_COMPARE_A,
-            (uint16_t)(period * (1.0f + p->mod_w)));
+        EPWM_setActionQualifierContSWForceAction(EPWM12_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
+        EPWM_setActionQualifierContSWForceAction(EPWM12_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
+        EPWM_setActionQualifierContSWForceAction(EPWM13_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(EPWM13_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_DISABLED);
     }
+    EPWM_setCounterCompareValue(EPWM12_BASE, EPWM_COUNTER_COMPARE_A, duty_w_ticks);
+    EPWM_setCounterCompareValue(EPWM13_BASE, EPWM_COUNTER_COMPARE_A, duty_w_ticks);
 }
 
 /* ============================================================================
@@ -896,8 +897,11 @@ void Inverter_Step(InverterCtrl_t *p)
  *
  * Each ADALINE estimator extracts its harmonic component from the voltage
  * error and generates a compensation signal added to the modulation index.
- * V and W phases use their own weights and their own phase-shifted angle so
- * unbalanced harmonic loads are fully handled.
+ * Matches UPS_Inv_P65x's harmonic_controller() call pattern exactly: all
+ * three phases share the SAME base angle (p->vout_angle, matching ref's
+ * single angleSPLL_radians) for a given harmonic order's trig basis -- only
+ * the per-phase error input differs. The per-phase weights (W_sin/W_cos)
+ * absorb whatever amplitude/phase each phase's own harmonic content has.
  * ========================================================================== */
 void Inverter_AdaptiveStep(InverterCtrl_t *p)
 {
@@ -906,42 +910,37 @@ void Inverter_AdaptiveStep(InverterCtrl_t *p)
     float ev = p->vinv_V.b;
     float ew = p->vinv_V.c;
 
-    /* Phase angles for V and W (U phase = vout_angle)                      */
-    float theta_u = p->vout_angle;
-    float theta_v = p->vout_angle - (2.0f * PI_F / 3.0f);
-    float theta_w = p->vout_angle + (2.0f * PI_F / 3.0f);
-
     float harm_u = 0.0f, harm_v = 0.0f, harm_w = 0.0f;
 
     if(p->harm_enable & HARM_BIT_3)
     {
-        Adaline_Step1(&p->harm_u[0], theta_u, eu, &harm_u);
-        Adaline_Step1(&p->harm_v[0], theta_v, ev, &harm_v);
-        Adaline_Step1(&p->harm_w[0], theta_w, ew, &harm_w);
+        Adaline_Step1(&p->harm_u[0], p->vout_angle, eu, &harm_u);
+        Adaline_Step1(&p->harm_v[0], p->vout_angle, ev, &harm_v);
+        Adaline_Step1(&p->harm_w[0], p->vout_angle, ew, &harm_w);
     }
     if(p->harm_enable & HARM_BIT_5)
     {
-        Adaline_Step1(&p->harm_u[1], theta_u, eu, &harm_u);
-        Adaline_Step1(&p->harm_v[1], theta_v, ev, &harm_v);
-        Adaline_Step1(&p->harm_w[1], theta_w, ew, &harm_w);
+        Adaline_Step1(&p->harm_u[1], p->vout_angle, eu, &harm_u);
+        Adaline_Step1(&p->harm_v[1], p->vout_angle, ev, &harm_v);
+        Adaline_Step1(&p->harm_w[1], p->vout_angle, ew, &harm_w);
     }
     if(p->harm_enable & HARM_BIT_7)
     {
-        Adaline_Step1(&p->harm_u[2], theta_u, eu, &harm_u);
-        Adaline_Step1(&p->harm_v[2], theta_v, ev, &harm_v);
-        Adaline_Step1(&p->harm_w[2], theta_w, ew, &harm_w);
+        Adaline_Step1(&p->harm_u[2], p->vout_angle, eu, &harm_u);
+        Adaline_Step1(&p->harm_v[2], p->vout_angle, ev, &harm_v);
+        Adaline_Step1(&p->harm_w[2], p->vout_angle, ew, &harm_w);
     }
     if(p->harm_enable & HARM_BIT_11)
     {
-        Adaline_Step1(&p->harm_u[4], theta_u, eu, &harm_u);
-        Adaline_Step1(&p->harm_v[4], theta_v, ev, &harm_v);
-        Adaline_Step1(&p->harm_w[4], theta_w, ew, &harm_w);
+        Adaline_Step1(&p->harm_u[4], p->vout_angle, eu, &harm_u);
+        Adaline_Step1(&p->harm_v[4], p->vout_angle, ev, &harm_v);
+        Adaline_Step1(&p->harm_w[4], p->vout_angle, ew, &harm_w);
     }
     if(p->harm_enable & HARM_BIT_13)
     {
-        Adaline_Step1(&p->harm_u[5], theta_u, eu, &harm_u);
-        Adaline_Step1(&p->harm_v[5], theta_v, ev, &harm_v);
-        Adaline_Step1(&p->harm_w[5], theta_w, ew, &harm_w);
+        Adaline_Step1(&p->harm_u[5], p->vout_angle, eu, &harm_u);
+        Adaline_Step1(&p->harm_v[5], p->vout_angle, ev, &harm_v);
+        Adaline_Step1(&p->harm_w[5], p->vout_angle, ew, &harm_w);
     }
 
     /* Add harmonic correction to modulation and clamp                      */
@@ -976,6 +975,11 @@ void Inverter_Enable(InverterCtrl_t *p)
 void Inverter_Disable(InverterCtrl_t *p)
 {
     p->enabled = 0U;
+    /* The output contactor (GPIO34) is CPU2-owned now -- bypass_sequencer.c
+     * (CPU2) opens it itself, reacting to CPU1_STATUS_INV_RUNNING dropping
+     * (its inverter_running check) within one relay tick of p->enabled
+     * going to 0 here. No direct GPIO write possible from this core
+     * anymore (see Phase 2 of the sequencing-restructure plan). */
     PWM_DisableInverter();
     GPIO_writePin(INV_BLOCK, 1U);    /* Assert Inv Block (pin1) */
     p->vu_pi.integrator = 0.0f;
@@ -994,6 +998,117 @@ void Inverter_RequestBypassSync(InverterCtrl_t *p)
 {
     p->bypass_sync_req = 1U;
     p->bypass_synced   = 0U;
+}
+
+/* ============================================================================
+ * Inverter_BypassTrackStep()  –  Called every 1 ms from ISR_CPUTIMER0
+ *
+ * The one piece of the old BypassTransferStep() (main_cpu1.c) that stays on
+ * CPU1: the bypass amplitude-tracking ramp, tightly coupled to Inverter_Step()'s
+ * per-cycle voltage reference (bypass_vtrack_V feeds the modulation directly,
+ * so it can't tolerate an IPC round trip). track_enable is a level, driven
+ * every tick by bypass_sequencer.c (CPU2) via Cpu2ToCpu1Data.track_enable --
+ * CPU2 owns *when* to track (its own transfer/retransfer state machine);
+ * this just keeps running the ramp while asked to, exactly as before.
+ * ========================================================================== */
+void Inverter_BypassTrackStep(InverterCtrl_t *p, uint16_t track_enable)
+{
+    float track_step_V  = 0.5f;
+    float track_limit_V = 0.10f * p->vout_ref_amp_V;
+
+    if(track_enable)
+    {
+        float signed_diff = ((p->vout_peak_u_V - p->vbyp_peak_r_V) +
+                             (p->vout_peak_v_V - p->vbyp_peak_y_V) +
+                             (p->vout_peak_w_V - p->vbyp_peak_b_V)) / 3.0f;
+        if(signed_diff < 0.0f)
+        {
+            p->bypass_vtrack_V += track_step_V;
+        }
+        else
+        {
+            p->bypass_vtrack_V -= track_step_V;
+        }
+        if(p->bypass_vtrack_V > track_limit_V)  { p->bypass_vtrack_V = track_limit_V; }
+        if(p->bypass_vtrack_V < -track_limit_V) { p->bypass_vtrack_V = -track_limit_V; }
+    }
+    else
+    {
+        if(p->bypass_vtrack_V > track_step_V)         { p->bypass_vtrack_V -= track_step_V; }
+        else if(p->bypass_vtrack_V < -track_step_V)   { p->bypass_vtrack_V += track_step_V; }
+        else                                           { p->bypass_vtrack_V = 0.0f; }
+    }
+}
+
+/* ============================================================================
+ * Inverter_RampStep()  –  Called every 1 ms from ISR_CPUTIMER0
+ *
+ * Slow open-loop soft-start ramps that don't need to run at switching
+ * frequency -- moved out of Inverter_Step() (ISR_EPWM1, up to ~16 kHz) to
+ * lighten that ISR. Rates are expressed per millisecond and were rescaled
+ * from their original per-ISR_EPWM1-call values (at the nominal 16 kHz
+ * double-update rate) so the real-world ramp duration is unchanged from
+ * before this move -- only where the ramp runs changed, not how fast it is.
+ * As a side effect this also makes ramp duration independent of the live
+ * Fsw/update-mode rate, which the old per-call placement was not.
+ *
+ *   A8: VFF gain soft ramp-in. Inverter_Enable() resets vff_gain to 0;
+ *       Inverter_ApplyParams() sets vff_target. Prevents a voltage step on
+ *       first enable.
+ *   A9: Reactive power reference ramp. Prevents a step change in Q setpoint
+ *       from causing an output voltage bump. q_ref_V = q_ref_pu ×
+ *       vout_ref_amp_V, applied as the q-axis voltage reference.
+ *   Grid-export power reference ramps (test_mode==3), same pattern as A9 --
+ *       avoids a step change in exported power.
+ * ========================================================================== */
+#define VFF_RAMP_RATE_PER_MS        0.0016f   /* 0.0001 pu/call @ 16 kHz   */
+#define Q_REF_RAMP_RATE_PER_MS      0.00016f  /* 0.00001 pu/call @ 16 kHz  */
+#define PWR_REF_RAMP_RATE_KW_PER_MS  0.016f   /* 0.001 kW/call @ 16 kHz    */
+#define PWR_REF_RAMP_RATE_KVAR_PER_MS 0.016f  /* 0.001 kvar/call @ 16 kHz  */
+void Inverter_RampStep(InverterCtrl_t *p)
+{
+    if(p->vff_gain < p->vff_target)
+    {
+        p->vff_gain += VFF_RAMP_RATE_PER_MS;
+        if(p->vff_gain > p->vff_target) { p->vff_gain = p->vff_target; }
+    }
+    else if(p->vff_gain > p->vff_target)
+    {
+        p->vff_gain -= VFF_RAMP_RATE_PER_MS;
+        if(p->vff_gain < p->vff_target) { p->vff_gain = p->vff_target; }
+    }
+
+    if(p->q_ref_pu < p->q_ref_target_pu)
+    {
+        p->q_ref_pu += Q_REF_RAMP_RATE_PER_MS;
+        if(p->q_ref_pu > p->q_ref_target_pu) { p->q_ref_pu = p->q_ref_target_pu; }
+    }
+    else if(p->q_ref_pu > p->q_ref_target_pu)
+    {
+        p->q_ref_pu -= Q_REF_RAMP_RATE_PER_MS;
+        if(p->q_ref_pu < p->q_ref_target_pu) { p->q_ref_pu = p->q_ref_target_pu; }
+    }
+
+    if(p->active_pwr_ref_kW < p->active_pwr_ref_target_kW)
+    {
+        p->active_pwr_ref_kW += PWR_REF_RAMP_RATE_KW_PER_MS;
+        if(p->active_pwr_ref_kW > p->active_pwr_ref_target_kW) { p->active_pwr_ref_kW = p->active_pwr_ref_target_kW; }
+    }
+    else if(p->active_pwr_ref_kW > p->active_pwr_ref_target_kW)
+    {
+        p->active_pwr_ref_kW -= PWR_REF_RAMP_RATE_KW_PER_MS;
+        if(p->active_pwr_ref_kW < p->active_pwr_ref_target_kW) { p->active_pwr_ref_kW = p->active_pwr_ref_target_kW; }
+    }
+    if(p->reactive_pwr_ref_kvar < p->reactive_pwr_ref_target_kvar)
+    {
+        p->reactive_pwr_ref_kvar += PWR_REF_RAMP_RATE_KVAR_PER_MS;
+        if(p->reactive_pwr_ref_kvar > p->reactive_pwr_ref_target_kvar) { p->reactive_pwr_ref_kvar = p->reactive_pwr_ref_target_kvar; }
+    }
+    else if(p->reactive_pwr_ref_kvar > p->reactive_pwr_ref_target_kvar)
+    {
+        p->reactive_pwr_ref_kvar -= PWR_REF_RAMP_RATE_KVAR_PER_MS;
+        if(p->reactive_pwr_ref_kvar < p->reactive_pwr_ref_target_kvar) { p->reactive_pwr_ref_kvar = p->reactive_pwr_ref_target_kvar; }
+    }
 }
 
 /* ============================================================================

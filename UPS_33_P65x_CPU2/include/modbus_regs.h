@@ -100,6 +100,8 @@
 #define MB_BASE_INV_PID         800U  /* Block  8: 0x0320 – 0x0383  (20 used) */
 #define MB_BASE_OP_MODE         900U  /* Block  9: 0x0384 – 0x03E7  (10 used) */
 #define MB_BASE_INV_EXPERT     1000U  /* Block 10: 0x03E8 – 0x044B  (36 used) */
+#define MB_REG_DACA_SELECT     (MB_BASE_INV_EXPERT + 34U)
+#define MB_REG_DACC_SELECT     (MB_BASE_INV_EXPERT + 35U)
 #define MB_BASE_RECT_NOMINAL   1100U  /* Block 11: 0x044C – 0x04AF  (14 used) */
 #define MB_BASE_RECT_USER      1200U  /* Block 12: 0x04B0 – 0x0513  (38 used) */
 #define MB_BASE_RECT_CAL       1300U  /* Block 13: 0x0514 – 0x0577  (38 used) */
@@ -113,6 +115,39 @@
 #define MB_RTC_BASE            3000U  /* DS1390 binary RTC window             */
 #define MB_RTC_REG_COUNT       8U     /* sec, min, hr, day, date, month, year, command/status */
 #define MB_HOLD_TOTAL_REGS     (MB_RTC_BASE + MB_RTC_REG_COUNT)
+
+/* Diagnostic DAC selectors (holding registers 1034/1035).
+ * Bipolar outputs are centred at midscale; unipolar outputs use 0..fullscale. */
+typedef enum
+{
+    DAC_DIAG_OFF_MIDSCALE       = 0U,
+    DAC_DIAG_VOUT_U_V           = 1U,  /* +/-500 V */
+    DAC_DIAG_VOUT_REF_U_V       = 2U,  /* +/-500 V */
+    DAC_DIAG_VOUT_ERR_U_V       = 3U,  /* +/-100 V */
+    DAC_DIAG_IOUT_U_A           = 4U,  /* +/-200 A */
+    DAC_DIAG_IOUT_REF_U_A       = 5U,  /* +/-200 A */
+    DAC_DIAG_INV_MOD_U          = 6U,  /* +/-1.0 */
+    DAC_DIAG_VIN_R_V            = 7U,  /* +/-500 V */
+    DAC_DIAG_IIN_R_A            = 8U,  /* +/-200 A */
+    DAC_DIAG_RECT_ID_REF_A      = 9U,  /* +/-200 A */
+    DAC_DIAG_RECT_ID_A          = 10U, /* +/-200 A */
+    DAC_DIAG_RECT_MOD_R         = 11U, /* +/-1.0 */
+    DAC_DIAG_VDC_TOTAL_V        = 12U, /* 0..1000 V */
+    DAC_DIAG_VDC_REF_V          = 13U, /* 0..1000 V */
+    DAC_DIAG_VDC_ERR_V          = 14U, /* +/-200 V */
+    DAC_DIAG_VBATT_V            = 15U, /* 0..800 V */
+    DAC_DIAG_IBATT_A            = 16U, /* +/-200 A */
+    DAC_DIAG_IBATT_REF_A        = 17U, /* +/-200 A */
+    DAC_DIAG_BB_DUTY            = 18U, /* 0..1.0 */
+    DAC_DIAG_VDC_IMBALANCE_V    = 19U, /* +/-100 V */
+    DAC_DIAG_DCBAL_DUTY         = 20U, /* 0..1.0 */
+    DAC_DIAG_VBYPASS_R_V        = 21U, /* +/-500 V */
+    DAC_DIAG_SYNC_ERROR_RAD     = 22U, /* +/-pi rad */
+    DAC_DIAG_INV_BRIDGE_I_U_A   = 23U, /* +/-200 A */
+    DAC_DIAG_RECT_BRIDGE_I_R_A  = 24U  /* +/-200 A */
+} DacDiagSelect_t;
+
+#define DAC_DIAG_SELECT_MAX DAC_DIAG_RECT_BRIDGE_I_R_A
 
 /*============================================================================
  * PID LOOP REGISTER STRUCT  (5 × int16_t = 5 Modbus registers per loop)
@@ -366,10 +401,14 @@ typedef struct
  *===========================================================================*/
 typedef struct
 {
-    uint16_t dc_ok_level;            /* DC OK confirm level (V × 10)          */
-    uint16_t dc_ov_level;            /* DC OV trip level (V × 10)             */
+    uint16_t dc_ok_level;            /* DC OK confirm level, TOTAL bus (V × 10) */
+    uint16_t dc_ov_level;            /* DC OV trip level, PER-CAPACITOR (V × 10)
+                                       * -- e.g. 4250 for a 425.0V/cap trip,
+                                       * matching UPS_Inv_P65x's dcovlevel
+                                       * convention directly (no halving). */
     uint16_t dc_ov_delay;            /* DC OV trip delay (ms)                  */
-    uint16_t dc_uv_level;            /* DC UV trip level (V × 10)             */
+    uint16_t dc_uv_level;            /* DC UV trip level, PER-CAPACITOR (V × 10)
+                                       * -- same convention as dc_ov_level above. */
     uint16_t dc_uv_delay;            /* DC UV trip delay (ms)                  */
     uint16_t overload_110_time;      /* Overload 110% time limit (s × 10)     */
     uint16_t overload_125_time;      /* Overload 125% time limit (s × 10)     */
@@ -484,8 +523,8 @@ typedef struct
     uint16_t async_transfer_delay;   /* Async (fast) transfer delay (ms)       */
     uint16_t res5;
     uint16_t res6;
-    uint16_t res7;
-    uint16_t res8;
+    uint16_t dac_a_select;           /* DACA diagnostic selector (0..24)      */
+    uint16_t dac_c_select;           /* DACC diagnostic selector (0..24)      */
 } MbInvExpert_t;
 
 /*============================================================================
@@ -635,7 +674,7 @@ typedef struct
  *===========================================================================*/
 typedef struct
 {
-    uint16_t dc_ov_level;
+    uint16_t dc_ov_level;            /* DC OV trip level, PER-CAPACITOR (V × 10) */
     uint16_t dc_ov_delay;
     uint16_t walk_in_time;
     uint16_t overload_125_time;
@@ -845,7 +884,7 @@ MB_STATIC_ASSERT(sizeof(MbRectExpert_t)  == 33U, rect_expert);
  *   Temp (°C)      : × 10
  *   Other          : direct
  *===========================================================================*/
-#define MB_METER_TOTAL_REGS     82U
+#define MB_METER_TOTAL_REGS     97U
 
 typedef struct
 {
@@ -922,6 +961,27 @@ typedef struct
      * word; new CPU1 fault bits (CPU1_FAULT2_*) go in fault_flags_ext ---*/
     uint16_t cpu1_fault_lo2;      /* [80] CPU1 extended fault bits 15:0        */
     uint16_t cpu1_fault_hi2;      /* [81] CPU1 extended fault bits 31:16       */
+
+    /*--- Line-to-line voltage (82-87) -- NEW, matches ref's .vllRms, only
+     * mains/output (sine_bypass/sine_inv/sine_rec don't populate it) ---*/
+    uint16_t vin_ry_vll_rms;      /* [82] Mains R-Y line voltage (V x 10)      */
+    uint16_t vin_yb_vll_rms;      /* [83] Mains Y-B line voltage (V x 10)      */
+    uint16_t vin_br_vll_rms;      /* [84] Mains B-R line voltage (V x 10)      */
+    uint16_t vout_uv_vll_rms;     /* [85] Output U-V line voltage (V x 10)     */
+    uint16_t vout_vw_vll_rms;     /* [86] Output V-W line voltage (V x 10)     */
+    uint16_t vout_wu_vll_rms;     /* [87] Output W-U line voltage (V x 10)     */
+
+    /*--- Per-phase power/power factor (88-96) -- NEW, matches ref's
+     * ACTUAL_VALS.Input_KW_*ph/Input_PF_*ph/Output_PF_*ph ---------------*/
+    uint16_t pin_r_kW;            /* [88] Input active power R (kW x 100)      */
+    uint16_t pin_y_kW;            /* [89] Input active power Y (kW x 100)      */
+    uint16_t pin_b_kW;            /* [90] Input active power B (kW x 100)      */
+    uint16_t pin_r_pf;            /* [91] Input power factor R (x 1000)        */
+    uint16_t pin_y_pf;            /* [92] Input power factor Y (x 1000)        */
+    uint16_t pin_b_pf;            /* [93] Input power factor B (x 1000)        */
+    uint16_t pout_u_pf;           /* [94] Output power factor U (x 1000)       */
+    uint16_t pout_v_pf;           /* [95] Output power factor V (x 1000)       */
+    uint16_t pout_w_pf;           /* [96] Output power factor W (x 1000)       */
 } MbMeterRegs_t;
 
 #ifdef __TMS320C28XX__

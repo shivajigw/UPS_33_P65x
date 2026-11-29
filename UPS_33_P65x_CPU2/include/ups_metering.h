@@ -8,6 +8,16 @@
 
 #include <stdint.h>
 #include "rtc_ds1390.h"
+#include "power_meas_sine_analyzer.h"  /* POWER_MEAS_SINE_ANALYZER -- matches
+                                        * UPS_Rect_P65x/UPS_Inv_P65x's modified
+                                        * copy (zero-crossing-synchronized RMS,
+                                        * adds line-to-line voltage) */
+
+/* RMS-to-peak conversion for a sinusoid (sqrt(2)) -- shared between
+ * main_cpu2.c (relaying Modbus RMS-volts thresholds to CPU1 in peak volts)
+ * and protection_logic.c (comparing against instantaneous/peak quantities
+ * directly, e.g. the fast mains-fail Clarke-magnitude check). */
+#define RMS_TO_PEAK_F32    1.41421356f
 
 /*============================================================================
  * METERING DATA
@@ -15,6 +25,19 @@
  *===========================================================================*/
 typedef struct
 {
+    /* --- Per-channel sine analyzers (TI POWER_MEAS_SINE_ANALYZER, matching
+     * UPS_Rect_P65x/UPS_Inv_P65x's modified copy exactly) -- zero-crossing-
+     * synchronized RMS/power/frequency per channel: correct at any grid
+     * frequency within range, not just exactly 50 Hz (unlike the old fixed-
+     * 200-sample-window approach this replaces). sa_vin/sa_vout additionally
+     * populate .vll (line-to-line); sa_vbypass/sa_vinv/sa_rect don't, same
+     * as ref. sa_rect reuses sa_vin's voltage (ref's sine_rec_* pattern). */
+    POWER_MEAS_SINE_ANALYZER sa_vin[3];     /* R/Y/B: v=vin,     i=iin          */
+    POWER_MEAS_SINE_ANALYZER sa_vout[3];    /* U/V/W: v=vout,    i=iout         */
+    POWER_MEAS_SINE_ANALYZER sa_vbypass[3]; /* R/Y/B: v=vbypass, i=ibypass      */
+    POWER_MEAS_SINE_ANALYZER sa_vinv[3];    /* U/V/W: v=vinv,    i=ibridge_inv  */
+    POWER_MEAS_SINE_ANALYZER sa_rect[3];    /* R/Y/B: v=vin,     i=ibridge_rect */
+
     /* --- Output voltages (RMS, V) ---------------------------------------- */
     float   vout_u_rms_V;       /* Output phase U RMS voltage (V)            */
     float   vout_v_rms_V;       /* Output phase V RMS voltage (V)            */
@@ -71,6 +94,16 @@ typedef struct
     float   batt_soc_pct;       /* Estimated battery SOC (%)                 */
     float   batt_power_kW;      /* Battery power (kW, + charging)            */
 
+    /* --- Line-to-line voltage (RMS, V) -- NEW, matches ref's .vllRms.
+     * Only mains/output get this, same as ref (sine_mains and sine_output
+     * populate .vll; sine_bypass, sine_inv, sine_rec don't). ------------ */
+    float   vin_ry_vll_rms_V;   /* Mains R-Y line voltage (V)                */
+    float   vin_yb_vll_rms_V;   /* Mains Y-B line voltage (V)                */
+    float   vin_br_vll_rms_V;   /* Mains B-R line voltage (V)                */
+    float   vout_uv_vll_rms_V;  /* Output U-V line voltage (V)               */
+    float   vout_vw_vll_rms_V;  /* Output V-W line voltage (V)               */
+    float   vout_wu_vll_rms_V;  /* Output W-U line voltage (V)               */
+
     /* --- Power (per phase and total) ------------------------------------- */
     float   pout_u_kW;          /* Output active power U (kW)                */
     float   pout_v_kW;
@@ -81,8 +114,19 @@ typedef struct
     float   pout_pf;            /* Output power factor                       */
     float   pout_load_pct;      /* Output load as % of rated kVA             */
 
+    /* Per-phase power factor -- NEW, matches ref's ACTUAL_VALS.Output_PF_*ph
+     * (sm_inv.c) / Input_PF_*ph (sm_rec.c). Available "for free" from the
+     * sine analyzers' own .powerFactor (updated every 100 cycles, same as
+     * ref). */
+    float   pout_u_pf, pout_v_pf, pout_w_pf;
+
     float   pin_total_kW;       /* Total input active power (kW)             */
     float   efficiency_pct;     /* UPS efficiency (%)                        */
+
+    /* Per-phase input power/PF -- NEW, matches ref's ACTUAL_VALS.Input_KW_*ph/
+     * Input_PF_*ph (sm_rec.c). */
+    float   pin_r_kW, pin_y_kW, pin_b_kW;
+    float   pin_r_pf, pin_y_pf, pin_b_pf;
 
     /* --- Frequency ------------------------------------------------------- */
     float   grid_freq_hz;       /* Measured grid frequency (Hz)              */
@@ -93,56 +137,6 @@ typedef struct
     float   temp_c[16];         /* All 16 MUX channels in °C (TempMuxCh_t)  */
     float   temp_max_c;         /* Maximum temperature across all channels   */
     uint16_t temp_max_ch;       /* Channel with maximum temperature          */
-
-    /* --- Accumulator state (for RMS running sum) ------------------------- */
-    float   acc_vout_u;         /* Running sum of vout_u² for RMS            */
-    float   acc_vout_v;
-    float   acc_vout_w;
-    float   acc_iout_u;
-    float   acc_iout_v;
-    float   acc_iout_w;
-    float   acc_vin_r;
-    float   acc_vin_y;
-    float   acc_vin_b;
-    float   acc_vbypass_r;
-    float   acc_vbypass_y;
-    float   acc_vbypass_b;
-    float   acc_vinv_u;
-    float   acc_vinv_v;
-    float   acc_vinv_w;
-    float   acc_iin_r;
-    float   acc_iin_y;
-    float   acc_iin_b;
-    float   acc_ibypass_r;
-    float   acc_ibypass_y;
-    float   acc_ibypass_b;
-    float   acc_ibridge_inv_u;
-    float   acc_ibridge_inv_v;
-    float   acc_ibridge_inv_w;
-    float   acc_ibridge_rect_r;
-    float   acc_ibridge_rect_y;
-    float   acc_ibridge_rect_b;
-    float   acc_pout_u;         /* Running sum of v×i for active power       */
-    float   acc_pout_v;
-    float   acc_pout_w;
-    float   acc_pin_r;          /* Running sum of input v×i for active power */
-    float   acc_pin_y;
-    float   acc_pin_b;
-    uint16_t acc_count;         /* Samples accumulated in current cycle      */
-    uint16_t acc_cycle_samples; /* Target samples per cycle (e.g. 20 @ 1kHz)*/
-    uint16_t rms_step;          /* 0=idle, 1–6: deferred sqrtf phase        */
-    uint16_t _pad;
-
-    /* --- Mean-square snapshots for deferred sqrtf (set at cycle end) ------ */
-    float    ms_vout_u,    ms_vout_v,    ms_vout_w;
-    float    ms_iout_u,    ms_iout_v,    ms_iout_w;
-    float    ms_vin_r,     ms_vin_y,     ms_vin_b;
-    float    ms_vbypass_r, ms_vbypass_y, ms_vbypass_b;
-    float    ms_vinv_u,    ms_vinv_v,    ms_vinv_w;
-    float    ms_iin_r,     ms_iin_y,     ms_iin_b;
-    float    ms_ibypass_r, ms_ibypass_y, ms_ibypass_b;
-    float    ms_ibridge_inv_u,  ms_ibridge_inv_v,  ms_ibridge_inv_w;
-    float    ms_ibridge_rect_r, ms_ibridge_rect_y, ms_ibridge_rect_b;
 } MeteringData_t;
 
 /*============================================================================
@@ -168,6 +162,100 @@ typedef enum
 
 /* Sequencer state names (for Modbus input register and HMI display) */
 extern const char * const SEQ_STATE_NAMES[SEQ_NUM_STATES];
+
+/*============================================================================
+ * RECTIFIER PRECHARGE/CONTACTOR SEQUENCER STATE
+ * Ported from CPU1's rect_sequencer.c -- see UPS_33_P65x_CPU2/source/
+ * rect_sequencer.c. Contactor GPIOs (85/86) are CPU2-owned (transferred via
+ * GPIO_setControllerCore(), gpio_setup_cpu2.c); Rectifier_Enable/Disable()
+ * and Rectifier_DetectGridNominal() stay CPU1-side control-loop functions,
+ * triggered from here via one-shot IPC commands (cmd_rect_pwm_enable/
+ * cmd_rect_pwm_disable/cmd_detect_grid_nominal, Cpu2ToCpu1_t).
+ *===========================================================================*/
+typedef enum
+{
+    RECT_SEQ_IDLE        = 0,   /* Waiting for enable request                   */
+    RECT_SEQ_WAIT_GRID   = 1,   /* Waiting for SPLL to lock (1 s qualify)       */
+    RECT_SEQ_PRECHARGE   = 2,   /* SS contactor closed, DC charging             */
+    RECT_SEQ_CLOSE_MAIN  = 3,   /* SS open + main contactor close + settle      */
+    RECT_SEQ_PWM_DELAY   = 4,   /* PWM release delay (2 s)                      */
+    RECT_SEQ_RUNNING     = 5,   /* Normal operation                             */
+    RECT_SEQ_TRIP         = 6   /* Fault – contactors open, PWM inhibited       */
+} RectSeqState_t;
+
+typedef struct
+{
+    RectSeqState_t  state;
+    uint32_t        timer_ms;
+    uint32_t        grid_ok_ms;
+    uint16_t        enable_req;
+    uint16_t        ss_con_cmd;      /* 1 = open (telemetry only)              */
+    uint16_t        main_con_cmd;    /* 1 = open (telemetry only)              */
+    uint16_t        prechg_ok;
+    uint16_t        auto_retry;
+    /* Dedicated sticky latch for precharge timeout specifically -- direct
+     * equivalent of UPS_Rect_P65x's FW1.Precharge_Fail. Set only by the
+     * precharge timeout in RectSeq_Step(); cleared only by an explicit
+     * fault-reset (Seq_Step()'s SEQ_FAULT reset branch, sequencer.c) --
+     * never on its own, regardless of enable_req or whether the
+     * underlying cpu1/cpu2 fault flags (which a pure precharge timeout
+     * never sets) happen to be clear. */
+    uint16_t        precharge_fail_latched;
+} RectSeqCtrl_t;
+
+/*============================================================================
+ * STATIC BYPASS TRANSFER/RETRANSFER SEQUENCER STATE
+ * Ported from CPU1's BypassTransferStep() -- see UPS_33_P65x_CPU2/source/
+ * bypass_sequencer.c. Output contactor (GPIO34) and bypass STSW (GPIO17/48)
+ * are CPU2-owned (gpio_setup_cpu2.c); the per-ISR-tick voltage-tracking ramp
+ * (bypass_vtrack_V) stays CPU1-side (Inverter_BypassTrackStep(),
+ * inverter_ctrl.c), gated by the track_enable level this sequencer drives
+ * over IPC (Cpu2ToCpu1_t.track_enable).
+ *===========================================================================*/
+typedef enum
+{
+    STSW_STATE_OPEN      = 0,
+    STSW_STATE_CLOSING   = 1,
+    STSW_STATE_CLOSED    = 2,
+    STSW_STATE_OPENING   = 3,
+    STSW_STATE_FAULT     = 4
+} StswState_t;
+
+typedef enum
+{
+    BYPASS_STATE_IDLE                = 0,
+    BYPASS_STATE_TRANSFER_TRACK      = 1,
+    BYPASS_STATE_TRANSFER_WAIT_BUS   = 2,  /* Wait wired-AND bus before opening output */
+    BYPASS_STATE_HELD                = 3,
+    BYPASS_STATE_RETRANSFER_TRACK    = 4,
+    BYPASS_STATE_RETRANSFER_WAIT_BUS = 5,  /* Wait wired-AND bus before opening bypass */
+    BYPASS_STATE_RETRANSFER_OVERLAP  = 6
+} BypassState_t;
+
+typedef enum
+{
+    BYPASS_HOLD_NONE      = 0,
+    BYPASS_HOLD_OVERLOAD  = 1,
+    BYPASS_HOLD_FORCE     = 2
+} BypassHoldReason_t;
+
+typedef struct
+{
+    StswState_t         state;
+    float               sync_error_V;   /* Voltage error at transfer instant (V) */
+    uint16_t            transfer_ok;    /* 1 = last transfer was within window   */
+    uint16_t            gpio_cmd;       /* GPIO48 command state                   */
+    uint16_t            output_cmd;     /* GPIO34 inverter output contactor cmd   */
+    uint16_t            bypass_cmd;     /* GPIO17 bypass STSW command             */
+    BypassState_t       bypass_state;
+    BypassHoldReason_t  hold_reason;
+    uint16_t            bypass_held;
+    uint16_t            track_enable;
+    uint16_t            transfer_count_ms;
+    uint16_t            retransfer_count_ms;
+    uint16_t            overlap_ms;
+    uint16_t            wait_bus_count_ms;
+} StaticSwitchCtrl_t;
 
 /*============================================================================
  * FAULT LOG ENTRY

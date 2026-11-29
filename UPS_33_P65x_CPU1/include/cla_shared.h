@@ -157,7 +157,6 @@ typedef struct
     /* Reference values for CLA monitoring                                    */
     float    vdc_ref_V;             /* Current DC bus reference (V)           */
     float    sw_freq_hz;            /* Current switching frequency (Hz)       */
-    float    dc_ov_fast_thresh_V;   /* Fast DC OV threshold (default 900 V)   */
 
     /* Heartbeat counters – CPU1 increments cpu1_hb, CPU2 IPC increments cpu2_hb */
     uint16_t cpu1_heartbeat_count;  /* CPU1 increments every 1 ms task        */
@@ -178,7 +177,6 @@ typedef struct
 {
     /* Fast DC OV (set by CLA Task1, cleared by CPU after action)             */
     uint16_t dc_ov_fast_flag;       /* Non-zero = fast DC OV detected         */
-    uint16_t dc_ov_fast_count;      /* Consecutive over-threshold count       */
 
     /* Watchdog status                                                         */
     uint16_t cpu1_ok;               /* 1 = CPU1 heartbeat OK                  */

@@ -17,16 +17,24 @@
  *   6  Rectifier R Phase Temp   14  Battery Room Temp
  *   7  Inverter R Phase Temp    15  Ambient Temp
  *
- * TempMux_ScanStep() is called every 1 ms from ISR_CPUTIMER0.
- * It steps the MUX by one channel every TMUX_SETTLE_MS ticks (2 ms),
- * completing a full 16-channel scan in 32 ms.
+ * TempMux_ScanStep() is called every ISR_EPWM1 tick (2×Fsw, ~16 kHz) --
+ * matches UPS_Inv_P65x's readTempratureSignals() (runISR2(), same mux GPIOs
+ * 92/82/88/94), not a 1 ms housekeeping tick. Pipelined, no explicit settle
+ * wait: each call reads the ADC result triggered *last* call (for the
+ * channel the MUX was already sitting on), then advances to the next
+ * channel and triggers its conversion -- the ~62.5 µs gap until the next
+ * call is the settle time, same as the proven single-CPU reference design
+ * on this exact mux circuit. Full 16-channel scan completes in ~1 ms, not
+ * the previous 32 ms (1 ms/channel settle-tick state machine, no longer
+ * used).
  *
  * NTC conversion
  * ──────────────
  * NTC 5 kΩ @ 25 °C, B = 3470 K; 3.0 V supply, 1 kΩ pull-up.
  * Lookup table + linear interpolation (14 points, −10 °C to 120 °C).
- * IIR low-pass filter applied after conversion: α = 0.95 (τ ≈ 300 ms at 2-ms
- * effective sample rate per channel).
+ * IIR low-pass filter applied after conversion: α = 0.95 (τ ≈ 16 channels ×
+ * ~62.5 µs × α/(1−α) ≈ 1 ms × 19 ≈ 19 ms per channel -- was ~600 ms before
+ * the scan rate moved to ISR_EPWM1).
  *
  * Fan control algorithm (matches UPS_Inv_P65x logic)
  * ────────────────────────────────────────────────────
@@ -138,67 +146,55 @@ void FanCtrl_Init(FanCtrl_t *p)
     p->duty_cmpa     = (uint16_t)FAN_PWM_DUTY_MIN_CNT;
     p->at_full_speed = 0U;
 
-    /* MUX scanner: start at channel 0, waiting for first settling period      */
-    p->mux_channel    = 0U;
-    p->mux_settle_tick = 0U;
+    /* MUX scanner: start at channel 0 and trigger its first conversion now,
+     * so the pipelined TempMux_ScanStep() (which always reads back a
+     * conversion already in flight for p->mux_channel) has something valid
+     * to read on its very first call. */
+    p->mux_channel = 0U;
 
     /* Set MUX to channel 0 and apply initial duty to EPWM18 */
     GPIO_writePin(92U,  0U);   /* S0 = 0 */
     GPIO_writePin(82U,  0U);   /* S1 = 0 */
     GPIO_writePin(88U,  0U);   /* S2 = 0 */
     GPIO_writePin(94U,  0U);   /* S3 = 0 */
+    ADC_forceSOC(ADCB_BASE, ADC_SOC_NUMBER11);
     PWM_SetFanDuty(p->duty_cur_pct);
 }
 
 /*============================================================================
  * TempMux_ScanStep()
- * Call every 1 ms from ISR_CPUTIMER0.
+ * Call every ISR_EPWM1 tick (2×Fsw, ~16 kHz) -- matches UPS_Inv_P65x's
+ * readTempratureSignals() (runISR2()) on this exact mux circuit.
  *
- * State machine (TMUX_SETTLE_MS = 2):
- *   settle_tick == 0     → set MUX select bits for current channel, start timer
- *   settle_tick == 1     → wait (analog signal settling)
- *   settle_tick == SETTLE → trigger ADCB SOC11, read result, update temp filter,
- *                           advance to next channel, reset timer
+ * Pipelined, no explicit settle-wait state:
+ *   1. Read back the ADCB SOC11 result for p->mux_channel -- its conversion
+ *      was triggered last call, so it has had one full ISR period
+ *      (~62.5 µs) to settle and complete, same as the reference design.
+ *   2. Advance to the next channel, set the new MUX select lines, and
+ *      trigger ITS conversion (to be read back next call).
  *===========================================================================*/
 void TempMux_ScanStep(FanCtrl_t *p)
 {
-    p->mux_settle_tick++;
+    /* --- Read back the channel selected (and triggered) last call -------- */
+    uint16_t raw = ADC_readResult(ADCBRESULT_BASE, ADC_SOC_NUMBER11);
 
-    if(p->mux_settle_tick == 1U)
+    /* Convert to °C and apply IIR low-pass filter (α = 0.95) --
+     * τ ≈ 16 channels × ~62.5 µs × α/(1−α) ≈ 1 ms × 19 ≈ 19 ms per channel. */
+    float new_temp = NTC_RawToTempC(raw);
+    p->temp_C[p->mux_channel] =
+        0.95f * p->temp_C[p->mux_channel] + 0.05f * new_temp;
+
+    /* --- Advance to the next channel, select it, trigger its conversion -- */
+    p->mux_channel = (p->mux_channel + 1U) % (uint16_t)TMUX_NUM_CHANNELS;
     {
-        /* --- State: set MUX select lines for current channel ----------------- */
         uint16_t ch = p->mux_channel;
         GPIO_writePin(92U,  (ch >> 0U) & 1U);   /* S0 */
         GPIO_writePin(82U,  (ch >> 1U) & 1U);   /* S1 */
         GPIO_writePin(88U,  (ch >> 2U) & 1U);   /* S2 */
         GPIO_writePin(94U,  (ch >> 3U) & 1U);   /* S3 */
     }
-    else if(p->mux_settle_tick >= (uint16_t)TMUX_SETTLE_MS)
-    {
-        /* --- State: settling complete – sample ADCB SOC11 ------------------- */
-        /* Software-force SOC11 on ADCB (configured in adc_setup.c with SW trig)*/
-        ADC_forceSOC(ADCB_BASE, ADC_SOC_NUMBER11);
-
-        /* Poll the raw SOC11 busy flag instead of ADCINT2 status.
-         * The earlier dual-core/runtime changes exposed a trap on the
-         * ADC_getInterruptStatus(ADCB_BASE, ADC_INT_NUMBER2) path here, while
-         * the conversion itself still starts correctly. Waiting for SOC11 to
-         * clear gives the same "conversion complete" point without relying on
-         * the ADC interrupt-flag read path inside this 1 ms ISR. */
-        while((HWREGH(ADCB_BASE + ADC_O_SOCFLG1) & ADC_SOCFLG1_SOC11) != 0U) {}
-        uint16_t raw = ADC_readResult(ADCBRESULT_BASE, ADC_SOC_NUMBER11);
-
-        /* Convert to °C and apply IIR low-pass filter (α = 0.95)
-         * τ = TMUX_SETTLE_MS × 16 channels × α/(1−α) ≈ 32 ms × 19 ≈ 600 ms  */
-        float new_temp = NTC_RawToTempC(raw);
-        p->temp_C[p->mux_channel] =
-            0.95f * p->temp_C[p->mux_channel] + 0.05f * new_temp;
-
-        /* Advance to next channel */
-        p->mux_channel = (p->mux_channel + 1U) % (uint16_t)TMUX_NUM_CHANNELS;
-        p->mux_settle_tick = 0U;
-    }
-    /* else: waiting for settling time to elapse — nothing to do */
+    /* Software-force SOC11 on ADCB (configured in adc_setup.c with SW trig) */
+    ADC_forceSOC(ADCB_BASE, ADC_SOC_NUMBER11);
 }
 
 /*============================================================================

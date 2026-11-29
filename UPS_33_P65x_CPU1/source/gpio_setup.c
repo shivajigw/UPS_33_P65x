@@ -120,7 +120,7 @@ void GPIO_Setup(void)
     GPIO_setPinConfig(GPIO_37_MCANA_TX);
 
     /* =========================================================================
-     * SCI PINS  – SCIB (Modbus/HMI RS-232/RS-485): GPIO14/11
+     * SCI PINS  – SCIB (HMI RS-232/RS-485): GPIO14/11
      * ======================================================================= */
     GPIO_setPinConfig(GPIO_14_SCIB_TX);     /* pin 6  – RS232/RS485 TX        */
     GPIO_setPinConfig(GPIO_11_SCIB_RX);     /* pin 2  – RS232/RS485 RX        */
@@ -132,14 +132,14 @@ void GPIO_Setup(void)
     GPIO_setDirectionMode(51U, GPIO_DIR_MODE_OUT);
     GPIO_writePin(51U, 0U);   /* Default: receive mode                        */
 
-    /* SCIA: alternate RS485 HMI – GPIO12(TX pin4) / GPIOP13(RX pin5)        */
+    /* SCIA: Modbus RS485 – GPIO12(TX pin4) / GPIOP13(RX pin5)              */
     GPIO_setPinConfig(GPIO_12_SCIA_TX);
     /* GPIOP13 = GPIO13 on F28P65x – verify mux value in device header        */
     GPIO_setPinConfig(GPIO_13_SCIA_RX);    /* pin 5 */
     GPIO_setQualificationMode(12U, GPIO_QUAL_ASYNC);
     GPIO_setQualificationMode(13U, GPIO_QUAL_ASYNC);
 
-    /* GPIO53 (pin97): SCIA 485 Direction – output */
+    /* GPIO53 (pin97): SCIA Modbus 485 Direction – output */
     GPIO_setPinConfig(GPIO_53_GPIO53);
     GPIO_setDirectionMode(53U, GPIO_DIR_MODE_OUT);
     GPIO_writePin(53U, 0U);
@@ -383,7 +383,7 @@ void GPIO_Setup_CPU2(void)
      * CPU1 has already set the mux/direction; CPU2 just takes master control.
      * ======================================================================= */
 
-    /* SCIB: GPIO14(TX pin6), GPIO11(RX pin2), GPIO51(485 DIR pin95) */
+    /* SCIB HMI: GPIO14(TX pin6), GPIO11(RX pin2), GPIO51(485 DIR pin95) */
     GPIO_setControllerCore(14U,  GPIO_CORE_CPU2);
     GPIO_setControllerCore(11U,  GPIO_CORE_CPU2);
     GPIO_setControllerCore(51U,  GPIO_CORE_CPU2);
@@ -394,7 +394,7 @@ void GPIO_Setup_CPU2(void)
 #endif
     g_cpu1_cpu2_gpio_setup_seen = 1U;
 
-    /* SCIA: GPIO12(TX pin4), GPIO13(RX pin5), GPIO53(485 DIR pin97) */
+    /* SCIA Modbus: GPIO12(TX pin4), GPIO13(RX pin5), GPIO53(485 DIR pin97) */
     GPIO_setControllerCore(12U,  GPIO_CORE_CPU2);
     GPIO_setControllerCore(13U,  GPIO_CORE_CPU2);
     GPIO_setControllerCore(53U,  GPIO_CORE_CPU2);
@@ -420,7 +420,7 @@ void GPIO_Setup_CPU2(void)
     GPIO_setControllerCore(36U,  GPIO_CORE_CPU2);
     GPIO_setControllerCore(37U,  GPIO_CORE_CPU2);
 
-    /* GPIO72: CPU2 benchmark output for ISR_IPC_CPU1 pulse */
+    /* GPIO72: CPU2 1 ms main ISR (ISR_CPU2_TIMER0) timing output */
     GPIO_setPinConfig(GPIO_72_GPIO72);
     GPIO_setPadConfig(72U, GPIO_PIN_TYPE_STD);
     GPIO_setDirectionMode(72U, GPIO_DIR_MODE_OUT);

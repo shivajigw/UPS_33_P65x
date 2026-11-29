@@ -318,6 +318,7 @@ typedef enum { CLA_TRIGGER_ADCA1=1 } CLA_Trigger;
 #define INT_SCIA_RX            0x009AU
 #define INT_TIMER0             0x0012U
 #define INT_TIMER1             0x000D0000U
+#define INT_TIMER2             0x000E0000U
 #define INT_EPWM1              0x0031U
 
 /* SysCtl */

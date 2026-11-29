@@ -58,7 +58,7 @@ void FaultDiag_Init(WaveCapture_t *wc, ParamLog_t *pl)
 
 /* ============================================================================
  * FaultDiag_WaveSample()
- * Called from ISR_IPC_CPU1 on every CPU1 telemetry update (1 ms).
+ * Called from ISR_IPC_CPU1 on every CPU1 telemetry update (nominally 10 kHz).
  * Maintains a rolling pre-fault circular buffer.
  * After fault trigger, captures post-fault samples.
  * ========================================================================== */
