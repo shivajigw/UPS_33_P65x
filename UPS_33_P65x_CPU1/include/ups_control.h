@@ -252,6 +252,7 @@ typedef struct
      * the real bus to charge, matching the reference's own intent of
      * skipping input qualification, not physics. */
     uint16_t test_mode;
+    uint16_t open_loop;          /* 1 = clean nominal-frequency bench PWM     */
 
     /* --- State flags ------------------------------------------------------ */
     uint16_t enabled;           /* Controller enabled (PWM running)           */
@@ -388,9 +389,12 @@ typedef struct
     /* --- Legacy gain trims / bypass tracking ---------------------------- */
     float      vff_gain;        /* UPS_Inv feed-forward trim                  */
     float      harm_gain;       /* Harmonic compensation trim                 */
+    float      iff_gain;        /* Output-current feed-forward (GIFF)         */
+    float      iz_gain;         /* Zero-sequence current gain (GIZ)           */
     float      invc_gain;       /* Bridge-current damping / injector gain     */
     float      share_delta_gain;/* Parallel-module current sharing trim       */
     float      line_drop_gain;  /* Output voltage drop compensation gain      */
+    Vec3ph_t   vc_prev;         /* Reference gPL=2 predictive modulator state */
     float      bypass_vtrack_V; /* Amplitude trim during bypass tracking      */
     float      retransfer_v_diff_V; /* RMS/peak match window for transfer     */
     float      sync_phase_rad;  /* Desired phase offset to bypass             */
@@ -434,6 +438,7 @@ typedef struct
     float     mod_u;            /* Modulation index U (−1..+1)                */
     float     mod_v;
     float     mod_w;
+    float     open_loop_mod_amp;/* Ramped TEST_MODE-2 modulation amplitude   */
 
     /* --- A4: Bypass phase reversal detection -------------------------------- */
     /* Angular progression of bypass positive-sequence vector tracked each 2×Fsw.
@@ -746,6 +751,8 @@ uint32_t PWM_GetIsrRateHz(void);        /* Live ISR_EPWM1 call rate (Hz)     */
 void PWM_ForceOST(void);           /* Force all PWM outputs to safe state    */
 void PWM_ClearOST(void);           /* Clear one-shot trip                     */
 void PWM_EnableInverter(void);
+void PWM_BenchForcePulses(void);
+void PWM_BenchCaptureStatus(void);
 void PWM_DisableInverter(void);
 void PWM_EnableRectifier(void);
 void PWM_DisableRectifier(void);
@@ -828,16 +835,17 @@ void DcBalancer_Disable(DcBalancerCtrl_t *p);
 
 /* --- protection_cpu1.c --------------------------------------------------- */
 void Prot_Init(void);
-void Prot_CheckDsat(void);         /* Poll DSAT GPIO inputs in ISR_CPUTIMER0  */
+void Prot_CheckDsat(void);         /* Poll DSAT GPIOs; trip affected stage    */
 void Prot_CheckOcSoft(void);       /* Software OC confirm in ISR_EPWM1        */
+void Prot_CheckCbcExcessive(void); /* Route excessive CBC to owning stage     */
 void Prot_CheckDcOvFast(void);     /* Fast DC OV in ISR_EPWM1 (was CLA)      */
 void Prot_CheckDcOvSlow(void);     /* Slow DC OV in ISR_EPWM1                */
 void Prot_CheckInverterDcUv(void); /* Inverter-only DC UV, self-recovering, ISR_EPWM1 */
 void Prot_TripAll(uint32_t fault, uint32_t fault_ext); /* Force all PWMs off, latch fault flags (fault_ext: see CPU1_FAULT2_*) */
-void Prot_Reset(void);             /* Clear latched faults (guarded by seq)   */
-/* Prot_CheckSlowInputs: call every 1 ms. Debounces EPO (GPIO91), wound OT
- * (GPIO76), fan fail 1 (GPIO40), fan fail 2 (GPIO224). Calls Prot_TripAll
- * on confirmed assertion. */
+void Prot_Reset(void);             /* Clear global or stage-local latches     */
+/* Prot_CheckSlowInputs: call every 1 ms. Debounces EPO (GPIO91), rectifier /
+ * inverter / BB winding OT (GPIO76/77/99), and fan fail inputs. Winding OT
+ * trips only its own power stage; EPO and fan faults retain global policy. */
 void Prot_CheckSlowInputs(void);
 /* Apply updated protection thresholds from CPU2 (call on IPC_FLAG_CPU2_PARAM_UPDATE) */
 void Prot_UpdateAdvParams(const volatile Cpu2ToCpu1_t *par);

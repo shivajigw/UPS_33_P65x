@@ -966,9 +966,11 @@ void ADC_UpdateShadowFromResults(void)
     uint16_t mux_sample_select = s_adc_mux_sample_select;
     s_adc_mux_last_sample_select = mux_sample_select;
 
-    g_adc_shadow.delta_i_u_A      = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER6),  ADC_SCALE_DELTA_I_A,      inv->delta_i_u_off);
-    g_adc_shadow.delta_i_v_A      = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER6),  ADC_SCALE_DELTA_I_A,      inv->delta_i_v_off);
-    g_adc_shadow.delta_i_w_A      = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER6),  ADC_SCALE_DELTA_I_A,      inv->delta_i_w_off);
+    /* Match the reference sensor polarities.  The inverter bridge-current
+     * CTs below are the sole hardware-specific polarity exception. */
+    g_adc_shadow.delta_i_u_A      = -BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER6), ADC_SCALE_DELTA_I_A,       inv->delta_i_u_off);
+    g_adc_shadow.delta_i_v_A      = -BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER6), ADC_SCALE_DELTA_I_A,       inv->delta_i_v_off);
+    g_adc_shadow.delta_i_w_A      = -BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER6), ADC_SCALE_DELTA_I_A,       inv->delta_i_w_off);
     {
         uint16_t raw_v_u = ADC_RawC(ADC_SOC_NUMBER4);
         uint16_t raw_v_v = ADC_RawB(ADC_SOC_NUMBER0);
@@ -981,20 +983,20 @@ void ADC_UpdateShadowFromResults(void)
         uint16_t raw_c2 = ADC_RawC(ADC_SOC_NUMBER2);
 
         g_adc_shadow.iout_u_A =
-            BipolarFromRaw(raw_a2, ADC_SCALE_OUTPUT_I_A, inv->out_i_u_off);
+            -BipolarFromRaw(raw_a2, ADC_SCALE_OUTPUT_I_A, inv->out_i_u_off);
         g_adc_shadow.iout_v_A =
-            BipolarFromRaw(raw_b2, ADC_SCALE_OUTPUT_I_A, inv->out_i_v_off);
+            -BipolarFromRaw(raw_b2, ADC_SCALE_OUTPUT_I_A, inv->out_i_v_off);
         g_adc_shadow.iout_w_A =
-            BipolarFromRaw(raw_c2, ADC_SCALE_OUTPUT_I_A, inv->out_i_w_off);
+            -BipolarFromRaw(raw_c2, ADC_SCALE_OUTPUT_I_A, inv->out_i_w_off);
 
         if(mux_sample_select == ADC_VBYP_VOUT_MUX_OUTPUT)
         {
             g_adc_shadow.vout_u_V =
-                BipolarFromRaw(raw_v_u, ADC_SCALE_OUTPUT_V_V, inv->out_v_u_off);
+                -BipolarFromRaw(raw_v_u, ADC_SCALE_OUTPUT_V_V, inv->out_v_u_off);
             g_adc_shadow.vout_v_V =
-                BipolarFromRaw(raw_v_v, ADC_SCALE_OUTPUT_V_V, inv->out_v_v_off);
+                -BipolarFromRaw(raw_v_v, ADC_SCALE_OUTPUT_V_V, inv->out_v_v_off);
             g_adc_shadow.vout_w_V =
-                BipolarFromRaw(raw_v_w, ADC_SCALE_OUTPUT_V_V, inv->out_v_w_off);
+                -BipolarFromRaw(raw_v_w, ADC_SCALE_OUTPUT_V_V, inv->out_v_w_off);
             g_adc_shadow.spare_adca1_V =
                 (float)raw_a1 * ADC_CNT_TO_V;
             g_adc_shadow.spare_adca15_V =
@@ -1005,22 +1007,22 @@ void ADC_UpdateShadowFromResults(void)
         else
         {
             g_adc_shadow.vbypass_r_V =
-                BipolarFromRaw(raw_v_u, ADC_SCALE_BYPASS_V_V, inv->bypass_v_r_off);
+                -BipolarFromRaw(raw_v_u, ADC_SCALE_BYPASS_V_V, inv->bypass_v_r_off);
             g_adc_shadow.vbypass_y_V =
-                BipolarFromRaw(raw_v_v, ADC_SCALE_BYPASS_V_V, inv->bypass_v_y_off);
+                -BipolarFromRaw(raw_v_v, ADC_SCALE_BYPASS_V_V, inv->bypass_v_y_off);
             g_adc_shadow.vbypass_b_V =
-                BipolarFromRaw(raw_v_w, ADC_SCALE_BYPASS_V_V, inv->bypass_v_b_off);
+                -BipolarFromRaw(raw_v_w, ADC_SCALE_BYPASS_V_V, inv->bypass_v_b_off);
             g_adc_shadow.ibypass_r_A =
-                BipolarFromRaw(raw_a1, ADC_SCALE_OUTPUT_I_A, inv->bypass_i_r_off);
+                -BipolarFromRaw(raw_a1, ADC_SCALE_OUTPUT_I_A, inv->bypass_i_r_off);
             g_adc_shadow.ibypass_y_A =
-                BipolarFromRaw(raw_a15, ADC_SCALE_OUTPUT_I_A, inv->bypass_i_y_off);
+                -BipolarFromRaw(raw_a15, ADC_SCALE_OUTPUT_I_A, inv->bypass_i_y_off);
             g_adc_shadow.ibypass_b_A =
-                BipolarFromRaw(raw_c1, ADC_SCALE_OUTPUT_I_A, inv->bypass_i_b_off);
+                -BipolarFromRaw(raw_c1, ADC_SCALE_OUTPUT_I_A, inv->bypass_i_b_off);
         }
     }
-    g_adc_shadow.iin_r_A          = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER3),  ADC_SCALE_INPUT_I_A,      rect->input_i_r_off);
-    g_adc_shadow.iin_y_A          = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER3),  ADC_SCALE_INPUT_I_A,      rect->input_i_y_off);
-    g_adc_shadow.iin_b_A          = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER3),  ADC_SCALE_INPUT_I_A,      rect->input_i_b_off);
+    g_adc_shadow.iin_r_A          = -BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER3), ADC_SCALE_INPUT_I_A,       rect->input_i_r_off);
+    g_adc_shadow.iin_y_A          = -BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER3), ADC_SCALE_INPUT_I_A,       rect->input_i_y_off);
+    g_adc_shadow.iin_b_A          = -BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER3), ADC_SCALE_INPUT_I_A,       rect->input_i_b_off);
     g_adc_shadow.ibatt_A          = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER4),  ADC_SCALE_BATT_I_A,
                                                    (int16_t)((rect->batt_i_pos_off + rect->batt_i_neg_off) / 2));
     g_adc_shadow.vinv_u_V         = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER5),  ADC_SCALE_INV_V_V,        inv->inv_v_u_off);
@@ -1029,6 +1031,11 @@ void ADC_UpdateShadowFromResults(void)
     {
         uint16_t raw_a7 = ADC_RawA(ADC_SOC_NUMBER7);
         int16_t inv_i_u_off = inv->inv_i_u_off;
+        /* UPS_Inv_P65x negates these bridge-current ADC channels.  This new
+         * inverter hardware has the opposite transducer polarity, so keep
+         * the ADC conversion positive here.  The downstream reference
+         * modulator retains its original `mod_cmd - g_invc * i_bridge`
+         * damping equation. */
         g_adc_shadow.ibridge_inv_u_A =
             BipolarFromRaw(raw_a7, ADC_SCALE_INV_BRIDGE_A, inv_i_u_off);
         uint16_t raw_b7 = ADC_RawB(ADC_SOC_NUMBER7);
@@ -1044,15 +1051,15 @@ void ADC_UpdateShadowFromResults(void)
         uint16_t raw_a8 = ADC_RawA(ADC_SOC_NUMBER8);
         int16_t rect_i_r_off = rect->rect_bridge_i_r_off;
         g_adc_shadow.ibridge_rect_r_A =
-            BipolarFromRaw(raw_a8, ADC_SCALE_RECT_BRIDGE_A, rect_i_r_off);
+            -BipolarFromRaw(raw_a8, ADC_SCALE_RECT_BRIDGE_A, rect_i_r_off);
         uint16_t raw_b8 = ADC_RawB(ADC_SOC_NUMBER8);
         int16_t rect_i_y_off = rect->rect_bridge_i_y_off;
         g_adc_shadow.ibridge_rect_y_A =
-            BipolarFromRaw(raw_b8, ADC_SCALE_RECT_BRIDGE_A, rect_i_y_off);
+            -BipolarFromRaw(raw_b8, ADC_SCALE_RECT_BRIDGE_A, rect_i_y_off);
         uint16_t raw_c8 = ADC_RawC(ADC_SOC_NUMBER8);
         int16_t rect_i_b_off = rect->rect_bridge_i_b_off;
         g_adc_shadow.ibridge_rect_b_A =
-            BipolarFromRaw(raw_c8, ADC_SCALE_RECT_BRIDGE_A, rect_i_b_off);
+            -BipolarFromRaw(raw_c8, ADC_SCALE_RECT_BRIDGE_A, rect_i_b_off);
     }
     g_adc_shadow.vin_r_V          = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER9),  ADC_SCALE_INPUT_V_V,      rect->input_v_r_off);
     g_adc_shadow.vin_y_V          = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER9),  ADC_SCALE_INPUT_V_V,      rect->input_v_y_off);
@@ -1060,10 +1067,12 @@ void ADC_UpdateShadowFromResults(void)
     {
         uint16_t raw_a10 = ADC_RawA(ADC_SOC_NUMBER10);
         int16_t dc_v_pos_off = rect->dc_v_pos_off;
-        g_adc_shadow.vdc_pos_V = UnipolarFromRaw(raw_a10, ADC_SCALE_DCBUS_POS_V, dc_v_pos_off);
+        g_adc_shadow.vdc_pos_V =
+            UnipolarFromRaw(raw_a10, ADC_SCALE_DCBUS_POS_V, dc_v_pos_off);
         uint16_t raw_b10 = ADC_RawB(ADC_SOC_NUMBER10);
         int16_t dc_v_neg_off = rect->dc_v_neg_off;
-        g_adc_shadow.vdc_neg_V = UnipolarFromRaw(raw_b10, ADC_SCALE_DCBUS_NEG_V, dc_v_neg_off);
+        g_adc_shadow.vdc_neg_V =
+            UnipolarFromRaw(raw_b10, ADC_SCALE_DCBUS_NEG_V, dc_v_neg_off);
     }
     g_adc_shadow.vdc_total_V      = g_adc_shadow.vdc_pos_V + g_adc_shadow.vdc_neg_V;
     g_adc_shadow.vdc_midpoint_V   = g_adc_shadow.vdc_pos_V - g_adc_shadow.vdc_neg_V;
@@ -1133,4 +1142,3 @@ void ADC_AutoOffsetService(void)
     Cpu1ToCpu2Data.auto_offset_busy = 0U;
     Cpu1ToCpu2Data.auto_offset_error = 0U;
 }
-

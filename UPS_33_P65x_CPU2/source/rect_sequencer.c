@@ -103,27 +103,40 @@ void RectSeq_Step(RectSeqCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
                    const MeteringData_t *m, Cpu2ToCpu1_t *cmd,
                    uint32_t cpu2_fault_flags)
 {
+    /* These are one-shot IPC commands. Clear last tick's value before this
+     * state-machine step sets a new edge; otherwise an old enable and a later
+     * disable can remain asserted together on every future command update. */
+    cmd->cmd_detect_grid_nominal = 0U;
+    cmd->cmd_rect_pwm_enable     = 0U;
+    cmd->cmd_rect_pwm_disable    = 0U;
+
     float precharge_thresh_V = (g_mb_rect_user.ss_con_on_v > 0U) ?
         ((float)g_mb_rect_user.ss_con_on_v * 0.1f) : RECT_PRECHARGE_THRESH_V_DEFAULT;
     uint32_t precharge_hold_ms_cfg = (g_mb_rect_alarm.precharge_holdoff_dly > 0U) ?
         (uint32_t)g_mb_rect_alarm.precharge_holdoff_dly : RECT_PRECHARGE_HOLD_MS_DEFAULT;
 
-    uint16_t faults_latched = (cpu1->fault_flags != 0UL) ||
-                              (cpu1->fault_flags_ext != 0UL) ||
-                              (cpu2_fault_flags != 0UL);
+    /* Faults belonging to other power stages must not open the rectifier
+     * contactors. Rectifier-owned and system faults still trip it. */
+    uint32_t rect_relevant_cpu1_faults = cpu1->fault_flags &
+        ~(CPU1_FAULT_INV_LOCAL_MASK | CPU1_FAULT_BB_LOCAL_MASK |
+          CPU1_FAULT_DCBAL_LOCAL_MASK |
+          CPU1_FAULT_FAN_FAIL_1 | CPU1_FAULT_FAN_FAIL_BB);
+    uint32_t rect_relevant_cpu1_faults_ext = cpu1->fault_flags_ext &
+        ~CPU1_FAULT2_STAGE_LOCAL_MASK;
+    uint32_t rect_relevant_cpu2_faults = cpu2_fault_flags &
+        ~(CPU2_FAULT_INV_LOCAL_MASK | CPU2_FAULT_BB_LOCAL_MASK |
+          CPU2_FAULT_DCBAL_LOCAL_MASK);
+    uint16_t faults_latched = (rect_relevant_cpu1_faults != 0UL) ||
+                              (rect_relevant_cpu1_faults_ext != 0UL) ||
+                              (rect_relevant_cpu2_faults != 0UL);
 
-    /* Test mode: UPS_Rect_P65x's sm_rec.c continuously clears FW1.Precharge_Fail
-     * (and forces Rectifier_State back towards running) every tick while
-     * TEST_MODE is set, so a precharge timeout never needs a manual reset
-     * during bench testing without a real DC source. Matches that here --
-     * normal (test_mode==0) operation still requires an explicit fault-reset,
-     * same as before. */
+    /* Precharge failure is outside the Test Mode whitelist. */
     if(g_mb_rect_user.test_mode == 1U)
     {
         s->precharge_fail_latched = 0U;
     }
 
-    /* ---- Asynchronous fault trip: any latched fault leaves TRIP state ------ */
+    /* ---- Asynchronous rectifier/system fault trip -------------------------- */
     if(faults_latched && s->state != RECT_SEQ_IDLE && s->state != RECT_SEQ_TRIP)
     {
         cmd->cmd_rect_pwm_disable = 1U;
@@ -170,9 +183,23 @@ void RectSeq_Step(RectSeqCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
                 s->state      = RECT_SEQ_IDLE;
                 break;
             }
-            if(cpu1->rect_input_ok && cpu1->rect_sync_ok)
+            /* The reference rectifier's TEST_MODE continuously forces the
+             * input-qualified/start state so bench operation is possible
+             * while AC is absent or being raised slowly on a variac.  Do not
+             * leave the port stuck here waiting for a PLL that cannot lock in
+             * that condition. Genuine CPU1/CPU2 fault words are still handled
+             * by the asynchronous fault gate above. */
+            if((g_mb_rect_user.test_mode == 1U) ||
+               (cpu1->rect_input_ok && cpu1->rect_sync_ok))
             {
-                s->grid_ok_ms++;
+                if(g_mb_rect_user.test_mode == 1U)
+                {
+                    s->grid_ok_ms = RECT_GRID_QUAL_MS;
+                }
+                else
+                {
+                    s->grid_ok_ms++;
+                }
                 if(s->grid_ok_ms >= RECT_GRID_QUAL_MS)
                 {
                     /* 50/60 Hz auto-sensing: the SPLL has now held lock
@@ -308,7 +335,12 @@ void RectSeq_Step(RectSeqCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
                 s->timer_ms     = 0UL;
                 s->state        = RECT_SEQ_IDLE;
             }
-            else if(!cpu1->rect_input_ok)
+            /* Forced bench mode deliberately runs without a qualified grid
+             * input.  WAIT_GRID already bypasses this interlock in test
+             * mode; keep the same policy after PWM is enabled or the state
+             * machine would disable it again on the very next 1 ms tick. */
+            else if((g_mb_rect_user.test_mode != 1U) &&
+                    !cpu1->rect_input_ok)
             {
                 cmd->cmd_rect_pwm_disable = 1U;
                 g_pending_cmd = 1U;

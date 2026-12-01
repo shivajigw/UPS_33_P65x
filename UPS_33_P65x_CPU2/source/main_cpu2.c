@@ -108,6 +108,18 @@ volatile uint32_t g_cpu2_telemetry_count     = 0UL;
 volatile uint32_t g_cpu2_flag0_pending_ticks = 0UL;
 volatile uint16_t g_cpu2_flag0_seen_at_entry = 0U;
 
+/* IPC telemetry diagnostics for CCS live watch. */
+#if 0 /* Duplicate debug declarations retained only for source history. */
+#pragma DATA_SECTION(g_cpu2_ipc_isr_count, ".cpu2_debug")
+#pragma DATA_SECTION(g_cpu2_telemetry_count, ".cpu2_debug")
+#pragma DATA_SECTION(g_cpu2_flag0_pending_ticks, ".cpu2_debug")
+#pragma DATA_SECTION(g_cpu2_flag0_seen_at_entry, ".cpu2_debug")
+volatile uint32_t g_cpu2_ipc_isr_count       = 0UL;
+volatile uint32_t g_cpu2_telemetry_count     = 0UL;
+volatile uint32_t g_cpu2_flag0_pending_ticks = 0UL;
+volatile uint16_t g_cpu2_flag0_seen_at_entry = 0U;
+#endif
+
 #define CPU2_RTC_BOOT_INIT_ENABLE 1U  /* Read RTC once during CPU2 boot now that RTC SPI is proven */
 #define CPU2_FRAM_BOOT_INIT_ENABLE 1U /* Recovery: keep SCIA Modbus independent of SPI FRAM */
 #define CPU2_HMI_BOOT_INIT_ENABLE 1U /* Recovery: isolate SCIA Modbus while debugging */
@@ -196,6 +208,42 @@ static uint16_t BuildRectHarmEnableMask(const MbRectHarm_t *harm)
     return mask;
 }
 
+static uint16_t BuildInvHarmEnableMask(const MbInvHarm_t *harm)
+{
+    uint16_t mask = 0U;
+    if(harm->harm_3rd)  { mask |= (1U << 0); }
+    if(harm->harm_5th)  { mask |= (1U << 1); }
+    if(harm->harm_7th)  { mask |= (1U << 2); }
+    if(harm->harm_9th)  { mask |= (1U << 3); }
+    if(harm->harm_11th) { mask |= (1U << 4); }
+    if(harm->harm_13th) { mask |= (1U << 5); }
+    if(harm->harm_15th) { mask |= (1U << 6); }
+    if(harm->harm_17th) { mask |= (1U << 7); }
+    return mask;
+}
+
+static float SelectDcRailCal(uint16_t inv_cal, uint16_t rect_cal)
+{
+    /* Both settings pages expose the same physical DC-rail sensors. Prefer a
+     * valid non-default rectifier value, otherwise use the inverter value.
+     * Raw 1000 = 1.000; permit 0.100..2.000 so calibration is authoritative
+     * and can intentionally correct large divider/scaling differences. */
+    uint16_t raw = 1000U;
+    if((rect_cal >= 100U) && (rect_cal <= 2000U) && (rect_cal != 1000U))
+    {
+        raw = rect_cal;
+    }
+    else if((inv_cal >= 100U) && (inv_cal <= 2000U))
+    {
+        raw = inv_cal;
+    }
+    else if((rect_cal >= 100U) && (rect_cal <= 2000U))
+    {
+        raw = rect_cal;
+    }
+    return (float)raw * 0.001f;
+}
+
 void PublishCpu2ParamsFromModbus(void)
 {
     const MbRectUser_t   *u = &g_mb_rect_user;
@@ -206,6 +254,8 @@ void PublishCpu2ParamsFromModbus(void)
     const MbInvUser_t    *iu = &g_mb_inv_user;
     const MbInvAlarm_t   *ia = &g_mb_inv_alarm;
     const MbInvExpert_t  *ie = &g_mb_inv_expert;
+    const MbInvPid_t     *ip = &g_mb_inv_pid;
+    const MbInvHarm_t    *ih = &g_mb_inv_harm;
 
     Cpu2ToCpu1Data.dac_a_select =
         (ie->dac_a_select <= (uint16_t)DAC_DIAG_SELECT_MAX) ? ie->dac_a_select : 0U;
@@ -216,6 +266,7 @@ void PublishCpu2ParamsFromModbus(void)
     Cpu2ToCpu1Data.inv_test_mode           = iu->test_mode;
     Cpu2ToCpu1Data.inv_open_loop           = g_mb_op_mode.open_loop;
     Cpu2ToCpu1Data.rect_test_mode          = u->test_mode;
+    Cpu2ToCpu1Data.rect_open_loop          = g_mb_rect_op_mode.open_loop;
     Cpu2ToCpu1Data.inv_active_pwr_ref_kW    = (float)ie->active_pwr_ref   * 0.1f;
     Cpu2ToCpu1Data.inv_reactive_pwr_ref_kvar = (float)ie->reactive_pwr_ref * 0.1f;
 
@@ -223,6 +274,57 @@ void PublishCpu2ParamsFromModbus(void)
     Cpu2ToCpu1Data.inv_rated_current_A     = (float)ie->rated_current * 0.1f;
     Cpu2ToCpu1Data.inv_peak_curr_limit_A   = (float)ie->peak_curr_limit * 0.1f;
     Cpu2ToCpu1Data.inv_voltage_ref_V       = (float)ie->inv_voltage_ref * 0.1f;
+    Cpu2ToCpu1Data.inv_sw_freq_hz          = (float)ie->sw_freq_inv;
+    Cpu2ToCpu1Data.inv_dead_band_ns        = (float)ie->dead_band;
+    Cpu2ToCpu1Data.inv_slew_rate           = (float)ie->slew_rate * 0.1f;
+    Cpu2ToCpu1Data.inv_g_vff               = MB_PID_TO_FLOAT(ie->g_vff);
+    Cpu2ToCpu1Data.inv_g_hc                = MB_PID_TO_FLOAT(ie->g_hc);
+    Cpu2ToCpu1Data.inv_g_vref              = MB_PID_TO_FLOAT(ie->g_vref);
+    Cpu2ToCpu1Data.inv_g_delta_i           = MB_PID_TO_FLOAT(ie->g_delta_i);
+    Cpu2ToCpu1Data.inv_g_iff               = MB_PID_TO_FLOAT(ie->g_iff);
+    Cpu2ToCpu1Data.inv_g_iz                = MB_PID_TO_FLOAT(ie->g_iz);
+    Cpu2ToCpu1Data.inv_g_invc              = MB_PID_TO_FLOAT(ie->g_invc);
+    Cpu2ToCpu1Data.inv_filter_vdc_ff       = MB_PID_TO_FLOAT(ie->filter_vdc_ff);
+    Cpu2ToCpu1Data.inv_inst_curr_gain      = MB_PID_TO_FLOAT(ie->inst_curr_loop_gain);
+    Cpu2ToCpu1Data.inv_g_vdc               = MB_PID_TO_FLOAT(ie->g_vdc);
+    Cpu2ToCpu1Data.inv_offset_phase1       = MB_PID_TO_FLOAT(ie->offset_phase1);
+    Cpu2ToCpu1Data.inv_offset_phase2       = MB_PID_TO_FLOAT(ie->offset_phase2);
+    Cpu2ToCpu1Data.inv_offset_phase3       = MB_PID_TO_FLOAT(ie->offset_phase3);
+    Cpu2ToCpu1Data.inv_offset_gain         = MB_PID_TO_FLOAT(ie->offset_gain);
+    Cpu2ToCpu1Data.inv_retransfer_v_diff_V = (float)ie->retransfer_v_diff * 0.1f;
+    Cpu2ToCpu1Data.inv_retransfer_ovlp_ms  = ie->retransfer_overlap_dly;
+    Cpu2ToCpu1Data.inv_sync_freq_diff_hz   = (float)ie->sync_freq_diff * 0.1f;
+    Cpu2ToCpu1Data.inv_transfer_delay_ms   = ie->transfer_delay;
+    Cpu2ToCpu1Data.inv_sync_phase_deg      = (float)ie->sync_phase * 0.1f;
+    Cpu2ToCpu1Data.inv_sync_lock_range_deg = (float)ie->sync_phase_lock_range * 0.1f;
+    Cpu2ToCpu1Data.inv_line_drop_comp      = MB_PID_TO_FLOAT(ie->line_drop_comp);
+    Cpu2ToCpu1Data.inv_async_xfer_delay_ms = ie->async_transfer_delay;
+    Cpu2ToCpu1Data.inv_harm_enable         = BuildInvHarmEnableMask(ih);
+
+    Cpu2ToCpu1Data.op_v_pos_iq_kp      = MB_PID_TO_FLOAT(ip->op_v_pos_iq.kp);
+    Cpu2ToCpu1Data.op_v_pos_iq_ki      = MB_PID_TO_FLOAT(ip->op_v_pos_iq.ki);
+    Cpu2ToCpu1Data.op_v_pos_iq_kd      = MB_PID_TO_FLOAT(ip->op_v_pos_iq.kd);
+    Cpu2ToCpu1Data.op_v_pos_iq_out_max = MB_PID_TO_FLOAT(ip->op_v_pos_iq.out_max);
+    Cpu2ToCpu1Data.op_v_pos_iq_out_min = MB_PID_TO_FLOAT(ip->op_v_pos_iq.out_min);
+    Cpu2ToCpu1Data.op_v_pos_id_kp      = MB_PID_TO_FLOAT(ip->op_v_pos_id.kp);
+    Cpu2ToCpu1Data.op_v_pos_id_ki      = MB_PID_TO_FLOAT(ip->op_v_pos_id.ki);
+    Cpu2ToCpu1Data.op_v_pos_id_kd      = MB_PID_TO_FLOAT(ip->op_v_pos_id.kd);
+    Cpu2ToCpu1Data.op_v_pos_id_out_max = MB_PID_TO_FLOAT(ip->op_v_pos_id.out_max);
+    Cpu2ToCpu1Data.op_v_pos_id_out_min = MB_PID_TO_FLOAT(ip->op_v_pos_id.out_min);
+    Cpu2ToCpu1Data.op_v_neg_iq_kp      = MB_PID_TO_FLOAT(ip->op_v_neg_iq.kp);
+    Cpu2ToCpu1Data.op_v_neg_iq_ki      = MB_PID_TO_FLOAT(ip->op_v_neg_iq.ki);
+    Cpu2ToCpu1Data.op_v_neg_iq_kd      = MB_PID_TO_FLOAT(ip->op_v_neg_iq.kd);
+    Cpu2ToCpu1Data.op_v_neg_iq_out_max = MB_PID_TO_FLOAT(ip->op_v_neg_iq.out_max);
+    Cpu2ToCpu1Data.op_v_neg_iq_out_min = MB_PID_TO_FLOAT(ip->op_v_neg_iq.out_min);
+    Cpu2ToCpu1Data.op_v_neg_id_kp      = MB_PID_TO_FLOAT(ip->op_v_neg_id.kp);
+    Cpu2ToCpu1Data.op_v_neg_id_ki      = MB_PID_TO_FLOAT(ip->op_v_neg_id.ki);
+    Cpu2ToCpu1Data.op_v_neg_id_kd      = MB_PID_TO_FLOAT(ip->op_v_neg_id.kd);
+    Cpu2ToCpu1Data.op_v_neg_id_out_max = MB_PID_TO_FLOAT(ip->op_v_neg_id.out_max);
+    Cpu2ToCpu1Data.op_v_neg_id_out_min = MB_PID_TO_FLOAT(ip->op_v_neg_id.out_min);
+    Cpu2ToCpu1Data.dc_v_pos_cal =
+        SelectDcRailCal(g_mb_inv_cal.dc_v_pos_cal, g_mb_rect_cal.dc_v_pos_cal);
+    Cpu2ToCpu1Data.dc_v_neg_cal =
+        SelectDcRailCal(g_mb_inv_cal.dc_v_neg_cal, g_mb_rect_cal.dc_v_neg_cal);
 
     Cpu2ToCpu1Data.inv_dc_ok_level_V       = (float)ia->dc_ok_level * 0.1f;
     /* dc_ov_level/dc_uv_level are per-capacitor volts x10 directly (matching
@@ -267,6 +369,32 @@ void PublishCpu2ParamsFromModbus(void)
     Cpu2ToCpu1Data.rect_rev_pwr_thresh_kW  = (float)(int16_t)e->rect_rev_pwr_threshold * 0.1f;
     Cpu2ToCpu1Data.rect_rev_pwr_trip_ms    = e->rect_rev_pwr_trip_dly;
     Cpu2ToCpu1Data.rect_harm_enable        = BuildRectHarmEnableMask(h);
+
+    Cpu2ToCpu1Data.ip_i_pos_iq_kp      = MB_PID_TO_FLOAT(p->ip_i_pos_iq.kp);
+    Cpu2ToCpu1Data.ip_i_pos_iq_ki      = MB_PID_TO_FLOAT(p->ip_i_pos_iq.ki);
+    Cpu2ToCpu1Data.ip_i_pos_iq_kd      = MB_PID_TO_FLOAT(p->ip_i_pos_iq.kd);
+    Cpu2ToCpu1Data.ip_i_pos_iq_out_min = MB_PID_TO_FLOAT(p->ip_i_pos_iq.out_min);
+    Cpu2ToCpu1Data.ip_i_pos_iq_out_max = MB_PID_TO_FLOAT(p->ip_i_pos_iq.out_max);
+    Cpu2ToCpu1Data.ip_i_pos_id_kp      = MB_PID_TO_FLOAT(p->ip_i_pos_id.kp);
+    Cpu2ToCpu1Data.ip_i_pos_id_ki      = MB_PID_TO_FLOAT(p->ip_i_pos_id.ki);
+    Cpu2ToCpu1Data.ip_i_pos_id_kd      = MB_PID_TO_FLOAT(p->ip_i_pos_id.kd);
+    Cpu2ToCpu1Data.ip_i_pos_id_out_min = MB_PID_TO_FLOAT(p->ip_i_pos_id.out_min);
+    Cpu2ToCpu1Data.ip_i_pos_id_out_max = MB_PID_TO_FLOAT(p->ip_i_pos_id.out_max);
+    Cpu2ToCpu1Data.ip_i_neg_iq_kp      = MB_PID_TO_FLOAT(p->ip_i_neg_iq.kp);
+    Cpu2ToCpu1Data.ip_i_neg_iq_ki      = MB_PID_TO_FLOAT(p->ip_i_neg_iq.ki);
+    Cpu2ToCpu1Data.ip_i_neg_iq_kd      = MB_PID_TO_FLOAT(p->ip_i_neg_iq.kd);
+    Cpu2ToCpu1Data.ip_i_neg_iq_out_min = MB_PID_TO_FLOAT(p->ip_i_neg_iq.out_min);
+    Cpu2ToCpu1Data.ip_i_neg_iq_out_max = MB_PID_TO_FLOAT(p->ip_i_neg_iq.out_max);
+    Cpu2ToCpu1Data.ip_i_neg_id_kp      = MB_PID_TO_FLOAT(p->ip_i_neg_id.kp);
+    Cpu2ToCpu1Data.ip_i_neg_id_ki      = MB_PID_TO_FLOAT(p->ip_i_neg_id.ki);
+    Cpu2ToCpu1Data.ip_i_neg_id_kd      = MB_PID_TO_FLOAT(p->ip_i_neg_id.kd);
+    Cpu2ToCpu1Data.ip_i_neg_id_out_min = MB_PID_TO_FLOAT(p->ip_i_neg_id.out_min);
+    Cpu2ToCpu1Data.ip_i_neg_id_out_max = MB_PID_TO_FLOAT(p->ip_i_neg_id.out_max);
+    Cpu2ToCpu1Data.dc_v_kp      = MB_PID_TO_FLOAT(p->dc_v.kp);
+    Cpu2ToCpu1Data.dc_v_ki      = MB_PID_TO_FLOAT(p->dc_v.ki);
+    Cpu2ToCpu1Data.dc_v_kd      = MB_PID_TO_FLOAT(p->dc_v.kd);
+    Cpu2ToCpu1Data.dc_v_out_min = MB_PID_TO_FLOAT(p->dc_v.out_min);
+    Cpu2ToCpu1Data.dc_v_out_max = MB_PID_TO_FLOAT(p->dc_v.out_max);
 
     Cpu2ToCpu1Data.batt_v_kp               = MB_PID_TO_FLOAT(p->batt_v.kp);
     Cpu2ToCpu1Data.batt_v_ki               = MB_PID_TO_FLOAT(p->batt_v.ki);
@@ -619,8 +747,9 @@ __interrupt void ISR_IPC_CPU1(void)
         IPC_ackFlagRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU1_FAULT);
         /* Trigger waveform + parameter log capture */
         FaultDiag_TriggerFault(&g_wave_cap, &g_param_log);
-        /* Transition sequencer to fault state */
-        g_seq_state = SEQ_FAULT;
+        /* Seq_Step() applies the fault policy at 1 ms.  In particular,
+         * bridge DSAT faults are stage-local and must not force every power
+         * stage into SEQ_FAULT from this transport-level interrupt. */
     }
 
     if(IPC_isFlagBusyRtoL(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU1_PWM_STATUS))
@@ -702,11 +831,17 @@ __interrupt void ISR_CPU2_TIMER2(void)
 
     /* Step 4: CPU1 comms watchdog */
     g_cpu1_hb_watchdog++;
-    if(g_cpu1_hb_watchdog > 200U)   /* 200 ms without IPC ??? CPU1 comms loss  */
+    if(g_cpu1_hb_watchdog > CPU1_HB_TIMEOUT_MS)   /* real CPU1 comms loss */
     {
+#if BENCH_DISABLE_ALL_WATCHDOGS || BENCH_DISABLE_ALL_FAULTS
+        /* Unpowered table test: keep the PWM sequencer available even if
+         * the other core is briefly halted by the debugger. */
+        g_cpu1_hb_watchdog = CPU1_HB_TIMEOUT_MS;
+#else
         g_cpu1_comms_ok    = 0U;
-        g_cpu1_hb_watchdog = 200U;  /* Clamp                                  */
+        g_cpu1_hb_watchdog = CPU1_HB_TIMEOUT_MS;  /* Clamp                 */
         g_seq_state        = SEQ_FAULT;
+#endif
     }
 
     /* Step 5: Send CPU2 heartbeat to CPU1 every 10 ms */
@@ -797,6 +932,10 @@ int main(void)
      * 1. Device init (CPU2 side ??? clock already configured by CPU1)
      * -------------------------------------------------------------------- */
     /* CPU1 already performs system-level device init before CPU2 starts. */
+#if BENCH_DISABLE_ALL_WATCHDOGS
+    /* CPU2 owns a separate watchdog instance from CPU1. */
+    SysCtl_disableWatchdog();
+#endif
 
     /* -----------------------------------------------------------------------
      * 2. Copy .TI.ramfunc section from flash to RAM
@@ -849,6 +988,15 @@ int main(void)
     BypassSeq_Init(&g_stsw);
     ProtLogic_Init();
     FaultDiag_Init(&g_wave_cap, &g_param_log);
+
+#if BENCH_DISABLE_ALL_FAULTS
+    /* Unpowered PCB test build: protection-input bypasses remain active, but
+     * test mode and open loop must come from their Modbus/FRAM registers so
+     * the complete parameter path is exercised by the pulse test. */
+    g_mb_inv_alarm.dsat_disable  = 1U;
+    g_mb_rect_alarm.dsat_enable  = 0U;
+#endif
+
     PublishCpu2ParamsFromModbus();
 
     g_seq_state = SEQ_INIT;

@@ -6,6 +6,10 @@
 #ifndef SYSTEM_PARAMS_H
 #define SYSTEM_PARAMS_H
 
+/* TEMPORARY UNPOWERED TABLE TEST ONLY.
+ * Must match CPU1's system_params.h.  Set to 0 before applying any power. */
+#define BENCH_DISABLE_ALL_FAULTS     0U
+
 #define CPU_FREQ_MHZ    200UL
 #define CPU_FREQ_HZ     (CPU_FREQ_MHZ * 1000000UL)
 #define LSPCLK_HZ       (CPU_FREQ_HZ / 4UL)
@@ -30,6 +34,18 @@
  * RECT_PRECHARGE_THRESH_V/RECT_PRECHARGE_HOLD_MS values. */
 #define RECT_PRECHARGE_THRESH_V_DEFAULT   250.0f
 #define RECT_PRECHARGE_HOLD_MS_DEFAULT    3000UL
+
+/* CPU1<->CPU2 heartbeat watchdog -- new to this dual-CPU port, no single-CPU
+ * reference equivalent. CPU1 sends its heartbeat every 10 ms (matches
+ * CPU1's IPC_WATCHDOG_TIMEOUT_MS, system_params.h); 200 ms was needlessly
+ * tight against that cadence -- a brief scheduling/debug-halt blip could
+ * trip it, and once tripped it's deliberately sticky, so a short transient
+ * became a hard SEQ_FAULT. Nothing on this link needs a sub-second
+ * reaction; widened to a few seconds of real silence. */
+#define CPU1_HB_TIMEOUT_MS          3000U
+
+/* Temporary PCB bench setting. Must be cleared before powered testing. */
+#define BENCH_DISABLE_ALL_WATCHDOGS  1U
 
 /* Output contactor / bypass STSW -- ownership transferred from CPU1 via
  * GPIO_setControllerCore() in gpio_setup_cpu2.c. Same pin numbers/polarity

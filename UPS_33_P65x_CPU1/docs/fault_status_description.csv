@@ -41,7 +41,7 @@ Fault,16,0x00010000,(retired),Was CPU1_FAULT_CLA_WDG. CLA unused for now; bit no
 Fault,17,0x00020000,CPU1_FAULT_CPU2_COMMS_LOSS,CPU2 communication loss. Set when CPU2 heartbeat is missed for more than 200 ms.
 Fault,18,0x00040000,CPU1_FAULT_PRECHARGE_FAIL,Rectifier soft-start precharge failed. Set when DC bus does not reach the precharge threshold before the rectifier precharge timeout.
 Fault,19,0x00080000,CPU1_FAULT_EPO,Emergency power-off input asserted.
-Fault,20,0x00100000,CPU1_FAULT_WOUND_OT_RECT,Rectifier winding over-temperature input asserted.
+Fault,20,0x00100000,CPU1_FAULT_WOUND_OT_RECT,Rectifier winding over-temperature; stops only rectifier PWM.
 Fault,21,0x00200000,CPU1_FAULT_FAN_FAIL_1,Fan 1 failure input asserted.
 Fault,22,0x00400000,CPU1_FAULT_FAN_FAIL_BB,Buck-boost fan failure input asserted.
 Fault,23,0x00800000,CPU1_FAULT_OUT_UV,Sustained output undervoltage trip. Set when any output phase peak is below the configured UV threshold after the 10 s startup inhibit and configured confirmation delay.

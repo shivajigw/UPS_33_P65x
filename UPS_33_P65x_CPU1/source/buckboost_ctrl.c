@@ -42,6 +42,8 @@ extern CpuAdcShadow_t g_adc_shadow;
 extern BuckBoostCtrl_t g_bb;
 extern volatile Cpu2ToCpu1_t Cpu2ToCpu1Data;
 extern volatile Cpu1ToCpu2_t Cpu1ToCpu2Data;
+extern volatile uint32_t g_cpu1_fault_flags;
+extern volatile uint32_t g_cpu1_fault_flags_ext;
 /* B6: Direct access to inverter output current for boost feedforward */
 extern InverterCtrl_t g_inv;
 /* C2: Battery temperature from temperature MUX scanner */
@@ -61,6 +63,26 @@ static inline float PI_Step_BB(PICtrl_t *pi, float error)
     if(!pi->sat_flag) { pi->integrator += pi->ki * error; }
     pi->output = out;
     return out;
+}
+
+/* Release only the software OST used by BB_HW_STATE_DEAD. Hardware bridge
+ * over-current remains a cycle-by-cycle DCAEVT2 trip. A latched global or
+ * BB-local CPU1 fault must never be cleared here. */
+static inline void BuckBoost_ReleaseDeadOst(void)
+{
+    uint32_t bb_blocking_faults = CPU1_FAULT_BB_LOCAL_MASK |
+                                  (~CPU1_FAULT_STAGE_LOCAL_MASK);
+    uint32_t bb_blocking_faults_ext = CPU1_FAULT2_WOUND_OT_BB |
+                                      (~CPU1_FAULT2_STAGE_LOCAL_MASK);
+
+    if(((g_cpu1_fault_flags & bb_blocking_faults) == 0UL) &&
+       ((g_cpu1_fault_flags_ext & bb_blocking_faults_ext) == 0UL))
+    {
+        EPWM_clearTripZoneFlag(EPWM15_BASE,
+                               EPWM_TZ_INTERRUPT | EPWM_TZ_FLAG_OST);
+        EPWM_clearTripZoneFlag(EPWM16_BASE,
+                               EPWM_TZ_INTERRUPT | EPWM_TZ_FLAG_OST);
+    }
 }
 
 static void BuckBoost_CheckTransition(BuckBoostCtrl_t *p)
@@ -168,25 +190,24 @@ void BuckBoost_Init(BuckBoostCtrl_t *p)
 
     /* Inner battery current PI: BW ~500 Hz, tuned for Fsw (default 8 kHz).
      * ki = kp × 2π × BW_HZ × Ts_sw = 0.02 × 2π × 500 × (1/8000) ≈ 0.007854 */
-    p->ibatt_pi.kp     = 0.02f;
-    p->ibatt_pi.ki     = p->ibatt_pi.kp * 2.0f * 3.14159265f
-                         * (float)BB_CURR_BW_HZ / (float)SW_FREQ_DEFAULT_HZ;
+    p->ibatt_pi.kp     = 0.6f;
+    p->ibatt_pi.ki     = 0.05f;
     p->ibatt_pi.out_min = 0.0f;
-    p->ibatt_pi.out_max = 0.95f;   /* Max duty cycle */
+    p->ibatt_pi.out_max = 0.97f;
 
     /* Battery voltage PI (CV mode outer loop): BW ~5 Hz.
      * ki rescaled from 1ms to Fsw: 0.005 × (1/8000)/(1/1000) = 0.000625    */
-    p->vbatt_pi.kp     = 0.5f;
-    p->vbatt_pi.ki     = 0.000625f;
+    p->vbatt_pi.kp     = 0.8f;
+    p->vbatt_pi.ki     = 0.01f;
     p->vbatt_pi.out_min = 0.0f;
-    p->vbatt_pi.out_max = (float)BATTERY_CURR_CHG_MAX_A;
+    p->vbatt_pi.out_max = 0.95f;
 
     /* DC bus support PI (discharge mode): BW ~20 Hz.
      * ki rescaled from 1ms to Fsw: 0.003 × (1/8000)/(1/1000) = 0.000375    */
-    p->vdc_pi.kp     = 0.3f;
-    p->vdc_pi.ki     = 0.000375f;
-    p->vdc_pi.out_min = 0.0f;
-    p->vdc_pi.out_max = (float)BATTERY_CURR_DCH_MAX_A;
+    p->vdc_pi.kp      = 0.6f;
+    p->vdc_pi.ki      = 0.005f;
+    p->vdc_pi.out_min = -0.2f;
+    p->vdc_pi.out_max =  0.8f;
 }
 
 /* ============================================================================
@@ -261,9 +282,11 @@ void BuckBoost_Step(BuckBoostCtrl_t *p)
     p->batt_temp_C = g_fan.temp_C[14];
 
     /* Battery overvoltage: matches UPS_Rect_P65x's FW1.Batt_OV check, which
-     * gates both the charger and booster. Checked across all active modes
-     * (not just discharge), since a CV-mode runaway can also cause it. */
-    if(p->vbatt_V >= (float)BATT_OV_TRIP_V)
+     * gates only the charger trip (sm_rec.c:368) -- the booster/discharge
+     * trip (sm_rec.c:425) never tests Batt_OV, so a battery that's merely
+     * still high while discharging must not stop the booster. */
+    if((p->vbatt_V >= (float)BATT_OV_TRIP_V) &&
+       ((p->mode == BB_MODE_CHARGE_CC) || (p->mode == BB_MODE_CHARGE_CV)))
     {
         p->mode = BB_MODE_FAULT;
         PWM_DisableBuckBoost();
@@ -324,7 +347,7 @@ void BuckBoost_Step(BuckBoostCtrl_t *p)
                 }
             }
             float ibatt_cmd = p->charge_walkin_done ? p->ibatt_ref_A : p->ibatt_ramp_A;
-            float err = ibatt_cmd - p->ibatt_A;
+            float err = (ibatt_cmd - p->ibatt_A) / (float)BATT_CURR_FULLSCALE_A;
             duty = PI_Step_BB(&p->ibatt_pi, err);
             break;
         }
@@ -398,15 +421,17 @@ void BuckBoost_Step(BuckBoostCtrl_t *p)
 
             /* Outer voltage loop → inner current reference.
              * B5: Battery share droop on effective reference.             */
-            float volt_err = (vref_base - p->batt_share_droop_gain * p->ibatt_A)
-                             - p->vbatt_V;
-            p->ibatt_ref_A = PI_Step_BB(&p->vbatt_pi, volt_err);
+            float volt_err = ((vref_base - p->batt_share_droop_gain * p->ibatt_A)
+                              - p->vbatt_V) / (float)BATT_VOLT_FULLSCALE_V;
+            p->ibatt_ref_A = PI_Step_BB(&p->vbatt_pi, volt_err) *
+                             (float)BATT_CURR_FULLSCALE_A;
             if(p->ibatt_ref_A > p->charge_curr_limit_A)
             {
                 p->ibatt_ref_A = p->charge_curr_limit_A;
             }
 
-            float curr_err = p->ibatt_ref_A - p->ibatt_A;
+            float curr_err = (p->ibatt_ref_A - p->ibatt_A) /
+                             (float)BATT_CURR_FULLSCALE_A;
             duty = PI_Step_BB(&p->ibatt_pi, curr_err);
             break;
         }
@@ -417,12 +442,9 @@ void BuckBoost_Step(BuckBoostCtrl_t *p)
          * ----------------------------------------------------------- */
         case BB_MODE_DISCHARGE:
         {
-            /* Check battery hard trip. g_rect.test_mode==1 (forced bench
-             * start) suppresses this, mirroring UPS_Rect_P65x's single
-             * shared TEST_MODE flag clearing FW1.Batt_Low_Trip -- lets
-             * buck-boost discharge testing proceed with a low/disconnected
-             * battery on the bench. */
-            if((p->vbatt_V <= p->batt_low_trip_v_V) && (g_rect.test_mode != 1U))
+            /* Battery undervoltage is intentionally disabled in Test Mode. */
+            if((p->vbatt_V <= p->batt_low_trip_v_V) &&
+               (g_rect.test_mode != 1U))
             {
                 p->mode = BB_MODE_FAULT;
                 PWM_DisableBuckBoost();
@@ -462,14 +484,17 @@ void BuckBoost_Step(BuckBoostCtrl_t *p)
                 break;
             }
             /* Outer DC bus voltage loop → battery discharge current ref. */
-            float vdc_err = p->vdc_ref_V - p->vdc_total_V;
-            p->ibatt_ref_A = PI_Step_BB(&p->vdc_pi, vdc_err);
+            float vdc_err = (p->vdc_ref_V - p->vdc_total_V) /
+                            (float)DCBUS_POS_FULLSCALE_V;
+            p->ibatt_ref_A = PI_Step_BB(&p->vdc_pi, vdc_err) *
+                             (float)BATT_CURR_FULLSCALE_A;
             if(p->ibatt_ref_A > p->discharge_curr_limit_A)
             {
                 p->ibatt_ref_A = p->discharge_curr_limit_A;
             }
 
-            float curr_err = p->ibatt_ref_A - (-p->ibatt_A);  /* neg = discharging */
+            float curr_err = (p->ibatt_ref_A - (-p->ibatt_A)) /
+                             (float)BATT_CURR_FULLSCALE_A;  /* neg = discharging */
             duty = PI_Step_BB(&p->ibatt_pi, curr_err);
 
             /* B6: Boost feedforward from inverter output current */
@@ -505,7 +530,8 @@ void BuckBoost_Step(BuckBoostCtrl_t *p)
                 test_rate = p->discharge_curr_limit_A;
             }
             p->ibatt_ref_A = test_rate;
-            float curr_err = p->ibatt_ref_A - (-p->ibatt_A);
+            float curr_err = (p->ibatt_ref_A - (-p->ibatt_A)) /
+                             (float)BATT_CURR_FULLSCALE_A;
             duty = PI_Step_BB(&p->ibatt_pi, curr_err);
             break;
         }
@@ -617,6 +643,9 @@ void BuckBoost_Step(BuckBoostCtrl_t *p)
             else
             {
                 BuckBoost_DriveCmpa(period, duty);
+                /* The preceding DEAD tick forced OST. Load a safe compare
+                 * first, then release that software trip for buck pulses. */
+                BuckBoost_ReleaseDeadOst();
             }
             break;
 
@@ -630,6 +659,9 @@ void BuckBoost_Step(BuckBoostCtrl_t *p)
             else
             {
                 BuckBoost_DriveCmpa(period, 1.0f - duty);
+                /* The preceding DEAD tick forced OST. Load a safe compare
+                 * first, then release that software trip for boost pulses. */
+                BuckBoost_ReleaseDeadOst();
             }
             break;
 

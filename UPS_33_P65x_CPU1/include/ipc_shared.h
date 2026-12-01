@@ -151,6 +151,29 @@ typedef struct
     uint16_t batt_pre_alarm;       /* C7: 1 = battery voltage pre-alarm active       */
     uint16_t _batt_pad;
 
+    /* --- Temporary no-power PWM bench diagnostics ----------------------- */
+    uint32_t bench_pwm_calls;
+    uint16_t bench_rect_tbctr;
+    uint16_t bench_rect_tbprd;
+    uint16_t bench_rect_cmpa;
+    uint16_t bench_rect_tzflg;
+    uint16_t bench_rect_aqcsfrc;
+    uint16_t bench_inv_tbctr;
+    uint16_t bench_inv_tbprd;
+    uint16_t bench_inv_cmpa;
+    uint16_t bench_inv_tzflg;
+    uint16_t bench_inv_aqcsfrc;
+    uint16_t bench_block_levels;   /* gate enables: bit0=rect, bit1=inverter */
+    uint16_t bench_rect_pin_levels;/* bit0=GPIO0/A, bit1=GPIO1/B */
+    uint16_t bench_inv_pin_levels; /* bit0=GPIO74/A, bit1=GPIO75/B */
+
+    /* --- Buck-boost live diagnostics ----------------------------------- */
+    uint16_t bb_debug_flags;       /* Test/enabled/mode/hardware-state bits */
+    uint16_t bb_epwm15_cmpa;       /* EPWM15 CMPA live value                */
+    uint16_t bb_epwm15_tzflg;      /* EPWM15 trip-zone flags                */
+    uint16_t bb_gpio38_level;      /* BB_BLOCK GPIO38 output readback       */
+    uint16_t cpu1_fw_marker;       /* Confirms matching CPU1 diagnostic FW  */
+
     /* --- Sequence counter (for loss-of-comms detection) ------------------ */
     uint32_t tx_count;          /* Incremented each CPU1 1ms task             */
 } Cpu1ToCpu2_t;
@@ -210,6 +233,47 @@ typedef struct
 #define CPU1_FAULT_DSAT_RECT_B      (1UL << 12)
 #define CPU1_FAULT_DSAT_BB          (1UL << 13)
 #define CPU1_FAULT_DSAT_DCBAL       (1UL << 14)
+#define CPU1_FAULT_DSAT_INV_MASK    (CPU1_FAULT_DSAT_INV_U  | \
+                                     CPU1_FAULT_DSAT_INV_V  | \
+                                     CPU1_FAULT_DSAT_INV_W)
+#define CPU1_FAULT_DSAT_RECT_MASK   (CPU1_FAULT_DSAT_RECT_R | \
+                                     CPU1_FAULT_DSAT_RECT_Y | \
+                                     CPU1_FAULT_DSAT_RECT_B)
+#define CPU1_FAULT_DSAT_LOCAL_MASK  (CPU1_FAULT_DSAT_INV_MASK  | \
+                                     CPU1_FAULT_DSAT_RECT_MASK | \
+                                     CPU1_FAULT_DSAT_BB        | \
+                                     CPU1_FAULT_DSAT_DCBAL)
+/* Fan-fail (bits 21/22) is deliberately NOT in CPU1_FAULT_INV_LOCAL_MASK /
+ * CPU1_FAULT_BB_LOCAL_MASK below -- matching UPS_Rect_P65x/sm_rec.c and
+ * UPS_Inv_P65x/sm_inv.c, both of which detect and report fan failure
+ * (Fan_fail/Fan_fail_Alarm) but never include it in their trip-condition
+ * checks. It is still folded directly into CPU1_FAULT_STAGE_LOCAL_MASK so
+ * it stays excluded from the sequencer's "global" fault check (alarm-only
+ * must not trip the whole UPS either), without gating any stage's actual
+ * enable/disable decision. */
+#define CPU1_FAULT_INV_LOCAL_MASK   (CPU1_FAULT_INV_OC        | \
+                                     CPU1_FAULT_DSAT_INV_MASK | \
+                                     CPU1_FAULT_OUT_UV        | \
+                                     CPU1_FAULT_OUT_OV        | \
+                                     CPU1_FAULT_INV_OL        | \
+                                     CPU1_FAULT_INV_OT)
+#define CPU1_FAULT_RECT_LOCAL_MASK  (CPU1_FAULT_RECT_OC          | \
+                                     CPU1_FAULT_DSAT_RECT_MASK   | \
+                                     CPU1_FAULT_PRECHARGE_FAIL   | \
+                                     CPU1_FAULT_WOUND_OT_RECT    | \
+                                     CPU1_FAULT_RECT_REV_PWR     | \
+                                     CPU1_FAULT_RECT_OL          | \
+                                     CPU1_FAULT_RECT_OT          | \
+                                     CPU1_FAULT_RECT_CUR_IMBAL)
+#define CPU1_FAULT_BB_LOCAL_MASK    (CPU1_FAULT_BB_OC       | \
+                                     CPU1_FAULT_DSAT_BB)
+#define CPU1_FAULT_DCBAL_LOCAL_MASK (CPU1_FAULT_DCBAL_OC | CPU1_FAULT_DSAT_DCBAL)
+#define CPU1_FAULT_STAGE_LOCAL_MASK (CPU1_FAULT_INV_LOCAL_MASK   | \
+                                     CPU1_FAULT_RECT_LOCAL_MASK  | \
+                                     CPU1_FAULT_BB_LOCAL_MASK    | \
+                                     CPU1_FAULT_DCBAL_LOCAL_MASK | \
+                                     CPU1_FAULT_FAN_FAIL_1       | \
+                                     CPU1_FAULT_FAN_FAIL_BB)
 #define CPU1_FAULT_CBC_EXCESSIVE    (1UL << 15)
 /* Bit 16 retired: was CPU1_FAULT_CLA_WDG (CLA unused for now). */
 #define CPU1_FAULT_CPU2_COMMS_LOSS  (1UL << 17)
@@ -232,6 +296,11 @@ typedef struct
 /* CPU1 Extended Fault Flags (fault_flags_ext bitfield) -- fault_flags above
  * is a full 32-bit word; new fault bits go here instead, starting at bit 0. */
 #define CPU1_FAULT2_WOUND_OT_BB     (1UL << 0)   /* Buck-boost winding OT       */
+#define CPU1_FAULT2_WOUND_OT_INV    (1UL << 1)   /* Inverter winding OT          */
+#define CPU1_FAULT2_WOUND_OT_DCBAL  (1UL << 2)   /* DC-balancer winding OT        */
+#define CPU1_FAULT2_STAGE_LOCAL_MASK (CPU1_FAULT2_WOUND_OT_BB | \
+                                      CPU1_FAULT2_WOUND_OT_INV | \
+                                      CPU1_FAULT2_WOUND_OT_DCBAL)
 
 /* CPU1 Extended Status Flags (status_flags_ext bitfield) -- reserved for the
  * next status-side need; status_flags above still has bits 24-31 free. */
@@ -260,6 +329,7 @@ typedef struct
     uint16_t cmd_rect_pwm_disable;     /* 1 = Rectifier_Disable() (one-shot)    */
     uint16_t cmd_start_bb;          /* 1 = start buck-boost                   */
     uint16_t cmd_stop_bb;           /* 1 = stop buck-boost                    */
+    uint16_t cmd_stop_dcbal;        /* 1 = stop DC balancer                   */
     uint16_t cmd_close_stsw;        /* 1 = close static switch                */
     uint16_t cmd_open_stsw;         /* 1 = open static switch                 */
     uint16_t cmd_fault_reset;       /* 1 = reset latched faults (one-shot)    */
@@ -306,6 +376,8 @@ typedef struct
     float   inv_rated_current_A;    /* Inverter rated current (A)             */
     float   inv_peak_curr_limit_A;  /* Inverter peak current limit (A)        */
     float   inv_voltage_ref_V;      /* Inverter output voltage reference (V)  */
+    float   dc_v_pos_cal;           /* Positive DC-rail calibration multiplier*/
+    float   dc_v_neg_cal;           /* Negative DC-rail calibration multiplier*/
     float   inv_offset_phase1;      /* Phase 1 angle offset (rad)             */
     float   inv_offset_phase2;
     float   inv_offset_phase3;
@@ -405,6 +477,9 @@ typedef struct
     /* test_mode: 0=normal, 1=forced bench start. See RectifierCtrl_t's own
      * comment (ups_control.h) and Rectifier_Step()/BuckBoost_Step(). */
     uint16_t rect_test_mode;
+    /* Global open-loop bench command, relayed separately so the rectifier
+     * does not silently remain in closed-loop while the inverter obeys it. */
+    uint16_t rect_open_loop;
 
     /* =========================================================================
      * RECTIFIER PID PARAMETERS  (from Rect PID group)

@@ -38,6 +38,7 @@
 #include "../include/F28P65x_Device.h"
 #include "../include/ups_metering.h"
 #include "../include/ipc_shared.h"
+#include "../include/modbus_regs.h"
 #include <string.h>
 
 /* State names for Modbus/HMI */
@@ -74,6 +75,7 @@ static uint16_t s_reset_cmd      = 0U;     /* Fault reset command            */
 
 extern volatile uint16_t g_pending_cmd;
 extern RectSeqCtrl_t     g_rectseq;
+extern void ProtLogic_ResetFaults(void);
 
 /* GPIO ownership: rectifier input contactors (85/86) and output
  * contactor/STSW (34/17/48) are all CPU2-owned now. This file only sets
@@ -111,6 +113,13 @@ void Seq_Step(SequencerState_t *state,
               Cpu2ToCpu1_t         *cmd,
               uint32_t             cpu2_fault_flags)
 {
+    uint32_t local_cpu1_faults = cpu1->fault_flags & CPU1_FAULT_STAGE_LOCAL_MASK;
+    uint32_t local_cpu1_faults_ext = cpu1->fault_flags_ext & CPU1_FAULT2_STAGE_LOCAL_MASK;
+    uint32_t global_cpu1_faults = cpu1->fault_flags & ~CPU1_FAULT_STAGE_LOCAL_MASK;
+    uint32_t global_cpu1_faults_ext = cpu1->fault_flags_ext & ~CPU1_FAULT2_STAGE_LOCAL_MASK;
+    uint32_t local_cpu2_faults = cpu2_fault_flags & CPU2_FAULT_STAGE_LOCAL_MASK;
+    uint32_t global_cpu2_faults = cpu2_fault_flags & ~CPU2_FAULT_STAGE_LOCAL_MASK;
+    uint16_t local_reset_issued = 0U;
     /* cmd_start_rectifier/cmd_stop_rectifier are no longer written here --
      * the rectifier precharge sequencer is local to CPU2 now, driven
      * directly via g_rectseq.enable_req below (see ipc_shared.h). */
@@ -118,8 +127,27 @@ void Seq_Step(SequencerState_t *state,
     cmd->cmd_stop_inverter   = 0U;
     cmd->cmd_start_bb        = 0U;
     cmd->cmd_stop_bb         = 0U;
+    cmd->cmd_stop_dcbal      = 0U;
     cmd->cmd_fault_reset     = 0U;
     cmd->cmd_emergency_stop  = 0U;
+
+    /* Stage-local faults leave the overall UPS sequencer alive, so their
+     * reset must be handled outside the SEQ_FAULT case. */
+    if(s_reset_cmd && ((local_cpu1_faults != 0UL) ||
+                       (local_cpu1_faults_ext != 0UL) ||
+                       (local_cpu2_faults != 0UL)) &&
+       (global_cpu1_faults == 0UL) &&
+       (global_cpu1_faults_ext == 0UL) &&
+       (global_cpu2_faults == 0UL) && (*state != SEQ_FAULT))
+    {
+        s_reset_cmd = 0U;
+        ProtLogic_ResetFaults();
+        cpu2_fault_flags &= ~CPU2_FAULT_STAGE_LOCAL_MASK;
+        local_cpu2_faults = 0UL;
+        local_reset_issued = 1U;
+        cmd->cmd_fault_reset = 1U;
+        g_pending_cmd = 1U;
+    }
 
     /* -----------------------------------------------------------------------
      * Autonomous rectifier + battery-charging policy -- runs every tick,
@@ -134,7 +162,8 @@ void Seq_Step(SequencerState_t *state,
      * SEQ_BATT_MODE has it in DISCHARGE mode instead (driven by
      * ApplyCpu2StageState() on CPU1, reacting to that seq_state).
      * -------------------------------------------------------------------- */
-    if(*state != SEQ_INIT && *state != SEQ_FAULT)
+    if((*state != SEQ_INIT) && (*state != SEQ_FAULT) &&
+       (g_mb_op_mode.open_loop == 0U))
     {
         g_rectseq.enable_req = 1U;
         /* vdc_ref_V is deliberately NOT written here. Rectifier_Init() on
@@ -186,7 +215,11 @@ void Seq_Step(SequencerState_t *state,
          * pass through almost immediately.
          * ------------------------------------------------------------- */
         case SEQ_IDLE:
-            if(s_start_cmd)
+            /* test_mode==1 is an explicit forced bench-start request.  It
+             * must produce inverter PWM without requiring a second HMI
+             * Start command; all real stage-local and global trips remain
+             * active and are enforced below. */
+            if(s_start_cmd || (g_mb_inv_user.test_mode == 1U))
             {
                 s_start_cmd = 0U;
                 next_state = SEQ_RECT_STARTING;
@@ -209,14 +242,16 @@ void Seq_Step(SequencerState_t *state,
              * inside rect_sequencer.c itself (precharge_fail_latched), so
              * RECT_SEQ_TRIP is guaranteed within its own bounded worst
              * case; this just has to notice it. */
-            if(g_rectseq.state == RECT_SEQ_RUNNING)
+            /* Inverter test mode is an explicit no-power bench path. Treat
+             * the DC bus as qualified so the sequence can reach
+             * SEQ_INV_STARTING without grid/precharge. CPU1 publishes the
+             * matching DC_BUS_OK status qualification in test mode. */
+            if((g_mb_inv_user.test_mode == 1U) ||
+               ((g_mb_op_mode.open_loop != 0U) &&
+                ((cpu1->status_flags & CPU1_STATUS_DC_BUS_OK) != 0UL)) ||
+               (g_rectseq.state == RECT_SEQ_RUNNING))
             {
                 next_state = SEQ_DC_BUS_OK;
-                s_state_timer_ms = 0U;
-            }
-            else if(g_rectseq.state == RECT_SEQ_TRIP)
-            {
-                next_state = SEQ_FAULT;
                 s_state_timer_ms = 0U;
             }
             break;
@@ -238,7 +273,13 @@ void Seq_Step(SequencerState_t *state,
          * INV_STARTING: Inverter on, wait for output voltage to reach ref
          * ------------------------------------------------------------- */
         case SEQ_INV_STARTING:
-            if(m->vout_avg_rms_V >= OUTPUT_VOLT_OK_V)
+            /* Test mode bypasses only the voltage qualification. CPU1 must
+             * still confirm that the inverter controller/PWM was actually
+             * enabled; a local inverter DSAT deliberately holds this state
+             * until the fault is reset and the stage can restart. */
+            if(((cpu1->status_flags & CPU1_STATUS_INV_RUNNING) != 0UL) &&
+               ((g_mb_inv_user.test_mode == 1U) ||
+                (m->vout_avg_rms_V >= OUTPUT_VOLT_OK_V)))
             {
                 /* Output OK -- BypassTransferStep() (main_cpu1.c) closes the
                  * real output contactor on its own once it sees g_inv.enabled
@@ -250,7 +291,11 @@ void Seq_Step(SequencerState_t *state,
                 next_state = SEQ_NORMAL;
                 s_state_timer_ms = 0U;
             }
-            else if(s_state_timer_ms > SEQ_INV_START_TIMEOUT_MS)
+            else if((g_mb_inv_user.test_mode != 1U) &&
+                    ((cpu1->fault_flags & CPU1_FAULT_INV_LOCAL_MASK) == 0UL) &&
+                    ((cpu1->fault_flags_ext & CPU1_FAULT2_WOUND_OT_INV) == 0UL) &&
+                    ((cpu2_fault_flags & CPU2_FAULT_INV_LOCAL_MASK) == 0UL) &&
+                    (s_state_timer_ms > SEQ_INV_START_TIMEOUT_MS))
             {
                 next_state = SEQ_FAULT;
                 s_state_timer_ms = 0U;
@@ -263,7 +308,8 @@ void Seq_Step(SequencerState_t *state,
          * ------------------------------------------------------------- */
         case SEQ_NORMAL:
             /* Mains failure detection */
-            if(m->vin_avg_rms_V < INPUT_VOLT_LOST_V)
+            if((g_mb_inv_user.test_mode != 1U) &&
+               (m->vin_avg_rms_V < INPUT_VOLT_LOST_V))
             {
                 /* Mains lost – inverter continues from battery. The
                  * rectifier itself keeps enable_req=1 (autonomous policy
@@ -281,7 +327,9 @@ void Seq_Step(SequencerState_t *state,
                 s_state_timer_ms = 0U;
             }
             /* Battery low warning */
-            if(m->batt_soc_pct < BATT_LOW_SOC_PCT && m->batt_soc_pct > 0.0f)
+            if((g_mb_inv_user.test_mode != 1U) &&
+               (m->batt_soc_pct < BATT_LOW_SOC_PCT) &&
+               (m->batt_soc_pct > 0.0f))
             {
                 next_state = SEQ_BATT_LOW;
             }
@@ -433,9 +481,20 @@ void Seq_Step(SequencerState_t *state,
              * autonomous policy above (its *state==SEQ_FAULT exclusion). */
             cmd->cmd_emergency_stop = 1U;
             g_pending_cmd = 1U;
-            if(s_reset_cmd)
+            /* TEST_MODE mirrors the reference firmware's forced bench-start
+             * behavior: a sequencing timeout with no corresponding fault bit
+             * must not leave the UPS permanently stuck in FAULT. Auto-recover
+             * only when every real CPU1/CPU2 hardware/software fault word is
+             * clear. */
+            if(s_reset_cmd ||
+               (((g_mb_rect_user.test_mode == 1U) ||
+                 (g_mb_inv_user.test_mode == 1U)) &&
+                (cpu1->fault_flags == 0UL) &&
+                (cpu1->fault_flags_ext == 0UL) &&
+                (cpu2_fault_flags == 0UL)))
             {
                 s_reset_cmd = 0U;
+                ProtLogic_ResetFaults();
                 cmd->cmd_fault_reset    = 1U;
                 cmd->cmd_emergency_stop = 0U;
                 g_pending_cmd = 1U;
@@ -453,6 +512,48 @@ void Seq_Step(SequencerState_t *state,
             break;
     }
 
+    /* Re-assert local stops after state actions, which may have requested a
+     * start during this tick. Never emit simultaneous start and stop. */
+    if((local_reset_issued == 0U) &&
+       (((cpu1->fault_flags & CPU1_FAULT_INV_LOCAL_MASK) != 0UL) ||
+       ((cpu1->fault_flags_ext & CPU1_FAULT2_WOUND_OT_INV) != 0UL) ||
+       ((cpu2_fault_flags & CPU2_FAULT_INV_LOCAL_MASK) != 0UL)))
+    {
+        cmd->cmd_start_inverter = 0U;
+        cmd->cmd_stop_inverter = 1U;
+        g_pending_cmd = 1U;
+    }
+    /* Battery OV/UV is mode-directional in the reference (UPS_Rect_P65x
+     * sm_rec.c): the charger trip checks Batt_OV but never Batt_Low_Trip
+     * (charging a low battery is the intended behavior), and the booster/
+     * discharge trip checks Batt_Low_Trip but never Batt_OV. *state ==
+     * SEQ_BATT_MODE is exactly what drives CPU1's g_bb into a discharge
+     * mode via ApplyCpu2StageState() (main_cpu1.c), so it doubles here as
+     * the charge/discharge selector without any extra IPC field. BB_OT is
+     * unconditional either way -- ref's FW1.BB_OT_Trip appears in both the
+     * charger (sm_rec.c:368) and booster (sm_rec.c:425) trip conditions. */
+    {
+        uint32_t bb_batt_irrelevant = (*state == SEQ_BATT_MODE) ?
+            CPU2_FAULT_BATT_OV : CPU2_FAULT_BATT_UV;
+        if((local_reset_issued == 0U) &&
+           (((cpu1->fault_flags & CPU1_FAULT_BB_LOCAL_MASK) != 0UL) ||
+           ((cpu1->fault_flags_ext & CPU1_FAULT2_WOUND_OT_BB) != 0UL) ||
+           ((cpu2_fault_flags & (CPU2_FAULT_BB_LOCAL_MASK & ~bb_batt_irrelevant)) != 0UL)))
+        {
+            cmd->cmd_start_bb = 0U;
+            cmd->cmd_stop_bb = 1U;
+            g_pending_cmd = 1U;
+        }
+    }
+    if((local_reset_issued == 0U) &&
+       (((cpu1->fault_flags & CPU1_FAULT_DCBAL_LOCAL_MASK) != 0UL) ||
+       ((cpu1->fault_flags_ext & CPU1_FAULT2_WOUND_OT_DCBAL) != 0UL) ||
+       ((cpu2_fault_flags & CPU2_FAULT_DCBAL_LOCAL_MASK) != 0UL)))
+    {
+        cmd->cmd_stop_dcbal = 1U;
+        g_pending_cmd = 1U;
+    }
+
     /* Consolidated fault check -- covers both CPU1's hardware faults
      * (relayed via IPC) and CPU2's own independent fault detection
      * (ProtLogic_Step(), ISR_CPU2_TIMER0 -- DC OV/UV, input/output OV/UV,
@@ -466,8 +567,11 @@ void Seq_Step(SequencerState_t *state,
      * silently left showing "IDLE". Applied uniformly to every state
      * except the terminal ones where it's meaningless (already in FAULT,
      * or still establishing the CPU1 IPC link in INIT). */
-    if(((cpu1->fault_flags || cpu1->fault_flags_ext || cpu2_fault_flags ||
-         (g_rectseq.state == RECT_SEQ_TRIP))) &&
+    if(((global_cpu1_faults || global_cpu1_faults_ext || global_cpu2_faults ||
+         ((g_rectseq.state == RECT_SEQ_TRIP) &&
+          (g_mb_rect_user.test_mode != 1U) &&
+          ((cpu1->fault_flags & CPU1_FAULT_RECT_LOCAL_MASK) == 0UL) &&
+          ((cpu2_fault_flags & CPU2_FAULT_RECT_LOCAL_MASK) == 0UL)))) &&
        *state != SEQ_FAULT && *state != SEQ_INIT)
     {
         next_state = SEQ_FAULT;

@@ -64,7 +64,7 @@ These flags are reported in `Cpu1ToCpu2Data.fault_flags` and latched in `g_cpu1_
 | 17 | `0x00020000` | `CPU1_FAULT_CPU2_COMMS_LOSS` | CPU2 communication loss. Set when CPU2 heartbeat is missed for more than 200 ms. |
 | 18 | `0x00040000` | `CPU1_FAULT_PRECHARGE_FAIL` | Rectifier soft-start precharge failed. Set when DC bus does not reach the precharge threshold before the rectifier precharge timeout. |
 | 19 | `0x00080000` | `CPU1_FAULT_EPO` | Emergency power-off input asserted. |
-| 20 | `0x00100000` | `CPU1_FAULT_WOUND_OT_RECT` | Rectifier winding over-temperature input asserted. |
+| 20 | `0x00100000` | `CPU1_FAULT_WOUND_OT_RECT` | Rectifier winding over-temperature; stops only rectifier PWM. |
 | 21 | `0x00200000` | `CPU1_FAULT_FAN_FAIL_1` | Fan 1 failure input asserted. |
 | 22 | `0x00400000` | `CPU1_FAULT_FAN_FAIL_BB` | Buck-boost fan failure input asserted. |
 | 23 | `0x00800000` | `CPU1_FAULT_OUT_UV` | Sustained output undervoltage trip. Set when any output phase peak is below the configured UV threshold after the 10 s startup inhibit and configured confirmation delay. |
@@ -84,3 +84,5 @@ These flags are reported in `Cpu1ToCpu2Data.fault_flags` and latched in `g_cpu1_
 - `Prot_Reset()` does not automatically re-enable PWM outputs.
 - The rectifier sequencer enters `RECT_SEQ_TRIP` when any CPU1 fault is latched while the sequencer is active. Recovery is manual through CPU2 fault reset, or automatic if `auto_retry` is enabled.
 
+Extended CPU1 fault register 80 uses bit 0 for buck-boost winding OT and bit 1
+for inverter winding OT. These faults stop only their corresponding PWM stage.

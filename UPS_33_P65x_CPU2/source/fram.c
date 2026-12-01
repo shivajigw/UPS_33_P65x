@@ -7,27 +7,23 @@
  * SPI: SPIA (GPIO54 MOSI/PICO, GPIO59 MISO/POCI, GPIO56 CLK)
  * CS:  GPIO57 (pin102) – active low
  *
- * SPI configuration: Mode 1 (CPOL=0, CPHA=1), 8-bit, master, 500 kHz.
+ * SPI configuration: Mode 1 (CPOL=0, CPHA=1), 8-bit, master, 400 kHz.
  * This matches the proven AHF_P65x FRAM driver used on the same C2000
  * platform.  The RTC is explicitly deselected before each FRAM transaction.
  * Non-FIFO blocking transfers — one byte at a time, left-justified in 16-bit
  * SPITXBUF (C28x has no native uint8_t).
  *
  * FRAM address map:
- *   0x0000 – 0x0003 : Header (magic 0xA55A + CRC-16)
- *   0x0004 – 0x0FA3 : MbParams_t holding registers (2000 × 2 = 4000 bytes)
+ *   0x0000 – 0x0003 : Header (map magic + format word)
+ *   0x0004 – 0x04A1 : Compact parameter image (591 × 2 = 1182 bytes)
  *   0x1000 – 0x15FF : Fault log ring buffer (32 × 48 bytes = 1536 bytes)
  *   0x2000 –        : Reserved
  *
- * Integrity: magic word 0xA55A at bytes 0-1, CRC-16/CCITT (poly=0x1021,
- * init=0xFFFF) at bytes 2-3 over the entire register data. On load, if magic
- * or CRC fails, factory defaults are applied and FRAM is overwritten.
- *
  * FRAM operations:
  *   FRAM_Init()          : Configure SPIA, SPI loopback self-test, flush stale RX
- *   FRAM_LoadParams()    : Load MbParams_t from FRAM; validate magic+CRC
- *   FRAM_BackupParams()  : Save MbParams_t with magic+CRC header (call from
- *                          background loop, NOT from ISR — ~64 ms at 500 kHz)
+ *   FRAM_LoadParams()    : Load the compact parameter image
+ *   FRAM_BackupParams()  : Save the compact parameter image (call from
+ *                          background loop, NOT from ISR)
  *   FRAM_WriteFaultLog() : Append fault entry to FRAM ring buffer
  ******************************************************************************/
 
@@ -54,7 +50,7 @@ uint16_t g_spi_timeout_count = 0U;
 uint16_t g_fram_last_magic = 0U;
 uint16_t g_fram_last_stored_crc = 0U;
 uint16_t g_fram_last_computed_crc = 0U;
-uint16_t g_fram_load_status = 0U;    /* 1=valid, 2=spi fail, 3=magic fail, 4=crc fail, 5=blank id */
+uint16_t g_fram_load_status = 0U;    /* 1=valid, 2=spi fail, 3=format fail, 5=blank id */
 
 /* ============================================================================
  * CONSTANTS
@@ -69,16 +65,53 @@ uint16_t g_fram_load_status = 0U;    /* 1=valid, 2=spi fail, 3=magic fail, 4=crc
 #define FRAM_CMD_WRITE          0x02U
 
 /* FRAM address layout */
-#define FRAM_ADDR_HEADER        0x0000U  /* magic(2B) + crc(2B) = 4 bytes      */
-#define FRAM_ADDR_PARAMS        0x0004U  /* MbParams_t regs: 2000×2 = 4000 B   */
+#define FRAM_ADDR_HEADER        0x0000U  /* Map magic word                      */
+#define FRAM_ADDR_FORMAT        0x0002U  /* Parameter-map format marker          */
+#define FRAM_ADDR_PARAMS        0x0004U  /* Compact parameter register image     */
 #define FRAM_ADDR_FAULT_LOG     0x1000U  /* Fault log ring: 32×48 = 1536 B     */
 
-#define FRAM_MAGIC              0xA65AU  /* Valid-data sentinel for current map  */
+#define FRAM_MAGIC              0xA65CU  /* Parameter-map sentinel               */
+#define FRAM_FORMAT_DIRECT      0x0001U  /* Direct compact image, no data CRC    */
+#define FRAM_PARAM_GROUP_COUNT  20U
+#define FRAM_MAX_GROUP_REGS     48U
 #define FRAM_FORCE_FACTORY_DEFAULTS 0U   /* 1 = ignore stored FRAM and use defaults */
 
 #define FRAM_FAULT_ENTRY_BYTES  48U
 #define SPIA_TIMEOUT_COUNT      50000UL
 static uint16_t s_fault_idx = 0U;
+
+typedef struct
+{
+    uint16_t base;
+    uint16_t count;  /* Active fields plus this group's configured reserve. */
+} FramParamGroup_t;
+
+static const FramParamGroup_t s_param_groups[FRAM_PARAM_GROUP_COUNT] =
+{
+    { MB_BASE_IDENTITY,      MB_BASE_VERSION      - MB_BASE_IDENTITY },
+    { MB_BASE_VERSION,       MB_BASE_INV_NOMINAL  - MB_BASE_VERSION },
+    { MB_BASE_INV_NOMINAL,   MB_BASE_INV_USER     - MB_BASE_INV_NOMINAL },
+    { MB_BASE_INV_USER,      MB_BASE_INV_CAL      - MB_BASE_INV_USER },
+    { MB_BASE_INV_CAL,       MB_BASE_INV_OFF_CAL  - MB_BASE_INV_CAL },
+    { MB_BASE_INV_OFF_CAL,   MB_BASE_INV_ALARM    - MB_BASE_INV_OFF_CAL },
+    { MB_BASE_INV_ALARM,     MB_BASE_INV_HARM     - MB_BASE_INV_ALARM },
+    { MB_BASE_INV_HARM,      MB_BASE_INV_PID      - MB_BASE_INV_HARM },
+    { MB_BASE_INV_PID,       MB_BASE_OP_MODE      - MB_BASE_INV_PID },
+    { MB_BASE_OP_MODE,       MB_BASE_INV_EXPERT   - MB_BASE_OP_MODE },
+    { MB_BASE_INV_EXPERT,    MB_BASE_RECT_NOMINAL - MB_BASE_INV_EXPERT },
+    { MB_BASE_RECT_NOMINAL,  MB_BASE_RECT_USER    - MB_BASE_RECT_NOMINAL },
+    { MB_BASE_RECT_USER,     MB_BASE_RECT_CAL     - MB_BASE_RECT_USER },
+    { MB_BASE_RECT_CAL,      MB_BASE_RECT_ADC_CAL - MB_BASE_RECT_CAL },
+    { MB_BASE_RECT_ADC_CAL,  MB_BASE_RECT_ALARM   - MB_BASE_RECT_ADC_CAL },
+    { MB_BASE_RECT_ALARM,    MB_BASE_RECT_HARM    - MB_BASE_RECT_ALARM },
+    { MB_BASE_RECT_HARM,     MB_BASE_RECT_PID     - MB_BASE_RECT_HARM },
+    { MB_BASE_RECT_PID,      MB_BASE_RECT_OP_MODE - MB_BASE_RECT_PID },
+    { MB_BASE_RECT_OP_MODE,  MB_BASE_RECT_EXPERT  - MB_BASE_RECT_OP_MODE },
+    { MB_BASE_RECT_EXPERT,   MB_PARAM_REGS        - MB_BASE_RECT_EXPERT }
+};
+
+uint16_t FRAM_ReadParamRange(uint16_t start_reg, uint16_t count,
+                             uint16_t *values);
 
 /* FRAM and the RTC (RTC_ds1390_driver.c) share this SPI bus (SPIA). Matches
  * the setup/hold margin RTC_ds1390_driver.c's own RTC_CS_LOW()/RTC_CS_HIGH()
@@ -89,11 +122,40 @@ static uint16_t s_fault_idx = 0U;
 #define FRAM_CS_SETUP_US        2U
 #define FRAM_CS_HOLD_US         20U
 
+/* SPIA is shared with the DS1390 RTC.  The RTC uses Mode 0 and reconfigures
+ * SPIA whenever it is accessed; the FRAM requires Mode 1.  Reclaim and
+ * configure the bus before every FRAM transaction so an RTC read cannot leave
+ * subsequent parameter reads/writes running with the wrong clock phase. */
+static void FRAM_ConfigureBus(void)
+{
+    GPIO_writePin(RTC_CS_PIN, 1U);
+    GPIO_writePin(FRAM_CS_PIN, 1U);
+
+    SPI_disableModule(SPIA_BASE);
+    SPI_setConfig(SPIA_BASE,
+                  (uint32_t)(DEVICE_SYSCLK_FREQ / 4U),
+                  SPI_PROT_POL0PHA1,
+                  SPI_MODE_CONTROLLER,
+                  400000UL,
+                  8U);
+    SPI_setPTESignalPolarity(SPIA_BASE, SPI_PTE_ACTIVE_LOW);
+    SPI_disableFIFO(SPIA_BASE);
+    SPI_disableLoopback(SPIA_BASE);
+    SPI_setEmulationMode(SPIA_BASE, SPI_EMULATION_STOP_MIDWAY);
+    SPI_enableModule(SPIA_BASE);
+
+    if((HWREGH(SPIA_BASE + SPI_O_STS) & SPI_STS_INT_FLAG) != 0U)
+    {
+        (void)HWREGH(SPIA_BASE + SPI_O_RXBUF);
+    }
+}
+
 /* ============================================================================
  * CS HELPERS
  * ========================================================================== */
 static inline void FRAM_CS_Low(void)
 {
+    FRAM_ConfigureBus();
     GPIO_writePin(RTC_CS_PIN, 1U);
     DEVICE_DELAY_US(FRAM_CS_HOLD_US);
     GPIO_writePin(FRAM_CS_PIN, 0U);
@@ -116,44 +178,6 @@ static uint16_t SPIA_Xfer(uint16_t tx)
 {
     SPI_writeDataBlockingNonFIFO(SPIA_BASE, (tx & 0x00FFU) << 8U);
     return SPI_readDataBlockingNonFIFO(SPIA_BASE) & 0x00FFU;
-}
-
-/* ============================================================================
- * CRC-16/CCITT  poly=0x1021, init=0xFFFF
- * ========================================================================== */
-static uint16_t crc16_update(uint16_t crc, uint16_t byte)
-{
-    uint16_t i;
-    crc ^= (byte & 0x00FFU) << 8U;
-    for(i = 0U; i < 8U; i++)
-    {
-        if(crc & 0x8000U)
-            crc = (uint16_t)((crc << 1U) ^ 0x1021U);
-        else
-            crc = (uint16_t)(crc << 1U);
-    }
-    return crc;
-}
-
-/* AHF-compatible CRC over the complete stored byte image, with CRC bytes zero. */
-static uint16_t crc16_param_image(uint16_t magic)
-{
-    uint16_t crc = 0xFFFFU;
-    uint16_t i;
-
-    crc = crc16_update(crc, (magic >> 8U) & 0xFFU);
-    crc = crc16_update(crc, magic & 0xFFU);
-    crc = crc16_update(crc, 0U);
-    crc = crc16_update(crc, 0U);
-
-    for(i = 0U; i < MB_TOTAL_REGS; i++)
-    {
-        uint16_t *ptr = MB_RegPtr(i);
-        uint16_t  val = ptr ? *ptr : 0U;
-        crc = crc16_update(crc, (val >> 8U) & 0xFFU);
-        crc = crc16_update(crc, val & 0xFFU);
-    }
-    return crc;
 }
 
 static void FRAM_SendAddr(uint16_t addr)
@@ -232,33 +256,6 @@ static uint16_t FRAM_WriteVerifiedWord(uint16_t addr, uint16_t value)
     }
 
     return 0U;
-}
-
-static uint16_t FRAM_ComputeStoredParamsCrc(uint16_t magic)
-{
-    uint16_t i;
-    uint16_t crc = 0xFFFFU;
-
-    crc = crc16_update(crc, (magic >> 8U) & 0xFFU);
-    crc = crc16_update(crc, magic & 0xFFU);
-    crc = crc16_update(crc, 0U);
-    crc = crc16_update(crc, 0U);
-
-    FRAM_CS_Low();
-    SPIA_Xfer(FRAM_CMD_READ);
-    FRAM_SendAddr(FRAM_ADDR_PARAMS);
-
-    for(i = 0U; i < MB_TOTAL_REGS; i++)
-    {
-        uint16_t hi = SPIA_Xfer(0U);
-        uint16_t lo = SPIA_Xfer(0U);
-
-        crc = crc16_update(crc, hi);
-        crc = crc16_update(crc, lo);
-    }
-
-    FRAM_CS_High();
-    return crc;
 }
 
 /* ============================================================================
@@ -367,14 +364,15 @@ static void FRAM_SetDefaults(void)
     /* --- Inv PID defaults ------------------------------------------------- */
     {
         MbInvPid_t *p = &g_mb_inv_pid;
-        p->op_v_pos_iq.kp = 1000; p->op_v_pos_iq.ki = 10;
-        p->op_v_pos_iq.kd = 0;    p->op_v_pos_iq.out_max = 1000; p->op_v_pos_iq.out_min = -1000;
-        p->op_v_pos_id.kp = 1000; p->op_v_pos_id.ki = 10;
-        p->op_v_pos_id.kd = 0;    p->op_v_pos_id.out_max = 1000; p->op_v_pos_id.out_min = -1000;
-        p->op_v_neg_iq.kp = 500;  p->op_v_neg_iq.ki = 5;
-        p->op_v_neg_iq.kd = 0;    p->op_v_neg_iq.out_max = 1000; p->op_v_neg_iq.out_min = -1000;
-        p->op_v_neg_id.kp = 500;  p->op_v_neg_id.ki = 5;
-        p->op_v_neg_id.kd = 0;    p->op_v_neg_id.out_max = 1000; p->op_v_neg_id.out_min = -1000;
+        /* UPS_Inv_P65x GV_OPV defaults: Kp=.4, Ki=.003, clamp +/-0.4 pu. */
+        p->op_v_pos_iq.kp = 400; p->op_v_pos_iq.ki = 3;
+        p->op_v_pos_iq.kd = 0;   p->op_v_pos_iq.out_max = 400; p->op_v_pos_iq.out_min = -400;
+        p->op_v_pos_id.kp = 400; p->op_v_pos_id.ki = 3;
+        p->op_v_pos_id.kd = 0;   p->op_v_pos_id.out_max = 400; p->op_v_pos_id.out_min = -400;
+        p->op_v_neg_iq.kp = 400; p->op_v_neg_iq.ki = 3;
+        p->op_v_neg_iq.kd = 0;   p->op_v_neg_iq.out_max = 400; p->op_v_neg_iq.out_min = -400;
+        p->op_v_neg_id.kp = 400; p->op_v_neg_id.ki = 3;
+        p->op_v_neg_id.kd = 0;   p->op_v_neg_id.out_max = 400; p->op_v_neg_id.out_min = -400;
     }
 
     /* --- Op Mode ---------------------------------------------------------- */
@@ -470,20 +468,21 @@ static void FRAM_SetDefaults(void)
     /* --- Rect PID defaults ------------------------------------------------ */
     {
         MbRectPid_t *p = &g_mb_rect_pid;
-        p->ip_i_pos_iq.kp = 1000; p->ip_i_pos_iq.ki = 10;
-        p->ip_i_pos_iq.kd = 0;    p->ip_i_pos_iq.out_max = 1000; p->ip_i_pos_iq.out_min = -1000;
-        p->ip_i_pos_id.kp = 1000; p->ip_i_pos_id.ki = 10;
-        p->ip_i_pos_id.kd = 0;    p->ip_i_pos_id.out_max = 1000; p->ip_i_pos_id.out_min = -1000;
-        p->ip_i_neg_iq.kp = 500;  p->ip_i_neg_iq.ki = 5;
-        p->ip_i_neg_iq.kd = 0;    p->ip_i_neg_iq.out_max = 1000; p->ip_i_neg_iq.out_min = -1000;
-        p->ip_i_neg_id.kp = 500;  p->ip_i_neg_id.ki = 5;
-        p->ip_i_neg_id.kd = 0;    p->ip_i_neg_id.out_max = 1000; p->ip_i_neg_id.out_min = -1000;
-        p->dc_v.kp   = 100; p->dc_v.ki   = 1;
-        p->dc_v.kd   = 0;   p->dc_v.out_max   = 1000; p->dc_v.out_min   = 0;
-        p->batt_v.kp = 500; p->batt_v.ki = 5;
-        p->batt_v.kd = 0;   p->batt_v.out_max = 1000; p->batt_v.out_min = 0;
-        p->batt_i.kp = 500; p->batt_i.ki = 5;
-        p->batt_i.kd = 0;   p->batt_i.out_max = 1000; p->batt_i.out_min = 0;
+        /* UPS_Rect_P65x per-unit PI defaults (raw values are x0.001). */
+        p->ip_i_pos_iq.kp = 600; p->ip_i_pos_iq.ki = 10;
+        p->ip_i_pos_iq.kd = 0;   p->ip_i_pos_iq.out_max = 800; p->ip_i_pos_iq.out_min = -800;
+        p->ip_i_pos_id.kp = 600; p->ip_i_pos_id.ki = 10;
+        p->ip_i_pos_id.kd = 0;   p->ip_i_pos_id.out_max = 600; p->ip_i_pos_id.out_min = -600;
+        p->ip_i_neg_iq.kp = 300; p->ip_i_neg_iq.ki = 3;
+        p->ip_i_neg_iq.kd = 0;   p->ip_i_neg_iq.out_max = 400; p->ip_i_neg_iq.out_min = -400;
+        p->ip_i_neg_id.kp = 300; p->ip_i_neg_id.ki = 3;
+        p->ip_i_neg_id.kd = 0;   p->ip_i_neg_id.out_max = 400; p->ip_i_neg_id.out_min = -400;
+        p->dc_v.kp   = 1300; p->dc_v.ki   = 4;
+        p->dc_v.kd   = 0;    p->dc_v.out_max   = 970; p->dc_v.out_min   = -970;
+        p->batt_v.kp = 800; p->batt_v.ki = 10;
+        p->batt_v.kd = 0;   p->batt_v.out_max = 950; p->batt_v.out_min = 0;
+        p->batt_i.kp = 600; p->batt_i.ki = 50;
+        p->batt_i.kd = 0;   p->batt_i.out_max = 970; p->batt_i.out_min = 0;
     }
 
     /* --- Rect Expert ------------------------------------------------------ */
@@ -504,25 +503,14 @@ static void FRAM_SetDefaults(void)
 /* ============================================================================
  * FRAM_Init
  * Configure SPIA for FRAM:
- *   Mode 1 (CPOL=0, CPHA=1), 500 kHz, 8-bit, non-FIFO.
+ *   Mode 1 (CPOL=0, CPHA=1), 400 kHz, 8-bit, non-FIFO.
  * Runs SPI loopback self-test and flushes any stale RX byte.
  * ========================================================================== */
 void FRAM_Init(void)
 {
-    /* SPIA: Mode 1 (CPOL=0 CPHA=1), master, 500 kHz, 8-bit, non-FIFO.
+    /* SPIA: Mode 1 (CPOL=0 CPHA=1), master, 400 kHz, 8-bit, non-FIFO.
      * LSPCLK = CPU/4 = 50 MHz (set by SysCtl_setLowSpeedClock in Device_init). */
-    SPI_disableModule(SPIA_BASE);
-    SPI_setConfig(SPIA_BASE,
-                  (uint32_t)(DEVICE_SYSCLK_FREQ / 4U),  /* LSPCLK = 50 MHz   */
-                  SPI_PROT_POL0PHA1,                     /* Mode 1            */
-                  SPI_MODE_CONTROLLER,
-                  500000UL,                              /* 500 kHz bit rate  */
-                  8U);                                   /* 8-bit word        */
-    SPI_setPTESignalPolarity(SPIA_BASE, SPI_PTE_ACTIVE_LOW);
-    SPI_disableFIFO(SPIA_BASE);
-    SPI_disableLoopback(SPIA_BASE);
-    SPI_setEmulationMode(SPIA_BASE, SPI_EMULATION_STOP_MIDWAY);
-    SPI_enableModule(SPIA_BASE);
+    FRAM_ConfigureBus();
 
     /* Keep external SPI devices deselected during internal loopback. */
     GPIO_writePin(RTC_CS_PIN, 1U);
@@ -557,14 +545,14 @@ void FRAM_Init(void)
 
 /* ============================================================================
  * FRAM_LoadParams
- * Read 4-byte header (magic + CRC) then all 4000 bytes of register data.
- * Validates magic and CRC. On fail, applies factory defaults to RAM only.
- * FRAM is left untouched so a failed validation does not erase diagnostics.
+ * Load each group directly; parameter data has no stored/computed CRC check.
  * ========================================================================== */
 void FRAM_LoadParams(void)
 {
-    uint16_t i;
-    uint16_t magic, stored_crc, computed_crc;
+    uint16_t group_idx;
+    uint16_t magic;
+    uint16_t format;
+    uint16_t values[FRAM_MAX_GROUP_REGS];
 
     if(g_spi_loopback_result != 1U)
     {
@@ -579,45 +567,45 @@ void FRAM_LoadParams(void)
     return;
 #endif
 
-    /* Read header + registers in one burst transaction */
-    FRAM_CS_Low();
-    SPIA_Xfer(FRAM_CMD_READ);
-    FRAM_SendAddr(FRAM_ADDR_HEADER);
-
-    magic      = (uint16_t)(SPIA_Xfer(0U) << 8U);
-    magic     |= SPIA_Xfer(0U);
-    stored_crc = (uint16_t)(SPIA_Xfer(0U) << 8U);
-    stored_crc|= SPIA_Xfer(0U);
+    magic = FRAM_ReadWord(FRAM_ADDR_HEADER);
+    format = FRAM_ReadWord(FRAM_ADDR_FORMAT);
     g_fram_last_magic = magic;
-    g_fram_last_stored_crc = stored_crc;
 
-    for(i = 0U; i < MB_TOTAL_REGS; i++)
-    {
-        uint16_t hi  = SPIA_Xfer(0U);
-        uint16_t lo  = SPIA_Xfer(0U);
-        uint16_t val = (uint16_t)((hi << 8U) | lo);
-        uint16_t *ptr = MB_RegPtr(i);
-        if(ptr) { *ptr = val; }
-    }
-    FRAM_CS_High();
-
-    /* Validate magic */
-    if(magic != FRAM_MAGIC)
+    if((magic != FRAM_MAGIC) || (format != FRAM_FORMAT_DIRECT))
     {
         FRAM_SetDefaults();
+        /* Migrate an old/blank FRAM image immediately.  Normal Modbus writes
+         * can then remain short, range-local transactions. */
+        FRAM_BackupParams();
         g_fram_load_status = 3U;
         return;
     }
 
-    /* Validate CRC over the AHF-style raw image: magic + zero CRC + registers. */
-    computed_crc = crc16_param_image(magic);
-    g_fram_last_computed_crc = computed_crc;
-    if(computed_crc != stored_crc)
+    FRAM_SetDefaults();
+
+    for(group_idx = 0U; group_idx < FRAM_PARAM_GROUP_COUNT; group_idx++)
     {
-        FRAM_SetDefaults();
-        g_fram_load_status = 4U;
-        return;
+        uint16_t i;
+        const FramParamGroup_t *group = &s_param_groups[group_idx];
+
+        FRAM_CS_Low();
+        SPIA_Xfer(FRAM_CMD_READ);
+        FRAM_SendAddr((uint16_t)(FRAM_ADDR_PARAMS + (group->base * 2U)));
+        for(i = 0U; i < group->count; i++)
+        {
+            uint16_t hi = SPIA_Xfer(0U);
+            uint16_t lo = SPIA_Xfer(0U);
+            values[i] = (uint16_t)((hi << 8U) | lo);
+        }
+        FRAM_CS_High();
+
+        for(i = 0U; i < group->count; i++)
+        {
+            uint16_t *ptr = MB_RegPtr((uint16_t)(group->base + i));
+            if(ptr != NULL) { *ptr = values[i]; }
+        }
     }
+
     /* Reject an all-zero identity block. This can happen if a previous debug
      * build saved blank RAM with a valid CRC. */
     if((g_mb_identity.product_id == 0U) &&
@@ -625,72 +613,110 @@ void FRAM_LoadParams(void)
        (g_mb_identity.serial_no == 0U))
     {
         FRAM_SetDefaults();
+        FRAM_BackupParams();
         g_fram_load_status = 5U;
         return;
     }
+
+    g_fram_last_stored_crc = 0U;
+    g_fram_last_computed_crc = 0U;
     g_fram_load_status = 1U;
-    /* else: valid data already loaded into individual group globals */
 }
 
 /* ============================================================================
  * FRAM_BackupParams
- * Write magic + CRC-16 header followed by all 4000 bytes of register data.
+ * Write the compact parameter image. The magic is
+ * committed last so an interrupted backup is rejected on the next boot.
  *
- * IMPORTANT: Do NOT call from an ISR. At 500 kHz this takes ~64 ms.
+ * IMPORTANT: Do NOT call from an ISR.
  * Call from the background loop when g_fram_backup_req flag is set.
  * ========================================================================== */
 void FRAM_BackupParams(void)
 {
     uint16_t i;
-    uint16_t crc = crc16_param_image(FRAM_MAGIC);
 
-    FRAM_WriteEnable();
-    FRAM_CS_Low();
-    SPIA_Xfer(FRAM_CMD_WRITE);
-    FRAM_SendAddr(FRAM_ADDR_HEADER);
+    /* Use verified word transactions.  A single long WRITE transaction can
+     * monopolize the shared FRAM/RTC SPI bus and block the Modbus response. */
+    if(FRAM_WriteVerifiedWord(FRAM_ADDR_HEADER, 0U) == 0U) { return; }
+    if(FRAM_WriteVerifiedWord(FRAM_ADDR_FORMAT, FRAM_FORMAT_DIRECT) == 0U) { return; }
 
-    /* Header: magic + CRC */
-    SPIA_Xfer((uint16_t)((FRAM_MAGIC >> 8U) & 0xFFU));
-    SPIA_Xfer((uint16_t)(FRAM_MAGIC & 0xFFU));
-    SPIA_Xfer((uint16_t)((crc >> 8U) & 0xFFU));
-    SPIA_Xfer((uint16_t)(crc & 0xFFU));
-
-    /* Register data */
-    for(i = 0U; i < MB_TOTAL_REGS; i++)
+    for(i = 0U; i < MB_PARAM_REGS; i++)
     {
         uint16_t *ptr = MB_RegPtr(i);
         uint16_t val  = ptr ? *ptr : 0U;
-        SPIA_Xfer((uint16_t)(val >> 8U));
-        SPIA_Xfer((uint16_t)(val & 0xFFU));
+        uint16_t addr = (uint16_t)(FRAM_ADDR_PARAMS + (i * 2U));
+
+        if(FRAM_WriteVerifiedWord(addr, val) == 0U) { return; }
+
+        if((i & 0x001FU) == 0x001FU)
+        {
+            SysCtl_serviceWatchdog();
+        }
     }
-    FRAM_CS_High();
+
+    (void)FRAM_WriteVerifiedWord(FRAM_ADDR_HEADER, FRAM_MAGIC);
 }
 
 uint16_t FRAM_ReadParamReg(uint16_t reg_addr)
 {
-    if(reg_addr >= MB_TOTAL_REGS)
+    uint16_t value;
+
+    if(FRAM_ReadParamRange(reg_addr, 1U, &value) == 0U)
     {
         return 0U;
     }
 
-    return FRAM_ReadWord((uint16_t)(FRAM_ADDR_PARAMS + (reg_addr * 2U)));
+    return value;
+}
+
+uint16_t FRAM_ReadParamRange(uint16_t start_reg, uint16_t count,
+                             uint16_t *values)
+{
+    uint16_t i;
+
+    if((values == NULL) ||
+       (count == 0U) ||
+       (start_reg >= MB_PARAM_REGS) ||
+       (((uint32_t)start_reg + (uint32_t)count) > (uint32_t)MB_PARAM_REGS))
+    {
+        return 0U;
+    }
+
+    /* Read adjacent registers under one chip-select assertion.  Besides being
+     * faster, this prevents the stale/duplicate data seen when FC03 issued a
+     * separate SPI transaction for every register in a multi-register read. */
+    FRAM_CS_Low();
+    SPIA_Xfer(FRAM_CMD_READ);
+    FRAM_SendAddr((uint16_t)(FRAM_ADDR_PARAMS + (start_reg * 2U)));
+    for(i = 0U; i < count; i++)
+    {
+        uint16_t hi = SPIA_Xfer(0U);
+        uint16_t lo = SPIA_Xfer(0U);
+        values[i] = (uint16_t)((hi << 8U) | lo);
+    }
+    FRAM_CS_High();
+
+    return 1U;
 }
 
 uint16_t FRAM_WriteParamRange(uint16_t start_reg, uint16_t count)
 {
     uint16_t i;
-    uint16_t crc;
 
     if((count == 0U) ||
-       (start_reg >= MB_TOTAL_REGS) ||
-       (((uint32_t)start_reg + (uint32_t)count) > (uint32_t)MB_TOTAL_REGS))
+       (start_reg >= MB_PARAM_REGS) ||
+       (((uint32_t)start_reg + (uint32_t)count) > (uint32_t)MB_PARAM_REGS))
     {
         return 0U;
     }
 
-    if(FRAM_WriteVerifiedWord(FRAM_ADDR_HEADER, 0U) == 0U)
+    /* Initialize the complete direct-image format once. */
+    if((FRAM_ReadWord(FRAM_ADDR_HEADER) != FRAM_MAGIC) ||
+       (FRAM_ReadWord(FRAM_ADDR_FORMAT) != FRAM_FORMAT_DIRECT))
     {
-        return 0U;
+        FRAM_BackupParams();
+        return ((FRAM_ReadWord(FRAM_ADDR_HEADER) == FRAM_MAGIC) &&
+                (FRAM_ReadWord(FRAM_ADDR_FORMAT) == FRAM_FORMAT_DIRECT)) ? 1U : 0U;
     }
 
     for(i = 0U; i < count; i++)
@@ -703,18 +729,6 @@ uint16_t FRAM_WriteParamRange(uint16_t start_reg, uint16_t count)
         {
             return 0U;
         }
-    }
-
-    crc = FRAM_ComputeStoredParamsCrc(FRAM_MAGIC);
-
-    if(FRAM_WriteVerifiedWord((uint16_t)(FRAM_ADDR_HEADER + 2U), crc) == 0U)
-    {
-        return 0U;
-    }
-
-    if(FRAM_WriteVerifiedWord(FRAM_ADDR_HEADER, FRAM_MAGIC) == 0U)
-    {
-        return 0U;
     }
 
     return 1U;

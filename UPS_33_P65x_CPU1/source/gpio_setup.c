@@ -258,17 +258,14 @@ void GPIO_Setup(void)
     GPIO_setPinConfig(GPIO_99_GPIO99); GPIO_setDirectionMode(99U, GPIO_DIR_MODE_IN);
     GPIO_setPullUp(99U, GPIO_PULL_UP_EN);   /* pin 17  – DI BB Wound OT              */
 
-    GPIO_setPinConfig(GPIO_83_GPIO83); GPIO_setDirectionMode(83U, GPIO_DIR_MODE_IN);
-    GPIO_setPullUp(83U, GPIO_PULL_UP_EN);   /* pin 151 – DI DC Balance Wound OT      */
-
     /* =========================================================================
      * BLOCK OUTPUTS  (drive gate driver enable/disable pins)
      * ======================================================================= */
     GPIO_setPinConfig(GPIO_66_GPIO66); GPIO_setDirectionMode(RECT_BLOCK, GPIO_DIR_MODE_OUT);
-    GPIO_writePin(RECT_BLOCK, 1U);  /* pin 112 - DO Rect Block (1=block) */
+    GPIO_writePin(RECT_BLOCK, 0U);  /* pin 112 - rectifier PWM gate disabled */
 
     GPIO_setPinConfig(GPIO_10_GPIO10); GPIO_setDirectionMode(INV_BLOCK, GPIO_DIR_MODE_OUT);
-    GPIO_writePin(INV_BLOCK, 1U);   /* pin 1   - DO Inv Block */
+    GPIO_writePin(INV_BLOCK, 0U);   /* pin 1 - inverter PWM gate disabled */
 
     GPIO_setPinConfig(GPIO_38_GPIO38); GPIO_setDirectionMode(BB_BLOCK, GPIO_DIR_MODE_OUT);
     GPIO_writePin(BB_BLOCK, 1U);    /* pin 85  - DO BB Block */

@@ -18,7 +18,8 @@
  * Register map:
  * ─────────────────────────────────────────────────────────────────────────────
  * Holding Registers (FC03 read, FC06/FC10 write):
- *   0x0000–0x07CF: Advanced settings map (see modbus_regs.h).
+ *   0x0000–0x024E: Parameters and reserve gaps (see modbus_regs.h).
+ *   0x07CD–0x07CF: Compatibility sequence command registers.
  *
  * Input Registers (FC04 read only):
  *   Live UPS metering – see MbMeterRegs_t in modbus_regs.h
@@ -33,10 +34,14 @@
 #include <string.h>
 
 extern volatile uint16_t g_cpu2_util_pct10;
+extern uint16_t g_fram_load_status;
+extern uint16_t g_fram_last_magic;
+extern uint16_t g_fram_last_stored_crc;
+extern uint16_t g_fram_last_computed_crc;
 
 /* Individual holding-register group globals — defined here, extern'd via modbus_regs.h.
- * No padding arrays: MB_RegPtr() handles the 100-register block alignment in software.
- * Total RAM: ~451 words vs 2000 words for the old MbParams_t union (saves ~1549 words). */
+ * No padding arrays: MB_RegPtr() handles compact group bases and reserve gaps
+ * in software. */
 MbIdentity_t    g_mb_identity;
 MbVersion_t     g_mb_version;
 MbInvNominal_t  g_mb_inv_nominal;
@@ -61,9 +66,8 @@ MbRectExpert_t  g_mb_rect_expert;
 /*============================================================================
  * MB_RegPtr() — map a Modbus holding register address to its storage location.
  *
- * Each 100-register block contains one group struct starting at offset 0 within
- * the block.  Addresses past the struct's sizeof() within the same block return
- * NULL (gap / reserved).  On read, NULL → 0.  On write, NULL → silently ignored.
+ * Each group struct starts at its MB_BASE_* address.  Addresses in a group's
+ * trailing reserve gap return NULL.  On read, NULL → 0; writes are ignored.
  *
  * C28x note: sizeof() returns word (16-bit) count; uint16_t* arithmetic is
  * word-based, so the offset arithmetic is correct without any byte/word scaling.
@@ -71,32 +75,26 @@ MbRectExpert_t  g_mb_rect_expert;
 uint16_t *MB_RegPtr(uint16_t addr)
 {
     uint16_t off;
-    if      (addr <  100U)
-    {
-        off = addr;
-        if(off < (uint16_t)sizeof(MbIdentity_t)) { return (uint16_t*)&g_mb_identity + off; }
-        /* Compatibility for monitor maps generated while MB_BASE_IDENTITY was 0x0005. */
-        if((addr >= 5U) && (addr < 8U))          { return (uint16_t*)&g_mb_identity + (addr - 5U); }
-    }
-    else if (addr <  200U) { off = addr - 100U; if(off < (uint16_t)sizeof(MbVersion_t))     return (uint16_t*)&g_mb_version     + off; }
-    else if (addr <  300U) { off = addr - 200U; if(off < (uint16_t)sizeof(MbInvNominal_t))  return (uint16_t*)&g_mb_inv_nominal + off; }
-    else if (addr <  400U) { off = addr - 300U; if(off < (uint16_t)sizeof(MbInvUser_t))     return (uint16_t*)&g_mb_inv_user    + off; }
-    else if (addr <  500U) { off = addr - 400U; if(off < (uint16_t)sizeof(MbInvCal_t))      return (uint16_t*)&g_mb_inv_cal     + off; }
-    else if (addr <  600U) { off = addr - 500U; if(off < (uint16_t)sizeof(MbInvOffCal_t))   return (uint16_t*)&g_mb_inv_off_cal + off; }
-    else if (addr <  700U) { off = addr - 600U; if(off < (uint16_t)sizeof(MbInvAlarm_t))    return (uint16_t*)&g_mb_inv_alarm   + off; }
-    else if (addr <  800U) { off = addr - 700U; if(off < (uint16_t)sizeof(MbInvHarm_t))     return (uint16_t*)&g_mb_inv_harm    + off; }
-    else if (addr <  900U) { off = addr - 800U; if(off < (uint16_t)sizeof(MbInvPid_t))      return (uint16_t*)&g_mb_inv_pid     + off; }
-    else if (addr < 1000U) { off = addr - 900U; if(off < (uint16_t)sizeof(MbOpMode_t))      return (uint16_t*)&g_mb_op_mode     + off; }
-    else if (addr < 1100U) { off = addr -1000U; if(off < (uint16_t)sizeof(MbInvExpert_t))   return (uint16_t*)&g_mb_inv_expert  + off; }
-    else if (addr < 1200U) { off = addr -1100U; if(off < (uint16_t)sizeof(MbRectNominal_t)) return (uint16_t*)&g_mb_rect_nominal+ off; }
-    else if (addr < 1300U) { off = addr -1200U; if(off < (uint16_t)sizeof(MbRectUser_t))    return (uint16_t*)&g_mb_rect_user   + off; }
-    else if (addr < 1400U) { off = addr -1300U; if(off < (uint16_t)sizeof(MbRectCal_t))     return (uint16_t*)&g_mb_rect_cal    + off; }
-    else if (addr < 1500U) { off = addr -1400U; if(off < (uint16_t)sizeof(MbRectAdcCal_t))  return (uint16_t*)&g_mb_rect_adc_cal+ off; }
-    else if (addr < 1600U) { off = addr -1500U; if(off < (uint16_t)sizeof(MbRectAlarm_t))   return (uint16_t*)&g_mb_rect_alarm  + off; }
-    else if (addr < 1700U) { off = addr -1600U; if(off < (uint16_t)sizeof(MbRectHarm_t))    return (uint16_t*)&g_mb_rect_harm   + off; }
-    else if (addr < 1800U) { off = addr -1700U; if(off < (uint16_t)sizeof(MbRectPid_t))     return (uint16_t*)&g_mb_rect_pid    + off; }
-    else if (addr < 1900U) { off = addr -1800U; if(off < (uint16_t)sizeof(MbRectOpMode_t))  return (uint16_t*)&g_mb_rect_op_mode+ off; }
-    else if (addr < 2000U) { off = addr -1900U; if(off < (uint16_t)sizeof(MbRectExpert_t))  return (uint16_t*)&g_mb_rect_expert + off; }
+    if      (addr < MB_BASE_VERSION)      { off = addr - MB_BASE_IDENTITY;      if(off < (uint16_t)sizeof(MbIdentity_t))    return (uint16_t*)&g_mb_identity     + off; }
+    else if (addr < MB_BASE_INV_NOMINAL)  { off = addr - MB_BASE_VERSION;       if(off < (uint16_t)sizeof(MbVersion_t))     return (uint16_t*)&g_mb_version      + off; }
+    else if (addr < MB_BASE_INV_USER)     { off = addr - MB_BASE_INV_NOMINAL;   if(off < (uint16_t)sizeof(MbInvNominal_t))  return (uint16_t*)&g_mb_inv_nominal  + off; }
+    else if (addr < MB_BASE_INV_CAL)      { off = addr - MB_BASE_INV_USER;      if(off < (uint16_t)sizeof(MbInvUser_t))     return (uint16_t*)&g_mb_inv_user     + off; }
+    else if (addr < MB_BASE_INV_OFF_CAL)  { off = addr - MB_BASE_INV_CAL;       if(off < (uint16_t)sizeof(MbInvCal_t))      return (uint16_t*)&g_mb_inv_cal      + off; }
+    else if (addr < MB_BASE_INV_ALARM)    { off = addr - MB_BASE_INV_OFF_CAL;   if(off < (uint16_t)sizeof(MbInvOffCal_t))   return (uint16_t*)&g_mb_inv_off_cal  + off; }
+    else if (addr < MB_BASE_INV_HARM)     { off = addr - MB_BASE_INV_ALARM;     if(off < (uint16_t)sizeof(MbInvAlarm_t))    return (uint16_t*)&g_mb_inv_alarm    + off; }
+    else if (addr < MB_BASE_INV_PID)      { off = addr - MB_BASE_INV_HARM;      if(off < (uint16_t)sizeof(MbInvHarm_t))     return (uint16_t*)&g_mb_inv_harm     + off; }
+    else if (addr < MB_BASE_OP_MODE)      { off = addr - MB_BASE_INV_PID;       if(off < (uint16_t)sizeof(MbInvPid_t))      return (uint16_t*)&g_mb_inv_pid      + off; }
+    else if (addr < MB_BASE_INV_EXPERT)   { off = addr - MB_BASE_OP_MODE;       if(off < (uint16_t)sizeof(MbOpMode_t))      return (uint16_t*)&g_mb_op_mode      + off; }
+    else if (addr < MB_BASE_RECT_NOMINAL) { off = addr - MB_BASE_INV_EXPERT;    if(off < (uint16_t)sizeof(MbInvExpert_t))   return (uint16_t*)&g_mb_inv_expert   + off; }
+    else if (addr < MB_BASE_RECT_USER)    { off = addr - MB_BASE_RECT_NOMINAL;  if(off < (uint16_t)sizeof(MbRectNominal_t)) return (uint16_t*)&g_mb_rect_nominal + off; }
+    else if (addr < MB_BASE_RECT_CAL)     { off = addr - MB_BASE_RECT_USER;     if(off < (uint16_t)sizeof(MbRectUser_t))    return (uint16_t*)&g_mb_rect_user    + off; }
+    else if (addr < MB_BASE_RECT_ADC_CAL) { off = addr - MB_BASE_RECT_CAL;      if(off < (uint16_t)sizeof(MbRectCal_t))     return (uint16_t*)&g_mb_rect_cal     + off; }
+    else if (addr < MB_BASE_RECT_ALARM)   { off = addr - MB_BASE_RECT_ADC_CAL;  if(off < (uint16_t)sizeof(MbRectAdcCal_t))  return (uint16_t*)&g_mb_rect_adc_cal + off; }
+    else if (addr < MB_BASE_RECT_HARM)    { off = addr - MB_BASE_RECT_ALARM;    if(off < (uint16_t)sizeof(MbRectAlarm_t))   return (uint16_t*)&g_mb_rect_alarm   + off; }
+    else if (addr < MB_BASE_RECT_PID)     { off = addr - MB_BASE_RECT_HARM;     if(off < (uint16_t)sizeof(MbRectHarm_t))    return (uint16_t*)&g_mb_rect_harm    + off; }
+    else if (addr < MB_BASE_RECT_OP_MODE) { off = addr - MB_BASE_RECT_PID;      if(off < (uint16_t)sizeof(MbRectPid_t))     return (uint16_t*)&g_mb_rect_pid     + off; }
+    else if (addr < MB_BASE_RECT_EXPERT)  { off = addr - MB_BASE_RECT_OP_MODE;  if(off < (uint16_t)sizeof(MbRectOpMode_t))  return (uint16_t*)&g_mb_rect_op_mode + off; }
+    else if (addr < MB_PARAM_REGS)        { off = addr - MB_BASE_RECT_EXPERT;   if(off < (uint16_t)sizeof(MbRectExpert_t))  return (uint16_t*)&g_mb_rect_expert  + off; }
     return NULL;
 }
 
@@ -126,10 +124,6 @@ uint16_t *MB_RegPtr(uint16_t addr)
 #define MB_EX_ILLEGAL_ADDR      0x02U
 #define MB_EX_ILLEGAL_VALUE     0x03U
 #define MB_EX_SLAVE_FAILURE     0x04U
-
-#define MB_REG_RUN_CMD          0U
-#define MB_REG_BYPASS_CMD       1U
-#define MB_REG_RESET_CMD        2U
 
 /* Register counts */
 #define MB_HOLD_REG_COUNT       MB_HOLD_TOTAL_REGS
@@ -202,6 +196,8 @@ extern void Seq_SetStopCmd(void);
 extern void Seq_SetBypassCmd(void);
 extern void Seq_SetResetCmd(void);
 extern uint16_t FRAM_ReadParamReg(uint16_t reg_addr);
+extern uint16_t FRAM_ReadParamRange(uint16_t start_reg, uint16_t count,
+                                    uint16_t *values);
 extern uint16_t FRAM_WriteParamRange(uint16_t start_reg, uint16_t count);
 
 /*============================================================================
@@ -280,10 +276,31 @@ static uint16_t MB_CRC16(const uint8_t *buf, uint16_t len)
 
 static uint16_t MB_IsAcceptedSlave(uint8_t addr)
 {
-    if(addr == s_mb.slave_addr)
+    uint16_t inv_addr  = g_mb_inv_nominal.modbus_id;
+    uint16_t rect_addr = g_mb_rect_nominal.modbus_id;
+    uint16_t inv_valid = ((inv_addr >= MB_SLAVE_ADDR_MIN) &&
+                          (inv_addr <= MB_SLAVE_ADDR_MAX)) ? 1U : 0U;
+    uint16_t rect_valid = ((rect_addr >= MB_SLAVE_ADDR_MIN) &&
+                           (rect_addr <= MB_SLAVE_ADDR_MAX)) ? 1U : 0U;
+
+    /* The UPS monitor addresses the inverter and rectifier as two logical
+     * Modbus slaves on the same physical CPU2/SCIA port.  Reply using the
+     * address present in the request (s_req_slave_addr), so both logical
+     * devices work without maintaining two protocol state machines. */
+    if(((inv_valid != 0U) && (addr == (uint8_t)inv_addr)) ||
+       ((rect_valid != 0U) && (addr == (uint8_t)rect_addr)))
     {
         return 1U;
     }
+
+    /* Keep the initialization address available only when neither stored
+     * address is usable, allowing recovery from an invalid FRAM image. */
+    if((inv_valid == 0U) && (rect_valid == 0U) &&
+       (addr == s_mb.slave_addr))
+    {
+        return 1U;
+    }
+
     return 0U;
 }
 
@@ -294,13 +311,8 @@ static uint16_t MB_IsValidSlaveAddr(uint16_t addr)
 
 static uint16_t MB_CanonicalRegAddr(uint16_t addr)
 {
-    /* Legacy UPS monitor maps used compact addresses before the firmware moved
-     * settings to 100-register group blocks. Keep the inverter slave-ID control alive. */
-    if(addr == 11U)
-    {
-        return MB_REG_INV_MODBUS_ID;
-    }
-
+    /* The compact map is canonical.  Keep this helper at call sites so a
+     * future protocol alias can be added without changing persistence code. */
     return addr;
 }
 
@@ -387,6 +399,19 @@ static uint16_t MB_ToS16_1(float value)
 
 static uint16_t MB_CommitRangeToFram(uint16_t start_reg, uint16_t count)
 {
+    uint32_t end_reg;
+
+    if(start_reg >= MB_PARAM_REGS)
+    {
+        return 1U;  /* Entire range is reserved/command space. */
+    }
+
+    end_reg = (uint32_t)start_reg + (uint32_t)count;
+    if(end_reg > (uint32_t)MB_PARAM_REGS)
+    {
+        count = (uint16_t)(MB_PARAM_REGS - start_reg);
+    }
+
     return (FRAM_WriteParamRange(MB_CanonicalRegAddr(start_reg), count) != 0U) ? 1U : 0U;
 }
 
@@ -524,7 +549,12 @@ void MB_UpdateInputRegs(void)
         m->temp_ch[ch] = MB_ToU16_Scaled_U(g_meter.temp_c[ch], 10.0f);
     }
 
-    m->reserved_0040      = 0U;
+    /* Compact legacy-window mirror; full extended fault word stays at
+     * input registers 80/81. */
+    m->winding_ot_faults  = (uint16_t)(Cpu1ToCpu2Data.fault_flags_ext &
+                                       (CPU1_FAULT2_WOUND_OT_BB |
+                                        CPU1_FAULT2_WOUND_OT_INV |
+                                        CPU1_FAULT2_WOUND_OT_DCBAL));
     m->ibypass_r_rms      = MB_ToU16_0p1_U(g_meter.ibypass_r_rms_A);
     m->ibypass_y_rms      = MB_ToU16_0p1_U(g_meter.ibypass_y_rms_A);
     m->ibypass_b_rms      = MB_ToU16_0p1_U(g_meter.ibypass_b_rms_A);
@@ -559,6 +589,37 @@ void MB_UpdateInputRegs(void)
     m->pout_u_pf = MB_ToU16_Scaled_U(g_meter.pout_u_pf, 1000.0f);
     m->pout_v_pf = MB_ToU16_Scaled_U(g_meter.pout_v_pf, 1000.0f);
     m->pout_w_pf = MB_ToU16_Scaled_U(g_meter.pout_w_pf, 1000.0f);
+
+    /* Read-only snapshot of the most recent boot-time FRAM validation. */
+    m->fram_load_status  = g_fram_load_status;
+    m->fram_last_magic   = g_fram_last_magic;
+    m->fram_stored_crc   = g_fram_last_stored_crc;
+    m->fram_computed_crc = g_fram_last_computed_crc;
+    m->bb_debug_flags    = Cpu1ToCpu2Data.bb_debug_flags;
+    m->bb_epwm15_cmpa    = Cpu1ToCpu2Data.bb_epwm15_cmpa;
+    m->bb_epwm15_tzflg   = Cpu1ToCpu2Data.bb_epwm15_tzflg;
+    m->bb_gpio38_level   = Cpu1ToCpu2Data.bb_gpio38_level;
+    m->cpu1_fw_marker    = Cpu1ToCpu2Data.cpu1_fw_marker;
+
+#if BENCH_DISABLE_ALL_FAULTS
+    /* Temporary bench diagnostics at FC04 input registers 82..96.  These
+     * replace zero/no-power metering values only in the bench build. */
+    m->vin_ry_vll_rms   = (uint16_t)(Cpu1ToCpu2Data.bench_pwm_calls & 0xFFFFUL);
+    m->vin_yb_vll_rms   = (uint16_t)(Cpu1ToCpu2Data.bench_pwm_calls >> 16U);
+    m->vin_br_vll_rms   = Cpu1ToCpu2Data.bench_rect_tbctr;
+    m->vout_uv_vll_rms  = Cpu1ToCpu2Data.bench_rect_tbprd;
+    m->vout_vw_vll_rms  = Cpu1ToCpu2Data.bench_rect_cmpa;
+    m->vout_wu_vll_rms  = Cpu1ToCpu2Data.bench_rect_tzflg;
+    m->pin_r_kW         = Cpu1ToCpu2Data.bench_rect_aqcsfrc;
+    m->pin_y_kW         = Cpu1ToCpu2Data.bench_inv_tbctr;
+    m->pin_b_kW         = Cpu1ToCpu2Data.bench_inv_tbprd;
+    m->pin_r_pf         = Cpu1ToCpu2Data.bench_inv_cmpa;
+    m->pin_y_pf         = Cpu1ToCpu2Data.bench_inv_tzflg;
+    m->pin_b_pf         = Cpu1ToCpu2Data.bench_inv_aqcsfrc;
+    m->pout_u_pf        = Cpu1ToCpu2Data.bench_block_levels;
+    m->pout_v_pf        = Cpu1ToCpu2Data.bench_rect_pin_levels;
+    m->pout_w_pf        = Cpu1ToCpu2Data.bench_inv_pin_levels;
+#endif
 }
 
 /*============================================================================
@@ -666,7 +727,11 @@ static void MB_FC03_ReadHolding(void)
         }
         else
         {
-            val = ptr ? FRAM_ReadParamReg(canonical_addr) : 0U;
+            /* Holding registers represent the live control parameter image.
+             * Reading FRAM here could report a stale stored value after boot
+             * validation had rejected that image and installed safe defaults
+             * in RAM, making the HMI disagree with the state machines. */
+            val = ptr ? *ptr : 0U;
         }
 
         s_mb.tx_buf[tx_len++] = (uint8_t)(val >> 8U);
@@ -754,7 +819,9 @@ static void MB_FC04_ReadInput(void)
         }
         else
         {
-            MB_SendException(MB_FC_WRITE_SINGLE_REG, MB_EX_ILLEGAL_ADDR);
+            /* Reserved address: accept the request and ignore the value. */
+            memcpy(s_mb.tx_buf, s_mb.rx_buf, 6U);
+            MB_SendResponse(6U);
             return;
         }
     }
@@ -910,17 +977,11 @@ static void MB_FC10_WriteMultiple(void)
 
         ptr = MB_RegPtr(canonical_addr);
 
-        if(ptr == (uint16_t *)0)
+        /* Store active registers; silently ignore reserved addresses. */
+        if(ptr != (uint16_t *)0)
         {
-            MB_SendException(MB_FC_WRITE_MULTI_REGS,
-                             MB_EX_ILLEGAL_ADDR);
-            return;
+            *ptr = val;
         }
-
-        /*
-         * Store received value into RAM register.
-         */
-        *ptr = val;
     }
 
 

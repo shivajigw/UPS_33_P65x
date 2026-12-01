@@ -363,7 +363,19 @@ void Meter_Publish1ms(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
         static float s_vbyp_prev = 0.0f;
         static uint16_t s_vbyp_since_cross_samples = 0U;
 
-        m->grid_freq_hz = grid_valid ? cpu1->grid_freq_hz : 0.0f;
+        /* Do not expose an unlocked/out-of-range SPLL transient as a valid
+         * input frequency. Comparisons also reject NaN without relying on a
+         * target-library isfinite() implementation. */
+        if((grid_valid != 0U) &&
+           (cpu1->grid_freq_hz >= METER_MIN_FREQ_HZ) &&
+           (cpu1->grid_freq_hz <= METER_MAX_FREQ_HZ))
+        {
+            m->grid_freq_hz = cpu1->grid_freq_hz;
+        }
+        else
+        {
+            m->grid_freq_hz = 0.0f;
+        }
 
         if((cpu1->status_flags & CPU1_STATUS_STSW_CLOSED) != 0UL)
         {

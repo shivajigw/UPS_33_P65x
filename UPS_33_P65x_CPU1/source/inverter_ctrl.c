@@ -100,7 +100,7 @@ static void ABC_To_DQ_Neg(const Vec3ph_t *abc, float sin_t, float cos_t, VecDQ_t
     dq->q = alpha * sin_t + beta * cos_t;
 }
 
-static void DQ_PosNeg_To_ABC(const VecDQ_t *pos, const VecDQ_t *neg,
+static void DQ_PosNeg_To_ABC(const VecDQ_t *pos, const VecDQ_t *neg, float zero,
                              float sin_t, float cos_t, Vec3ph_t *abc)
 {
     float alpha_p = pos->d * cos_t - pos->q * sin_t;
@@ -110,9 +110,10 @@ static void DQ_PosNeg_To_ABC(const VecDQ_t *pos, const VecDQ_t *neg,
     float alpha = alpha_p + alpha_n;
     float beta  = beta_p + beta_n;
 
-    abc->a = alpha;
-    abc->b = -0.5f * alpha + 0.8660254f * beta;
-    abc->c = -0.5f * alpha - 0.8660254f * beta;
+    /* Match UPS_Inv_P65x's DQ0_ABC_run() zero-sequence convention. */
+    abc->a = alpha + 0.5f * zero;
+    abc->b = -0.5f * alpha + 0.8660254f * beta + 0.5f * zero;
+    abc->c = -0.5f * alpha - 0.8660254f * beta + 0.5f * zero;
 }
 
 static void SogiState_Update(SogiState_t *s, float v_in, float omega, float ts)
@@ -478,9 +479,11 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
 
     /* Voltage outer loop PI per phase: BW ~200 Hz.
      * ki depends on Ts — here initialised at default Fsw; adapt if Fsw changes. */
-    float kp_v = 0.8f;
-    float ki_v = kp_v * 2.0f * PI_F * INV_VOLT_BW_HZ * p->Ts;
-    float iref_max = OC_OUTPUT_TRIP_A;
+    /* UPS_Inv_P65x GV_OPV defaults.  The loop below operates in p.u.; using
+     * these gains against physical volts was the source of hard saturation. */
+    float kp_v = 0.4f;
+    float ki_v = 0.003f;
+    float iref_max = 0.4f;
 
     p->vu_pi.kp = kp_v;  p->vu_pi.ki = ki_v;
     p->vu_pi.out_min = -iref_max; p->vu_pi.out_max = iref_max;
@@ -492,24 +495,25 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
     p->vw_pi.out_min = -iref_max; p->vw_pi.out_max = iref_max;
 
     /* Current inner loop PI per phase: BW ~1500 Hz                         */
-    float kp_i = 5.0f;
-    float ki_i = kp_i * 2.0f * PI_F * INV_CURR_BW_HZ * p->Ts;
+    float kp_i = 0.6f;
+    float ki_i = 0.01f;
 
     p->iu_pi.kp = kp_i;  p->iu_pi.ki = ki_i;
-    p->iu_pi.out_min = -1.0f; p->iu_pi.out_max = 1.0f;
+    p->iu_pi.out_min = -0.6f; p->iu_pi.out_max = 0.6f;
 
     p->iv_pi.kp = kp_i;  p->iv_pi.ki = ki_i;
-    p->iv_pi.out_min = -1.0f; p->iv_pi.out_max = 1.0f;
+    p->iv_pi.out_min = -0.6f; p->iv_pi.out_max = 0.6f;
 
     p->iw_pi.kp = kp_i;  p->iw_pi.ki = ki_i;
-    p->iw_pi.out_min = -1.0f; p->iw_pi.out_max = 1.0f;
+    p->iw_pi.out_min = -0.6f; p->iw_pi.out_max = 0.6f;
 
     /* Grid-export current loop (test_mode==3): same BW/gains as the current
      * loop above, output range matches gv_pos_id_pi's (it feeds the same
      * vcmd_pos_dq.d/q slot -- see Inverter_Step()). */
     p->gi_id_pi.kp = kp_i;  p->gi_id_pi.ki = ki_i;
-    p->gi_id_pi.out_min = -1.0f; p->gi_id_pi.out_max = 1.0f;
+    p->gi_id_pi.out_min = -0.6f; p->gi_id_pi.out_max = 0.6f;
     p->gi_iq_pi = p->gi_id_pi;
+    p->gi_iq_pi.out_min = -0.8f; p->gi_iq_pi.out_max = 0.8f;
     p->active_pwr_ref_kW          = 0.0f;
     p->active_pwr_ref_target_kW   = 0.0f;
     p->reactive_pwr_ref_kvar      = 0.0f;
@@ -540,6 +544,8 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
 
     p->vff_gain            = 0.0f;
     p->harm_gain           = 1.0f;
+    p->iff_gain            = 0.0f;
+    p->iz_gain             = 0.0f;
     p->invc_gain           = 0.0f;
     p->share_delta_gain    = 0.0f;
     p->line_drop_gain      = 0.0f;
@@ -559,8 +565,8 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
 
     p->gv_pos_id_pi.kp = kp_v;
     p->gv_pos_id_pi.ki = ki_v;
-    p->gv_pos_id_pi.out_min = -1.0f;
-    p->gv_pos_id_pi.out_max =  1.0f;
+    p->gv_pos_id_pi.out_min = -iref_max;
+    p->gv_pos_id_pi.out_max =  iref_max;
     p->gv_pos_iq_pi = p->gv_pos_id_pi;
     p->gv_neg_id_pi = p->gv_pos_id_pi;
     p->gv_neg_iq_pi = p->gv_pos_id_pi;
@@ -707,14 +713,11 @@ void Inverter_Step(InverterCtrl_t *p)
     {
         float ref_amp = p->vout_ref_amp_V + p->bypass_vtrack_V;
         if(ref_amp < 0.0f) { ref_amp = 0.0f; }
-        /* sin(θ∓2π/3) via angle-shift identity from vout_sin/vout_cos --
-         * avoids 2 extra sinf() calls (vout_ref_V.a reuses vout_sin
-         * directly, so this avoids all 3 of the original sinf() calls). */
-        float s_shift_neg = -0.5f*p->vout_sin - 0.8660254f*p->vout_cos; /* sin(θ-2π/3) */
-        float s_shift_pos = -0.5f*p->vout_sin + 0.8660254f*p->vout_cos; /* sin(θ+2π/3) */
-        p->vout_ref_V.a = ref_amp * p->vout_sin;
-        p->vout_ref_V.b = ref_amp * s_shift_neg;
-        p->vout_ref_V.c = ref_amp * s_shift_pos;
+        /* Reference d-axis convention: phase A is cos(theta), with the
+         * remaining phases shifted by +/-120 degrees. */
+        p->vout_ref_V.a = ref_amp * p->vout_cos;
+        p->vout_ref_V.b = ref_amp * (-0.5f*p->vout_cos + 0.8660254f*p->vout_sin);
+        p->vout_ref_V.c = ref_amp * (-0.5f*p->vout_cos - 0.8660254f*p->vout_sin);
 
         ABC_To_DQ_Pos(&p->vout_V, p->vout_sin, p->vout_cos, &p->vout_dq_pos_V);
         ABC_To_DQ_Neg(&p->vout_V, p->vout_sin, p->vout_cos, &p->vout_dq_neg_V);
@@ -725,8 +728,11 @@ void Inverter_Step(InverterCtrl_t *p)
 
         p->filt_vinv_pos_d += 0.02f * (p->vinv_dq_pos_V.d - p->filt_vinv_pos_d);
         p->filt_vinv_pos_q += 0.02f * (p->vinv_dq_pos_V.q - p->filt_vinv_pos_q);
-        p->filt_vinv_neg_d += 0.02f * (p->vinv_dq_neg_V.d - p->filt_vinv_neg_d);
-        p->filt_vinv_neg_q += 0.02f * (p->vinv_dq_neg_V.q - p->filt_vinv_neg_q);
+        /* Reference EMAVG coefficient is 0.995 (new-sample weight 0.005).
+         * The stronger filtering rejects the positive sequence's 2*w ripple
+         * before it reaches the negative-sequence voltage PI. */
+        p->filt_vinv_neg_d += 0.005f * (p->vinv_dq_neg_V.d - p->filt_vinv_neg_d);
+        p->filt_vinv_neg_q += 0.005f * (p->vinv_dq_neg_V.q - p->filt_vinv_neg_q);
         p->filt_iout_pos_d += 0.1f * (p->iout_dq_pos_A.d - p->filt_iout_pos_d);
         p->filt_iout_pos_q += 0.1f * (p->iout_dq_pos_A.q - p->filt_iout_pos_q);
         p->filt_iout_neg_d += 0.1f * (p->iout_dq_neg_A.d - p->filt_iout_neg_d);
@@ -746,8 +752,9 @@ void Inverter_Step(InverterCtrl_t *p)
     {
         float ref_amp = p->vout_ref_amp_V + p->bypass_vtrack_V;
         if(ref_amp < 1.0f) { ref_amp = 1.0f; }
-        float ref_norm = (p->vout_ref_amp_V > 1.0f) ? (ref_amp / p->vout_ref_amp_V) : 0.0f;
-        float q_ref_V  = p->q_ref_pu * p->vout_ref_amp_V;  /* A9 */
+        float op_ref_pu = p->vout_ref_amp_V / (float)INV_VOLT_FULLSCALE_V;
+        float ref_pu = ref_amp / (float)INV_VOLT_FULLSCALE_V;
+        float zero_cmd = 0.0f;
         Vec3ph_t mod_abc;
 
         if(p->test_mode == 3U)
@@ -767,38 +774,105 @@ void Inverter_Step(InverterCtrl_t *p)
             float id_ref_A =  p_ref_W  / (1.5f * vd_pcc);
             float iq_ref_A = -q_ref_VAR / (1.5f * vd_pcc);
 
-            p->vcmd_pos_dq.d = PI_Step(&p->gi_id_pi, id_ref_A - p->filt_iout_pos_d)
-                               - p->filt_vout_pos_d * (float)GRID_EXPORT_VFF_GAIN;
-            p->vcmd_pos_dq.q = PI_Step(&p->gi_iq_pi, iq_ref_A - p->filt_iout_pos_q)
-                               - p->filt_vout_pos_q * (float)GRID_EXPORT_VFF_GAIN;
+            p->vcmd_pos_dq.d = PI_Step(&p->gi_id_pi,
+                               (id_ref_A - p->filt_iout_pos_d) / (float)OUTPUT_CURR_FULLSCALE_A)
+                               - (p->filt_vout_pos_d / (float)INV_VOLT_FULLSCALE_V) *
+                                 (float)GRID_EXPORT_VFF_GAIN;
+            p->vcmd_pos_dq.q = PI_Step(&p->gi_iq_pi,
+                               (iq_ref_A - p->filt_iout_pos_q) / (float)OUTPUT_CURR_FULLSCALE_A)
+                               - (p->filt_vout_pos_q / (float)INV_VOLT_FULLSCALE_V) *
+                                 (float)GRID_EXPORT_VFF_GAIN;
             p->vcmd_neg_dq.d = 0.0f;
             p->vcmd_neg_dq.q = 0.0f;
         }
         else if(p->open_loop)
         {
-            /* Open-loop voltage drive (ref UPS_Inv_P65x TEST_MODE==2):
-             * command the reference amplitude directly, no feedback.
-             * Composable with test_mode==1. */
-            p->vcmd_pos_dq.d = ref_amp;
-            p->vcmd_pos_dq.q = q_ref_V;
+            /* Match UPS_Inv_P65x TEST_MODE==2: OP_Vref_pu is requested
+             * peak voltage divided by VINV_MAX_SENSE_VOLTS and multiplied
+             * by the reference's fixed 2.15 modulator gain.  Instantaneous
+             * DC-rail feedback is deliberately excluded from open loop. */
+            float mod_target = (ref_amp / (float)INV_VOLT_FULLSCALE_V) * 2.15f;
+            if(mod_target > 0.95f) { mod_target = 0.95f; }
+            if(mod_target < 0.0f)  { mod_target = 0.0f; }
+
+            /* Reference OP_Vref_pu soft-starts in 0.0001-pu steps. */
+            if(p->open_loop_mod_amp < mod_target)
+            {
+                p->open_loop_mod_amp += 0.0001f;
+                if(p->open_loop_mod_amp > mod_target)
+                {
+                    p->open_loop_mod_amp = mod_target;
+                }
+            }
+            else if(p->open_loop_mod_amp > mod_target)
+            {
+                p->open_loop_mod_amp -= 0.0001f;
+                if(p->open_loop_mod_amp < mod_target)
+                {
+                    p->open_loop_mod_amp = mod_target;
+                }
+            }
+
+            p->vcmd_pos_dq.d = p->open_loop_mod_amp;
+            p->vcmd_pos_dq.q = 0.0f;
             p->vcmd_neg_dq.d = 0.0f;
             p->vcmd_neg_dq.q = 0.0f;
         }
         else
         {
-            p->vcmd_pos_dq.d = PI_Step(&p->gv_pos_id_pi, ref_amp - p->filt_vinv_pos_d);
-            p->vcmd_pos_dq.q = PI_Step(&p->gv_pos_iq_pi, q_ref_V - p->filt_vinv_pos_q); /* A9 */
-            p->vcmd_neg_dq.d = PI_Step(&p->gv_neg_id_pi, 0.0f - p->filt_vinv_neg_d);
-            p->vcmd_neg_dq.q = PI_Step(&p->gv_neg_iq_pi, 0.0f - p->filt_vinv_neg_q);
+            VecDQ_t delta_pos;
+            VecDQ_t delta_neg;
+
+            /* The reference controller is entirely per-unit.  Its DCL call
+             * uses -vInv as feedback; PI_Step() accepts the already-combined
+             * error, hence reference - (-feedback) becomes ref + vInv here. */
+            ABC_To_DQ_Pos(&p->delta_i_A, p->vout_sin, p->vout_cos, &delta_pos);
+            ABC_To_DQ_Neg(&p->delta_i_A, p->vout_sin, p->vout_cos, &delta_neg);
+            delta_pos.d *= p->share_delta_gain / (float)DELTA_CURR_FULLSCALE_A;
+            delta_pos.q *= p->share_delta_gain / (float)DELTA_CURR_FULLSCALE_A;
+            delta_neg.d *= p->share_delta_gain / (float)DELTA_CURR_FULLSCALE_A;
+            delta_neg.q *= p->share_delta_gain / (float)DELTA_CURR_FULLSCALE_A;
+            if(delta_pos.d >  0.03f) delta_pos.d =  0.03f;
+            if(delta_pos.d < -0.03f) delta_pos.d = -0.03f;
+            if(delta_pos.q >  0.03f) delta_pos.q =  0.03f;
+            if(delta_pos.q < -0.03f) delta_pos.q = -0.03f;
+            if(delta_neg.d >  0.03f) delta_neg.d =  0.03f;
+            if(delta_neg.d < -0.03f) delta_neg.d = -0.03f;
+            if(delta_neg.q >  0.03f) delta_neg.q =  0.03f;
+            if(delta_neg.q < -0.03f) delta_neg.q = -0.03f;
+
+            p->vcmd_pos_dq.d = PI_Step(&p->gv_pos_id_pi,
+                ref_pu + delta_pos.d + p->vinv_dq_pos_V.d / (float)INV_VOLT_FULLSCALE_V);
+            p->vcmd_pos_dq.q = PI_Step(&p->gv_pos_iq_pi,
+                p->q_ref_pu + delta_pos.q + p->vinv_dq_pos_V.q / (float)INV_VOLT_FULLSCALE_V);
+            p->vcmd_neg_dq.d = PI_Step(&p->gv_neg_id_pi,
+                delta_neg.d + p->filt_vinv_neg_d / (float)INV_VOLT_FULLSCALE_V);
+            p->vcmd_neg_dq.q = PI_Step(&p->gv_neg_iq_pi,
+                delta_neg.q + p->filt_vinv_neg_q / (float)INV_VOLT_FULLSCALE_V);
         }
 
-        p->vcmd_pos_dq.d += (p->line_drop_gain * p->filt_iout_pos_d) + (p->vff_gain * ref_norm);
-        p->vcmd_pos_dq.q += (p->line_drop_gain * p->filt_iout_pos_q);
+        if(p->test_mode != 3U)
+        {
+            /* UPS_Inv_P65x: output-current feed-forward remains active in
+             * open loop; voltage feed-forward is closed-loop only. */
+            p->vcmd_pos_dq.d += p->iff_gain * p->iout_dq_pos_A.d / (float)OUTPUT_CURR_FULLSCALE_A;
+            p->vcmd_pos_dq.q += p->iff_gain * p->iout_dq_pos_A.q / (float)OUTPUT_CURR_FULLSCALE_A;
+            if(!p->open_loop)
+            {
+                p->vcmd_pos_dq.d += p->vff_gain * op_ref_pu;
+            }
+            zero_cmd = p->iz_gain * INV_SQRT3_F *
+                (p->iout_A.a + p->iout_A.b + p->iout_A.c) /
+                (float)OUTPUT_CURR_FULLSCALE_A;
+        }
 
-        DQ_PosNeg_To_ABC(&p->vcmd_pos_dq, &p->vcmd_neg_dq, p->vout_sin, p->vout_cos, &mod_abc);
-        p->mod_u = mod_abc.a - (p->invc_gain * p->ibridge_A.a) - (p->share_delta_gain * p->delta_i_A.a);
-        p->mod_v = mod_abc.b - (p->invc_gain * p->ibridge_A.b) - (p->share_delta_gain * p->delta_i_A.b);
-        p->mod_w = mod_abc.c - (p->invc_gain * p->ibridge_A.c) - (p->share_delta_gain * p->delta_i_A.c);
+        DQ_PosNeg_To_ABC(&p->vcmd_pos_dq, &p->vcmd_neg_dq, zero_cmd,
+                         p->vout_sin, p->vout_cos, &mod_abc);
+        /* Everything downstream of dq command generation is common to open
+         * and closed loop, matching the reference modulator path. */
+        p->mod_u = mod_abc.a - p->invc_gain * p->ibridge_A.a / (float)INV_BRIDGE_CURR_FULLSCALE_A;
+        p->mod_v = mod_abc.b - p->invc_gain * p->ibridge_A.b / (float)INV_BRIDGE_CURR_FULLSCALE_A;
+        p->mod_w = mod_abc.c - p->invc_gain * p->ibridge_A.c / (float)INV_BRIDGE_CURR_FULLSCALE_A;
     }
 
     /* -------------------------------------------------------------------
@@ -811,6 +885,21 @@ void Inverter_Step(InverterCtrl_t *p)
         Inverter_AdaptiveStep(p);
     }
 
+    /* Reference gPL=2 predictive modulator, followed by the final polarity
+     * inversion used at HAL_updatePWMDuty().  Clamp before converting to the
+     * magnitude-only NPC compare value. */
+    {
+        float vc_u = p->mod_u;
+        float vc_v = p->mod_v;
+        float vc_w = p->mod_w;
+        p->mod_u = -(2.0f * vc_u - p->vc_prev.a);
+        p->mod_v = -(2.0f * vc_v - p->vc_prev.b);
+        p->mod_w = -(2.0f * vc_w - p->vc_prev.c);
+        p->vc_prev.a = vc_u;
+        p->vc_prev.b = vc_v;
+        p->vc_prev.c = vc_w;
+    }
+
     /* -------------------------------------------------------------------
      * Step 7: 3-level NPC PWM update (EPWM8-13).
      *
@@ -819,23 +908,23 @@ void Inverter_Step(InverterCtrl_t *p)
      * NPC_WRITE_PHASE -- same technique, independently written): the
      * inactive leg is disabled via an explicit Action-Qualifier
      * continuous software force (AQCSFRC = 0x09: A forced LOW, B forced
-     * HIGH), not by pinning its compare value to a boundary. CMPA is the
-     * HALF-period-scaled, magnitude-only duty, written to BOTH legs of a
-     * pair every call -- harmless on the forced leg, whose output is
-     * statically overridden regardless of its own CMPA.
+     * HIGH), not by pinning its compare value to a boundary. `period` is
+     * TBPRD (half of the full up-down PWM cycle), so CMPA is TBPRD-scaled by
+     * the magnitude-only duty and written to BOTH legs of a pair every call
+     * -- harmless on the forced leg, whose output is statically overridden.
      * ------------------------------------------------------------------ */
     uint16_t period = EPWM_getTimeBasePeriod(EPWM8_BASE);
 
-    if(p->mod_u >  1.0f) p->mod_u =  1.0f;
-    if(p->mod_u < -1.0f) p->mod_u = -1.0f;
-    if(p->mod_v >  1.0f) p->mod_v =  1.0f;
-    if(p->mod_v < -1.0f) p->mod_v = -1.0f;
-    if(p->mod_w >  1.0f) p->mod_w =  1.0f;
-    if(p->mod_w < -1.0f) p->mod_w = -1.0f;
+    if(p->mod_u >  0.98f) p->mod_u =  0.98f;
+    if(p->mod_u < -0.98f) p->mod_u = -0.98f;
+    if(p->mod_v >  0.98f) p->mod_v =  0.98f;
+    if(p->mod_v < -0.98f) p->mod_v = -0.98f;
+    if(p->mod_w >  0.98f) p->mod_w =  0.98f;
+    if(p->mod_w < -0.98f) p->mod_w = -0.98f;
 
-    uint16_t duty_u_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_u));
-    uint16_t duty_v_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_v));
-    uint16_t duty_w_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_w));
+    uint16_t duty_u_ticks = (uint16_t)((float)period * fabsf(p->mod_u));
+    uint16_t duty_v_ticks = (uint16_t)((float)period * fabsf(p->mod_v));
+    uint16_t duty_w_ticks = (uint16_t)((float)period * fabsf(p->mod_w));
 
     /* U phase: EPWM8 (T1/T3), EPWM9 (T2/T4) */
     if(p->mod_u > 0.0f)
@@ -906,9 +995,9 @@ void Inverter_Step(InverterCtrl_t *p)
 void Inverter_AdaptiveStep(InverterCtrl_t *p)
 {
     /* Use inverter phase voltage error like UPS_Inv harmonic path. */
-    float eu = p->vinv_V.a;
-    float ev = p->vinv_V.b;
-    float ew = p->vinv_V.c;
+    float eu = p->vinv_V.a / (float)INV_VOLT_FULLSCALE_V;
+    float ev = p->vinv_V.b / (float)INV_VOLT_FULLSCALE_V;
+    float ew = p->vinv_V.c / (float)INV_VOLT_FULLSCALE_V;
 
     float harm_u = 0.0f, harm_v = 0.0f, harm_w = 0.0f;
 
@@ -964,24 +1053,31 @@ void Inverter_AdaptiveStep(InverterCtrl_t *p)
 void Inverter_Enable(InverterCtrl_t *p)
 {
     p->enabled  = 1U;
+    p->open_loop_mod_amp = 0.0f;
     p->vff_gain = 0.0f;   /* A8: restart soft ramp each enable */
     p->q_ref_pu = 0.0f;   /* A9: restart Q ramp each enable    */
     p->active_pwr_ref_kW     = 0.0f;  /* Restart grid-export power ramps  */
     p->reactive_pwr_ref_kvar = 0.0f;  /* each enable, same as q_ref_pu    */
-    GPIO_writePin(INV_BLOCK, 0U);    /* Clear Inv Block output (pin1) */
+    p->vc_prev.a = 0.0f;
+    p->vc_prev.b = 0.0f;
+    p->vc_prev.c = 0.0f;
+    /* Reference UPS_Inv_P65x REC_ON_PIN polarity: GPIO10 high enables the
+     * external PWM gate, low blocks it. */
+    GPIO_writePin(INV_BLOCK, 1U);
     PWM_EnableInverter();
 }
 
 void Inverter_Disable(InverterCtrl_t *p)
 {
     p->enabled = 0U;
+    p->open_loop_mod_amp = 0.0f;
     /* The output contactor (GPIO34) is CPU2-owned now -- bypass_sequencer.c
      * (CPU2) opens it itself, reacting to CPU1_STATUS_INV_RUNNING dropping
      * (its inverter_running check) within one relay tick of p->enabled
      * going to 0 here. No direct GPIO write possible from this core
      * anymore (see Phase 2 of the sequencing-restructure plan). */
     PWM_DisableInverter();
-    GPIO_writePin(INV_BLOCK, 1U);    /* Assert Inv Block (pin1) */
+    GPIO_writePin(INV_BLOCK, 0U);    /* Disable external PWM gate (pin1) */
     p->vu_pi.integrator = 0.0f;
     p->vv_pi.integrator = 0.0f;
     p->vw_pi.integrator = 0.0f;
@@ -990,6 +1086,13 @@ void Inverter_Disable(InverterCtrl_t *p)
     p->iw_pi.integrator = 0.0f;
     p->gi_id_pi.integrator = 0.0f;
     p->gi_iq_pi.integrator = 0.0f;
+    p->gv_pos_id_pi.integrator = 0.0f;
+    p->gv_pos_iq_pi.integrator = 0.0f;
+    p->gv_neg_id_pi.integrator = 0.0f;
+    p->gv_neg_iq_pi.integrator = 0.0f;
+    p->vc_prev.a = 0.0f;
+    p->vc_prev.b = 0.0f;
+    p->vc_prev.c = 0.0f;
     p->sync_pi.integrator = 0.0f;
     SogiPll_Init(&p->bypass_pll, TWO_PI_F * GRID_FREQ_NOM_HZ, p->Ts);
 }
@@ -1277,8 +1380,12 @@ void Inverter_ApplyParams(InverterCtrl_t *p, const volatile Cpu2ToCpu1_t *par)
     }
 
     if(par->inv_g_vff >= 0.0f)         { p->vff_target = par->inv_g_vff; } /* A8: ramp to new target */
-    if(par->inv_g_hc >= 0.0f)          { p->harm_gain = par->inv_g_hc; }
+    if(par->inv_g_hc >= 0.0f)          { p->harm_gain = -par->inv_g_hc; }
     if(par->inv_g_delta_i >= 0.0f)     { p->share_delta_gain = par->inv_g_delta_i; }
+    if(par->inv_g_iff >= 0.0f)         { p->iff_gain = par->inv_g_iff; }
+    /* Reference setting is entered as a positive magnitude and applied with
+     * a negative sign in the zero-sequence current path. */
+    p->iz_gain = -par->inv_g_iz;
     if(par->inv_g_invc >= 0.0f)        { p->invc_gain = par->inv_g_invc; }
     if(par->inv_line_drop_comp >= 0.0f){ p->line_drop_gain = par->inv_line_drop_comp; }
     if(par->inv_retransfer_v_diff_V > 0.0f)

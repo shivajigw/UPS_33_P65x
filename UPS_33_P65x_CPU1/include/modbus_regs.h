@@ -3,35 +3,36 @@
  * UPS_33_P65x  –  Advanced Settings Modbus Holding Register Map
  *
  * Source: adv_setting_modbus.csv
- * Total holding registers: 2000  (0x0000 – 0x07CF)
+ * Parameter holding registers: 591 (0x0000 – 0x024E).
+ * Sequence command registers remain at 1997 – 1999 for compatibility.
+ * Addresses 591 – 1996 are reserved (read 0, writes ignored).
  *
- * Register address layout – block-of-100 alignment:
- *   Each group occupies exactly 100 holding registers.
- *   Unused addresses within a block are reserved (read 0, writes ignored).
- *   Group N starts at address N × 100.
+ * Register address layout – compact groups with fixed reserve gaps:
+ *   Identity, Version, Inv Harm, Inv PID, Rect Harm and Rect PID have no
+ *   trailing reserve. Every other group has 10 trailing reserved registers.
+ *   Reserved registers read as 0 and writes are silently ignored.
  *
- *   Block  Base  Group
- *   ─────  ────  ──────────────────
- *     0       0  Identity           (3 active /  97 reserved)
- *     1     100  Version            (4 active /  96 reserved)
- *     2     200  Inv Nominal        (10 active /  90 reserved)
- *     3     300  Inv User           (25 active /  75 reserved)
- *     4     400  Inv Cal            (36 active /  64 reserved)
- *     5     500  Inv Off Cal        (26 active /  74 reserved)
- *     6     600  Inv Alarm          (31 active /  69 reserved)
- *     7     700  Inv Harm           (16 active /  84 reserved)
- *     8     800  Inv PID (int16×0.001)(20 active /  80 reserved)
- *     9     900  Op Mode            (10 active /  90 reserved)
- *    10    1000  Inv Expert         (36 active /  64 reserved)
- *    11    1100  Rect Nominal       (14 active /  86 reserved)
- *    12    1200  Rect User          (38 active /  62 reserved)
- *    13    1300  Rect Cal           (38 active /  62 reserved)
- *    14    1400  Rect ADC Cal       (23 active /  77 reserved)
- *    15    1500  Rect Alarm         (29 active /  71 reserved)
- *    16    1600  Rect Harm          (16 active /  84 reserved)
- *    17    1700  Rect PID (int16×0.001)(35 active /  65 reserved)
- *    18    1800  Rect Op Mode       (8  active /  92 reserved)
- *    19    1900  Rect Expert        (33 active /  67 reserved)
+ *   Base  Group             Active  Reserve
+ *      0  Identity               3        0
+ *      3  Version                4        0
+ *      7  Inv Nominal           10       10
+ *     27  Inv User              25       10
+ *     62  Inv Cal               36       10
+ *    108  Inv Off Cal           26       10
+ *    144  Inv Alarm             31       10
+ *    185  Inv Harm              16        0
+ *    201  Inv PID               20        0
+ *    221  Op Mode               10       10
+ *    241  Inv Expert            36       10
+ *    287  Rect Nominal          14       10
+ *    311  Rect User             38       10
+ *    359  Rect Cal              38       10
+ *    407  Rect ADC Cal          23       10
+ *    440  Rect Alarm            29       10
+ *    479  Rect Harm             16        0
+ *    495  Rect PID              35        0
+ *    530  Rect Op Mode           8       10
+ *    548  Rect Expert           33       10
  *
  * PID group parameters are stored as int16_t with ×0.001 scale
  * (e.g. raw 1000 = gain 1.000, raw -500 = -0.500).  One register per param.
@@ -73,43 +74,43 @@
 #include <stdint.h>
 
 /*============================================================================
- * REGISTER GROUP BASE ADDRESSES  (block-of-100 alignment)
- * Each group occupies one 100-register block.  Addresses not used by active
- * fields within the block are reserved (read 0, writes silently ignored).
- *
- * PID blocks: 4 loops × 5 floats × 2 regs = 40 active (60 reserved)
- *             7 loops × 5 floats × 2 regs = 70 active (30 reserved)
+ * REGISTER GROUP BASE ADDRESSES  (compact layout)
+ * The six compact groups have no trailing gap; all others reserve 10.
  *===========================================================================*/
-#define MB_GROUP_SIZE           100U  /* Registers per group block             */
+#define MB_GROUP_RESERVE         10U  /* Trailing gap for non-compact groups   */
 
-#define MB_BASE_IDENTITY          0U  /* Block  0: 0x0000 – 0x0063  ( 3 used) */
-#define MB_BASE_VERSION         100U  /* Block  1: 0x0064 – 0x00C7  ( 4 used) */
-#define MB_BASE_INV_NOMINAL     200U  /* Block  2: 0x00C8 – 0x012B  (10 used) */
+#define MB_BASE_IDENTITY          0U
+#define MB_BASE_VERSION           3U
+#define MB_BASE_INV_NOMINAL       7U
 #define MB_REG_INV_MODBUS_ID    (MB_BASE_INV_NOMINAL + 4U)
-#define MB_BASE_INV_USER        300U  /* Block  3: 0x012C – 0x018F  (25 used) */
-#define MB_BASE_INV_CAL         400U  /* Block  4: 0x0190 – 0x01F3  (36 used) */
-#define MB_BASE_INV_OFF_CAL     500U  /* Block  5: 0x01F4 – 0x0257  (26 used) */
-#define MB_BASE_INV_ALARM       600U  /* Block  6: 0x0258 – 0x02BB  (31 used) */
+#define MB_BASE_INV_USER         27U
+#define MB_BASE_INV_CAL          62U
+#define MB_BASE_INV_OFF_CAL     108U
+#define MB_BASE_INV_ALARM       144U
 #define MB_REG_INV_AUTO_OFFSET_CAL (MB_BASE_INV_ALARM + 17U)
-#define MB_BASE_INV_HARM        700U  /* Block  7: 0x02BC – 0x031F  (16 used) */
-#define MB_BASE_INV_PID         800U  /* Block  8: 0x0320 – 0x0383  (20 used) */
-#define MB_BASE_OP_MODE         900U  /* Block  9: 0x0384 – 0x03E7  (10 used) */
-#define MB_BASE_INV_EXPERT     1000U  /* Block 10: 0x03E8 – 0x044B  (36 used) */
+#define MB_BASE_INV_HARM        185U
+#define MB_BASE_INV_PID         201U
+#define MB_BASE_OP_MODE         221U
+#define MB_BASE_INV_EXPERT      241U
 #define MB_REG_DACA_SELECT     (MB_BASE_INV_EXPERT + 34U)
 #define MB_REG_DACC_SELECT     (MB_BASE_INV_EXPERT + 35U)
-#define MB_BASE_RECT_NOMINAL   1100U  /* Block 11: 0x044C – 0x04AF  (14 used) */
-#define MB_BASE_RECT_USER      1200U  /* Block 12: 0x04B0 – 0x0513  (38 used) */
-#define MB_BASE_RECT_CAL       1300U  /* Block 13: 0x0514 – 0x0577  (38 used) */
-#define MB_BASE_RECT_ADC_CAL   1400U  /* Block 14: 0x0578 – 0x05DB  (23 used) */
-#define MB_BASE_RECT_ALARM     1500U  /* Block 15: 0x05DC – 0x063F  (29 used) */
+#define MB_BASE_RECT_NOMINAL    287U
+#define MB_BASE_RECT_USER       311U
+#define MB_BASE_RECT_CAL        359U
+#define MB_BASE_RECT_ADC_CAL    407U
+#define MB_BASE_RECT_ALARM      440U
 #define MB_REG_RECT_AUTO_OFFSET_CAL (MB_BASE_RECT_ALARM + 17U)
-#define MB_BASE_RECT_HARM      1600U  /* Block 16: 0x0640 – 0x06A3  (16 used) */
-#define MB_BASE_RECT_PID       1700U  /* Block 17: 0x06A4 – 0x0707  (35 used) */
-#define MB_BASE_RECT_OP_MODE   1800U  /* Block 18: 0x0708 – 0x076B  ( 8 used) */
-#define MB_BASE_RECT_EXPERT    1900U  /* Block 19: 0x076C – 0x07CF  (33 used) */
-#define MB_TOTAL_REGS          2000U  /* 20 blocks × 100 = 0x07D0              */
+#define MB_BASE_RECT_HARM       479U
+#define MB_BASE_RECT_PID        495U
+#define MB_BASE_RECT_OP_MODE    530U
+#define MB_BASE_RECT_EXPERT     548U
+#define MB_PARAM_REGS           591U  /* Parameters plus all reserve gaps      */
+#define MB_REG_RUN_CMD         1997U
+#define MB_REG_BYPASS_CMD      1998U
+#define MB_REG_RESET_CMD       1999U
+#define MB_TOTAL_REGS          2000U  /* Includes compatibility command range  */
 
-/* Diagnostic DAC selectors (holding registers 1034/1035).
+/* Diagnostic DAC selectors (holding registers 275/276).
  * Bipolar outputs are centred at midscale; unipolar outputs use 0..fullscale. */
 typedef enum
 {
@@ -141,6 +142,41 @@ typedef enum
 } DacDiagSelect_t;
 
 #define DAC_DIAG_SELECT_MAX DAC_DIAG_RECT_BRIDGE_I_R_A
+
+/* Diagnostic DAC selectors (holding registers 1034/1035).
+ * Bipolar outputs are centred at midscale; unipolar outputs use 0..fullscale. */
+#if 0 /* Duplicate selector declaration retained only for source history. */
+typedef enum
+{
+    DAC_DIAG_OFF_MIDSCALE       = 0U,
+    DAC_DIAG_VOUT_U_V           = 1U,  /* +/-500 V */
+    DAC_DIAG_VOUT_REF_U_V       = 2U,  /* +/-500 V */
+    DAC_DIAG_VOUT_ERR_U_V       = 3U,  /* +/-100 V */
+    DAC_DIAG_IOUT_U_A           = 4U,  /* +/-200 A */
+    DAC_DIAG_IOUT_REF_U_A       = 5U,  /* +/-200 A */
+    DAC_DIAG_INV_MOD_U          = 6U,  /* +/-1.0 */
+    DAC_DIAG_VIN_R_V            = 7U,  /* +/-500 V */
+    DAC_DIAG_IIN_R_A            = 8U,  /* +/-200 A */
+    DAC_DIAG_RECT_ID_REF_A      = 9U,  /* +/-200 A */
+    DAC_DIAG_RECT_ID_A          = 10U, /* +/-200 A */
+    DAC_DIAG_RECT_MOD_R         = 11U, /* +/-1.0 */
+    DAC_DIAG_VDC_TOTAL_V        = 12U, /* 0..1000 V */
+    DAC_DIAG_VDC_REF_V          = 13U, /* 0..1000 V */
+    DAC_DIAG_VDC_ERR_V          = 14U, /* +/-200 V */
+    DAC_DIAG_VBATT_V            = 15U, /* 0..800 V */
+    DAC_DIAG_IBATT_A            = 16U, /* +/-200 A */
+    DAC_DIAG_IBATT_REF_A        = 17U, /* +/-200 A */
+    DAC_DIAG_BB_DUTY            = 18U, /* 0..1.0 */
+    DAC_DIAG_VDC_IMBALANCE_V    = 19U, /* +/-100 V */
+    DAC_DIAG_DCBAL_DUTY         = 20U, /* 0..1.0 */
+    DAC_DIAG_VBYPASS_R_V        = 21U, /* +/-500 V */
+    DAC_DIAG_SYNC_ERROR_RAD     = 22U, /* +/-pi rad */
+    DAC_DIAG_INV_BRIDGE_I_U_A   = 23U, /* +/-200 A */
+    DAC_DIAG_RECT_BRIDGE_I_R_A  = 24U  /* +/-200 A */
+} DacDiagSelect_t;
+
+#define DAC_DIAG_SELECT_MAX DAC_DIAG_RECT_BRIDGE_I_R_A
+#endif
 
 /*============================================================================
  * PID LOOP REGISTER STRUCT  (5 × int16_t = 5 Modbus registers per loop)
@@ -276,7 +312,7 @@ typedef struct
 } MbInvNominal_t;
 
 /*============================================================================
- * INVERTER USER GROUP  (base 17, size 25)
+ * INVERTER USER GROUP  (base 27, size 25)
  *===========================================================================*/
 typedef struct
 {
@@ -308,7 +344,7 @@ typedef struct
 } MbInvUser_t;
 
 /*============================================================================
- * INVERTER CALIBRATION GROUP  (base 400, size 36)
+ * INVERTER CALIBRATION GROUP  (base 62, size 36)
  * Cal factors: Physical = Raw × 0.001  (1000 = 1.000 = nominal)
  * Max values : Physical = Raw × 0.1   (same scale as measurement)
  *===========================================================================*/
@@ -353,7 +389,7 @@ typedef struct
 } MbInvCal_t;
 
 /*============================================================================
- * INVERTER OFFSET CALIBRATION GROUP  (base 500, size 26)
+ * INVERTER OFFSET CALIBRATION GROUP  (base 108, size 26)
  * All fields are signed int16_t.  Physical = Raw × 0.1
  * e.g. raw -50 → -5.0 V offset;  raw +30 → +3.0 A offset
  *===========================================================================*/
@@ -388,9 +424,8 @@ typedef struct
 } MbInvOffCal_t;
 
 /*============================================================================
- * INVERTER ALARM AND TRIP SETTINGS GROUP  (base 600, size 31)
- * Register 617 is auto_offset_cal.  Writing 1 starts inverter ADC offset
- * capture; CPU2 stores the captured offsets in the 500-series offset-cal group.
+ * INVERTER ALARM AND TRIP SETTINGS GROUP  (base 144, size 31)
+ * MB_REG_INV_AUTO_OFFSET_CAL starts inverter ADC offset capture.
  *===========================================================================*/
 typedef struct
 {
@@ -432,7 +467,7 @@ typedef struct
 } MbInvAlarm_t;
 
 /*============================================================================
- * INVERTER HARMONIC SELECTION GROUP  (base 135, size 16)
+ * INVERTER HARMONIC SELECTION GROUP  (base 185, size 16)
  * 1 = enable injection of that harmonic order
  *===========================================================================*/
 typedef struct
@@ -456,7 +491,7 @@ typedef struct
 } MbInvHarm_t;
 
 /*============================================================================
- * OPERATING MODE SELECTION GROUP  (base 191, size 10)
+ * OPERATING MODE SELECTION GROUP  (base 221, size 10)
  * Inverter operating modes – one-hot: only one should be 1 at a time
  *===========================================================================*/
 typedef struct
@@ -474,7 +509,7 @@ typedef struct
 } MbOpMode_t;
 
 /*============================================================================
- * INVERTER EXPERT PARAMETER GROUP  (base 1000, size 36)
+ * INVERTER EXPERT PARAMETER GROUP  (base 241, size 36)
  * Fields marked (signed) use int16_t; positive-only fields use uint16_t.
  *===========================================================================*/
 typedef struct
@@ -518,7 +553,7 @@ typedef struct
 } MbInvExpert_t;
 
 /*============================================================================
- * RECTIFIER NOMINAL GROUP  (base 237, size 14)
+ * RECTIFIER NOMINAL GROUP  (base 287, size 14)
  *===========================================================================*/
 typedef struct
 {
@@ -539,7 +574,7 @@ typedef struct
 } MbRectNominal_t;
 
 /*============================================================================
- * RECTIFIER USER GROUP  (base 251, size 38)
+ * RECTIFIER USER GROUP  (base 311, size 38)
  *===========================================================================*/
 typedef struct
 {
@@ -584,7 +619,7 @@ typedef struct
 } MbRectUser_t;
 
 /*============================================================================
- * RECTIFIER CALIBRATION GROUP  (base 289, size 38)
+ * RECTIFIER CALIBRATION GROUP  (base 359, size 38)
  *===========================================================================*/
 typedef struct
 {
@@ -629,7 +664,7 @@ typedef struct
 } MbRectCal_t;
 
 /*============================================================================
- * RECTIFIER ADC OFFSET CALIBRATION GROUP  (base 1400, size 23)
+ * RECTIFIER ADC OFFSET CALIBRATION GROUP  (base 407, size 23)
  * All fields are signed int16_t.  Physical = Raw × 0.1
  *===========================================================================*/
 typedef struct
@@ -660,7 +695,7 @@ typedef struct
 } MbRectAdcCal_t;
 
 /*============================================================================
- * RECTIFIER ALARM AND TRIP SETTINGS GROUP  (base 1500, size 29)
+ * RECTIFIER ALARM AND TRIP SETTINGS GROUP  (base 440, size 29)
  *===========================================================================*/
 typedef struct
 {
@@ -696,7 +731,7 @@ typedef struct
 } MbRectAlarm_t;
 
 /*============================================================================
- * RECTIFIER HARMONIC SELECTION GROUP  (base 379, size 16)
+ * RECTIFIER HARMONIC SELECTION GROUP  (base 479, size 16)
  *===========================================================================*/
 typedef struct
 {
@@ -719,7 +754,7 @@ typedef struct
 } MbRectHarm_t;
 
 /*============================================================================
- * RECTIFIER OPERATING MODE SELECTION GROUP  (base 465, size 8)
+ * RECTIFIER OPERATING MODE SELECTION GROUP  (base 530, size 8)
  *===========================================================================*/
 typedef struct
 {
@@ -734,7 +769,7 @@ typedef struct
 } MbRectOpMode_t;
 
 /*============================================================================
- * RECTIFIER EXPERT PARAMETER GROUP  (base 1900, size 33)
+ * RECTIFIER EXPERT PARAMETER GROUP  (base 548, size 33)
  * Fields marked (signed) use int16_t; positive-only fields use uint16_t.
  *===========================================================================*/
 typedef struct
@@ -829,6 +864,11 @@ MB_STATIC_ASSERT(sizeof(MbRectExpert_t)  == 33U, rect_expert);
  *===========================================================================*/
 #define MB_METER_TOTAL_REGS     65U
 
+/* Input register 64: compact winding over-temperature fault summary. */
+#define MB_WOUND_OT_BB          (1U << 0)
+#define MB_WOUND_OT_INV         (1U << 1)
+#define MB_WOUND_OT_DCBAL       (1U << 2)
+
 typedef struct
 {
     /*--- Existing registers (0–23): DO NOT reorder ---*/
@@ -883,7 +923,7 @@ typedef struct
     uint16_t output_freq_hz;      /* [46] Output frequency (Hz × 100)          */
     uint16_t bypass_freq_hz;      /* [47] Bypass frequency (Hz × 100)          */
     uint16_t temp_ch[16];         /* [48–63] Temperature channels 0–15 (°C×10)*/
-    uint16_t res0;                /* [64] Reserved                             */
+    uint16_t winding_ot_faults;   /* [64] b0=BB, b1=inverter, b2=DC-balancer OT*/
 } MbMeterRegs_t;
 
 #ifdef __TMS320C28XX__

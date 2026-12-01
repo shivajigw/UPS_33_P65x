@@ -7,6 +7,13 @@
 #ifndef SYSTEM_PARAMS_H
 #define SYSTEM_PARAMS_H
 
+/* TEMPORARY UNPOWERED TABLE TEST ONLY.
+ * 1: bypass every software fault latch and all CMPSS->ePWM CBC trip routing
+ *    so raw PWM timing can be checked with no power stage connected.
+ * 0: restore the complete normal protection system.
+ * Never apply DC bus, mains, battery, or gate-driver power while this is 1. */
+#define BENCH_DISABLE_ALL_FAULTS     0U
+
 /*============================================================================
  * CPU / CLOCK
  *===========================================================================*/
@@ -151,11 +158,11 @@
 #define ADC_SCALE_INPUT_V_V     (INPUT_VOLT_FULLSCALE_V / ADC_MIDSCALE_CNT)
 
 /* DC Bus positive voltage: ADCA10 (pin 62) – unipolar 0 to 1260 V            */
-#define DCBUS_POS_FULLSCALE_V   1260.0f
+#define DCBUS_POS_FULLSCALE_V   630.0f
 #define ADC_SCALE_DCBUS_POS_V   (DCBUS_POS_FULLSCALE_V / ADC_FULLSCALE_CNT)
 
 /* DC Bus negative voltage: ADCB10 (pin 61) – unipolar 0 to −1260 V           */
-#define DCBUS_NEG_FULLSCALE_V   1260.0f
+#define DCBUS_NEG_FULLSCALE_V   630.0f
 #define ADC_SCALE_DCBUS_NEG_V   (DCBUS_NEG_FULLSCALE_V / ADC_FULLSCALE_CNT)
 
 /* Battery positive voltage: ADCA11 (pin 63) – unipolar 0–700 V               */
@@ -337,6 +344,7 @@ typedef enum
 #define RECT_MAIN_CON_GPIO      86U      /* Main input contactor (active-low)  */
 #define PROT_EPO_GPIO           91U      /* Emergency power-off input (act-hi) */
 #define PROT_WOUND_OT_GPIO      76U      /* Rectifier winding OT (active-low)  */
+#define INV_WOUND_OT_GPIO       77U      /* Inverter winding OT (active-low)   */
 #define BB_WOUND_OT_GPIO         99U      /* Buck-boost winding OT (active-low) */
 #define FAN1_FAIL_GPIO          40U      /* Fan 1 fail sense (active-low)      */
 #define FAN2_FAIL_GPIO          224U     /* Fan 2 fail sense (active-low)      */
@@ -346,8 +354,8 @@ typedef enum
 #define DI_DSAT_INV_U_PHASE     39U      /* DI - DSAT Inverter Phase U         */
 #define DI_DSAT_INV_V_PHASE     73U      /* DI - DSAT Inverter Phase V         */
 #define DI_DSAT_INV_W_PHASE     78U      /* DI - DSAT Inverter Phase W         */
-#define RECT_BLOCK              66U      /* DO - Rect Block                    */
-#define INV_BLOCK               10U      /* DO - Inv Block                     */
+#define RECT_BLOCK              66U      /* DO - rectifier PWM enable, active high */
+#define INV_BLOCK               10U      /* DO - inverter PWM enable, active high */
 #define BB_BLOCK                38U      /* DO - BB Block                      */
 #define DCBAL_BLOCK             30U      /* DO - DCBal Block                   */
 
@@ -414,8 +422,14 @@ typedef enum
 /*============================================================================
  * IPC WATCHDOG
  *===========================================================================*/
-#define IPC_WATCHDOG_TIMEOUT_MS 100U     /* CPU2 must respond within 100 ms  */
+/* CPU2 heartbeat arrives every 10 ms; nothing on this link needs a
+ * sub-second reaction, so this is widened to a few seconds of real
+ * silence rather than tripping on a brief scheduling/debug-halt blip. */
+#define IPC_WATCHDOG_TIMEOUT_MS 3000U    /* CPU2 must respond within 3 s     */
 #define CLA_WDG_TIMEOUT_CYCLES  200U     /* CLA: no heartbeat → 200 CLA ticks*/
+
+/* Temporary PCB bench setting. Must be cleared before powered testing. */
+#define BENCH_DISABLE_ALL_WATCHDOGS  1U
 
 /*============================================================================
  * FAN SPEED CONTROL

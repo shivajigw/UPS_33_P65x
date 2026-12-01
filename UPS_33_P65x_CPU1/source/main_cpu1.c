@@ -460,6 +460,8 @@ void Device_initGPIO(void)
 
 static uint16_t s_cpu1_to_cpu2_hb_divider = 0U;
 static uint16_t s_cpu2_hb_miss_ms         = 0U;
+static volatile uint16_t s_bb_fast_override_seen = 0U;
+static volatile uint16_t s_bb_fast_enable_seen   = 0U;
 
 /* CPU2-dead fallback (user-confirmed requirement): once CPU2 is declared
  * unreachable (below), reclaim the contactor/STSW GPIOs it owns and force
@@ -521,6 +523,16 @@ static uint32_t BuildCpu1StatusFlags(void)
 
 static void PublishCpu1Telemetry(void)
 {
+    float dc_v_pos_cal = Cpu2ToCpu1Data.dc_v_pos_cal;
+    float dc_v_neg_cal = Cpu2ToCpu1Data.dc_v_neg_cal;
+    float dc_v_pos_display;
+    float dc_v_neg_display;
+
+    if((dc_v_pos_cal < 0.1f) || (dc_v_pos_cal > 2.0f)) { dc_v_pos_cal = 1.0f; }
+    if((dc_v_neg_cal < 0.1f) || (dc_v_neg_cal > 2.0f)) { dc_v_neg_cal = 1.0f; }
+    dc_v_pos_display = g_adc_shadow.vdc_pos_V * dc_v_pos_cal;
+    dc_v_neg_display = g_adc_shadow.vdc_neg_V * dc_v_neg_cal;
+
     Cpu1ToCpu2Data.vout_u_V         = g_adc_shadow.vout_u_V;
     Cpu1ToCpu2Data.vout_v_V         = g_adc_shadow.vout_v_V;
     Cpu1ToCpu2Data.vout_w_V         = g_adc_shadow.vout_w_V;
@@ -533,9 +545,12 @@ static void PublishCpu1Telemetry(void)
     Cpu1ToCpu2Data.vinv_u_V         = g_adc_shadow.vinv_u_V;
     Cpu1ToCpu2Data.vinv_v_V         = g_adc_shadow.vinv_v_V;
     Cpu1ToCpu2Data.vinv_w_V         = g_adc_shadow.vinv_w_V;
-    Cpu1ToCpu2Data.vdc_pos_V        = g_adc_shadow.vdc_pos_V;
-    Cpu1ToCpu2Data.vdc_neg_V        = g_adc_shadow.vdc_neg_V;
-    Cpu1ToCpu2Data.vdc_total_V      = g_adc_shadow.vdc_total_V;
+    /* DC calibration is display/metering-only.  Keep it out of g_adc_shadow:
+     * that structure feeds the fast rectifier, inverter, balancing and
+     * protection loops, whose behaviour must not change with HMI calibration. */
+    Cpu1ToCpu2Data.vdc_pos_V        = dc_v_pos_display;
+    Cpu1ToCpu2Data.vdc_neg_V        = dc_v_neg_display;
+    Cpu1ToCpu2Data.vdc_total_V      = dc_v_pos_display + dc_v_neg_display;
     Cpu1ToCpu2Data.vbatt_V          = g_adc_shadow.vbatt_V;
     Cpu1ToCpu2Data.iout_u_A         = g_adc_shadow.iout_u_A;
     Cpu1ToCpu2Data.iout_v_A         = g_adc_shadow.iout_v_A;
@@ -584,6 +599,29 @@ static void PublishCpu1Telemetry(void)
     Cpu1ToCpu2Data.pwm_rect_enabled = g_rect.enabled;
     Cpu1ToCpu2Data.pwm_bb_enabled   = g_bb.enabled;
     Cpu1ToCpu2Data.pwm_dcbal_enabled = g_dcbal.enabled;
+
+    /* Live BB start-chain diagnostics.  Keep these outside the temporary
+     * all-fault bench guard so a normal build exposes the actual blocker. */
+    Cpu1ToCpu2Data.bb_debug_flags =
+        ((Cpu2ToCpu1Data.rect_test_mode != 0U) ? 0x0001U : 0U) |
+        ((g_rect.test_mode != 0U)              ? 0x0002U : 0U) |
+        ((g_rect.enabled != 0U)                ? 0x0004U : 0U) |
+        ((g_bb.enabled != 0U)                  ? 0x0008U : 0U) |
+        (((uint16_t)g_bb.mode & 0x0007U) << 4U) |
+        (((uint16_t)g_bb.hw_state & 0x0003U) << 8U) |
+        ((g_bb.support_active != 0U)            ? 0x0400U : 0U) |
+        (((g_cpu1_fault_flags & CPU1_FAULT_BB_LOCAL_MASK) == 0UL)
+                                                 ? 0x0800U : 0U) |
+        (((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_BB) == 0UL)
+                                                 ? 0x1000U : 0U) |
+        ((s_bb_fast_override_seen != 0U)         ? 0x4000U : 0U) |
+        ((s_bb_fast_enable_seen != 0U)           ? 0x8000U : 0U);
+    Cpu1ToCpu2Data.bb_epwm15_cmpa =
+        EPWM_getCounterCompareValue(EPWM15_BASE, EPWM_COUNTER_COMPARE_A);
+    Cpu1ToCpu2Data.bb_epwm15_tzflg =
+        EPWM_getTripZoneFlagStatus(EPWM15_BASE);
+    Cpu1ToCpu2Data.bb_gpio38_level = GPIO_readPin(BB_BLOCK);
+    Cpu1ToCpu2Data.cpu1_fw_marker  = 0x0027U;
 
     /* F4: Signal to CPU2 when ADC calibration registers are at factory defaults
      * (all zeros = no FRAM calibration loaded).  CPU2 should respond by
@@ -637,14 +675,39 @@ static void ApplyCpu2StageState(uint16_t seq_state)
         case CPU2_SEQ_XFER_TO_INV:
         case CPU2_SEQ_XFER_TO_BYP:
         case CPU2_SEQ_BATT_LOW:
-            if(!g_inv.enabled)   { Inverter_Enable(&g_inv); }
-            if(!g_dcbal.enabled) { DcBalancer_Enable(&g_dcbal); }
+            if(!g_inv.enabled &&
+               ((g_cpu1_fault_flags & CPU1_FAULT_INV_LOCAL_MASK) == 0UL) &&
+               ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_INV) == 0UL))
+            {
+                Inverter_Enable(&g_inv);
+            }
+            if(!g_dcbal.enabled &&
+               ((g_cpu1_fault_flags & CPU1_FAULT_DCBAL_LOCAL_MASK) == 0UL) &&
+               ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_DCBAL) == 0UL))
+            {
+                DcBalancer_Enable(&g_dcbal);
+            }
             break;
 
         case CPU2_SEQ_BATT_MODE:
-            if(!g_inv.enabled)   { Inverter_Enable(&g_inv); }
-            if(!g_bb.enabled)    { BuckBoost_Enable(&g_bb); }
-            if(!g_dcbal.enabled) { DcBalancer_Enable(&g_dcbal); }
+            if(!g_inv.enabled &&
+               ((g_cpu1_fault_flags & CPU1_FAULT_INV_LOCAL_MASK) == 0UL) &&
+               ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_INV) == 0UL))
+            {
+                Inverter_Enable(&g_inv);
+            }
+            if(!g_bb.enabled &&
+               ((g_cpu1_fault_flags & CPU1_FAULT_BB_LOCAL_MASK) == 0UL) &&
+               ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_BB) == 0UL))
+            {
+                BuckBoost_Enable(&g_bb);
+            }
+            if(!g_dcbal.enabled &&
+               ((g_cpu1_fault_flags & CPU1_FAULT_DCBAL_LOCAL_MASK) == 0UL) &&
+               ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_DCBAL) == 0UL))
+            {
+                DcBalancer_Enable(&g_dcbal);
+            }
             BuckBoost_SetMode(&g_bb, BB_MODE_DISCHARGE);
             break;
 
@@ -685,6 +748,9 @@ static void ApplyCpu2CommandUpdate(void)
     if(Cpu2ToCpu1Data.cmd_fault_reset)
     {
         Prot_Reset();
+        /* A local DSAT/winding-OT reset leaves the overall sequencer in its
+         * current state. Re-apply it so only the cleared stage is restarted. */
+        ApplyCpu2StageState(Cpu2ToCpu1Data.seq_state);
     }
 
     Rectifier_SetVdcRef(&g_rect, Cpu2ToCpu1Data.vdc_ref_V);
@@ -708,15 +774,38 @@ static void ApplyCpu2CommandUpdate(void)
     {
         Rectifier_DetectGridNominal(&g_rect);
     }
-    if(Cpu2ToCpu1Data.cmd_rect_pwm_enable && !g_rect.enabled)
+    if(Cpu2ToCpu1Data.cmd_rect_pwm_enable && !g_rect.enabled &&
+       ((g_cpu1_fault_flags & CPU1_FAULT_RECT_LOCAL_MASK) == 0UL))
     {
         Rectifier_Enable(&g_rect);
+
+        /* Rectifier TEST_MODE is also the buck-boost bench-test mode.  Tie
+         * the BB gate release to the rectifier PWM enable edge so the same
+         * HMI enable/disable control operates both stages during bench test.
+         * Keep every BB-local hardware protection active; TEST_MODE only
+         * supplies the operating request and selects the boost direction. */
+        if((g_rect.test_mode == 1U) &&
+           ((g_cpu1_fault_flags & CPU1_FAULT_BB_LOCAL_MASK) == 0UL) &&
+           ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_BB) == 0UL))
+        {
+            if(!g_bb.enabled) { BuckBoost_Enable(&g_bb); }
+            BuckBoost_SetMode(&g_bb, BB_MODE_DISCHARGE);
+        }
     }
     if(Cpu2ToCpu1Data.cmd_rect_pwm_disable && g_rect.enabled)
     {
         Rectifier_Disable(&g_rect);
+
+        /* In rectifier test mode the rectifier enable is the BB enable too. */
+        if((g_rect.test_mode == 1U) && g_bb.enabled)
+        {
+            BuckBoost_Disable(&g_bb);
+            BuckBoost_SetMode(&g_bb, BB_MODE_IDLE);
+        }
     }
-    if(Cpu2ToCpu1Data.cmd_start_inverter && !g_inv.enabled)
+    if(Cpu2ToCpu1Data.cmd_start_inverter && !g_inv.enabled &&
+       ((g_cpu1_fault_flags & CPU1_FAULT_INV_LOCAL_MASK) == 0UL) &&
+       ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_INV) == 0UL))
     {
         Inverter_Enable(&g_inv);
     }
@@ -726,13 +815,32 @@ static void ApplyCpu2CommandUpdate(void)
     }
     if(Cpu2ToCpu1Data.cmd_start_bb)
     {
-        if(!g_bb.enabled) { BuckBoost_Enable(&g_bb); }
-        BuckBoost_SetMode(&g_bb, BB_MODE_CHARGE_CC);
+        if(((g_cpu1_fault_flags & CPU1_FAULT_BB_LOCAL_MASK) == 0UL) &&
+           ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_BB) == 0UL))
+        {
+            BbMode_t requested_mode = (g_rect.test_mode == 1U) ?
+                                      BB_MODE_DISCHARGE : BB_MODE_CHARGE_CC;
+            if(!g_bb.enabled) { BuckBoost_Enable(&g_bb); }
+            /* Normal operation charges the battery (buck).  Rectifier test
+             * mode uses this same periodic request for booster bench pulses
+             * (discharge/boost), controlled by rectifier enable/disable.
+             * Do not reapply an unchanged mode every 1 ms: SetMode resets
+             * the BB transition debounce and PI state, which otherwise keeps
+             * support_active at zero and prevents booster pulses forever. */
+            if(g_bb.mode != requested_mode)
+            {
+                BuckBoost_SetMode(&g_bb, requested_mode);
+            }
+        }
     }
     if(Cpu2ToCpu1Data.cmd_stop_bb && g_bb.enabled)
     {
         BuckBoost_Disable(&g_bb);
         BuckBoost_SetMode(&g_bb, BB_MODE_IDLE);
+    }
+    if(Cpu2ToCpu1Data.cmd_stop_dcbal && g_dcbal.enabled)
+    {
+        DcBalancer_Disable(&g_dcbal);
     }
 
     /* cmd_close_stsw/cmd_open_stsw's manual-bypass-while-inverter-disabled
@@ -846,6 +954,27 @@ __interrupt void ISR_EPWM1(void)
         /* Buck-boost runs at Fsw alongside rectifier (same switching period) */
 #if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
         g_bb.enabled = 1U;
+#else
+        /* Rectifier test mode is the BB booster scope-test request.  Apply
+         * it in the same Fsw pass that consumes g_bb.enabled/mode so an IPC
+         * stop/update or slow-task ordering edge cannot leave EPWM15/16 in
+         * DEAD+OST between the 1 ms request and BuckBoost_Step().  The BB
+         * local hardware-fault latches remain authoritative.  In this
+         * explicit test mode do not wait for the normal DC-bus hysteresis
+         * debounce: the operator requested booster pulses directly. */
+        if((g_rect.test_mode == 1U) && g_rect.enabled &&
+           ((g_cpu1_fault_flags & CPU1_FAULT_BB_LOCAL_MASK) == 0UL) &&
+           ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_BB) == 0UL))
+        {
+            s_bb_fast_override_seen = 1U;
+            if(!g_bb.enabled) { BuckBoost_Enable(&g_bb); }
+            if(g_bb.mode != BB_MODE_DISCHARGE)
+            {
+                BuckBoost_SetMode(&g_bb, BB_MODE_DISCHARGE);
+            }
+            g_bb.support_active = 1U;
+            if(g_bb.enabled != 0U) { s_bb_fast_enable_seen = 1U; }
+        }
 #endif
         BuckBoost_Step(&g_bb);
 #if CPU1_ISR_WORST_CASE_PROFILE_ENABLE
@@ -902,6 +1031,12 @@ __interrupt void ISR_EPWM1(void)
     Prot_CheckDcOvSlow();
     Prot_CheckInverterDcUv();
     Prot_CheckOcSoft();
+
+#if BENCH_DISABLE_ALL_FAULTS
+    /* Monitor the real controller-generated PWM.  The earlier deterministic
+     * 50% compare override is intentionally no longer called. */
+    PWM_BenchCaptureStatus();
+#endif
 
     /* Step 7a: Temperature MUX scan -- one channel per call, pipelined (see
      * fan_ctrl.c). Cheap (a few GPIO writes + one ADC trigger/read + a 14-
@@ -1012,12 +1147,8 @@ __interrupt void ISR_CPUTIMER2(void)
         Prot_CheckDcEarth();    /* D6: DC earth fault monitor (framework stub) */
     }
 
-    /* Step 4: CBC trip count monitoring */
-    if(g_cbc_trip_count > CBC_TRIP_COUNT_MAX)
-    {
-        Prot_TripAll(CPU1_FAULT_CBC_EXCESSIVE, 0UL);
-        g_cbc_trip_count = 0U;
-    }
+    /* Step 4: CBC trip count monitoring, routed to the owning stage. */
+    Prot_CheckCbcExcessive();
 
     if(s_cpu2_hb_miss_ms < 0xFFFFU)
     {
@@ -1105,10 +1236,77 @@ __interrupt void ISR_CPUTIMER2(void)
             }
         }
     }
-    if(s_cpu2_hb_miss_ms > 200U)
+
+    /* Inverter TEST_MODE=1 is an explicit forced-start level request. The
+     * CPU2 state transition and cmd_start_inverter are edge-triggered IPC
+     * events; either can arrive while a preceding parameter update is still
+     * clearing an old local fault. Retry here once per millisecond so
+     * SEQ_INV_STARTING cannot remain stuck with g_inv.enabled == 0. Real
+     * inverter-local faults still block the retry. */
+    if((g_inv.test_mode == 1U) && !g_inv.enabled &&
+       ((g_cpu1_fault_flags & CPU1_FAULT_INV_LOCAL_MASK) == 0UL) &&
+       ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_INV) == 0UL))
+    {
+        Inverter_Enable(&g_inv);
+    }
+
+    /* Keep this level command synchronized independently of the parameter-
+     * update edge. It is safety-significant for both Rectifier_Step() and
+     * BuckBoost_Step() (the latter's bench battery-UV bypass), and CPU2 owns
+     * the authoritative Modbus/FRAM value in the shared command image. */
+    g_rect.test_mode = Cpu2ToCpu1Data.rect_test_mode;
+
+    /* Rectifier TEST_MODE=1 is also the BB booster bench mode. Follow the
+     * actual rectifier enabled level locally on CPU1 instead of relying only
+     * on the one-shot CPU2 rectifier-enable command. This makes the requested
+     * rectifier enable/disable control deterministic even if that IPC edge
+     * occurred before the BB test request was applied. All BB-local faults
+     * remain authoritative and prevent/revoke the enable below. */
+    if(g_rect.test_mode == 1U)
+    {
+        uint16_t bb_fault_clear =
+            (((g_cpu1_fault_flags & CPU1_FAULT_BB_LOCAL_MASK) == 0UL) &&
+             ((g_cpu1_fault_flags_ext & CPU1_FAULT2_WOUND_OT_BB) == 0UL)) ? 1U : 0U;
+
+        if(g_rect.enabled && bb_fault_clear)
+        {
+            if(!g_bb.enabled) { BuckBoost_Enable(&g_bb); }
+            if(g_bb.mode != BB_MODE_DISCHARGE)
+            {
+                BuckBoost_SetMode(&g_bb, BB_MODE_DISCHARGE);
+            }
+            /* Test mode is an explicit pulse request; normal operation still
+             * uses the DC-bus transition debounce in BuckBoost_Step(). */
+            g_bb.support_active = 1U;
+        }
+        else if(g_bb.enabled)
+        {
+            BuckBoost_Disable(&g_bb);
+            BuckBoost_SetMode(&g_bb, BB_MODE_IDLE);
+        }
+    }
+
+#if BENCH_DISABLE_ALL_FAULTS
+    /* Full all-fault bench build: keep the rectifier test-mode override too.
+     * Unlike inverter TEST_MODE=1 above, this path bypasses every protection
+     * and must remain compile-time guarded. */
+    if((g_rect.test_mode == 1U) && !g_rect.enabled)
+    {
+        Rectifier_Enable(&g_rect);
+    }
+#endif
+
+    /* No single-CPU reference exists for this timeout (CPU1<->CPU2 comms
+     * is new to this dual-CPU port). 200 ms was needlessly tight against a
+     * 10 ms heartbeat cadence -- a brief scheduling/debug-halt blip could
+     * trip it, and once tripped it's deliberately sticky (see below), so a
+     * short transient became a hard stop. IPC_WATCHDOG_TIMEOUT_MS (3 s) was
+     * already defined for exactly this purpose but never wired up. */
+#if !BENCH_DISABLE_ALL_WATCHDOGS
+    if(s_cpu2_hb_miss_ms > IPC_WATCHDOG_TIMEOUT_MS)
     {
         Prot_TripAll(CPU1_FAULT_CPU2_COMMS_LOSS, 0UL);
-        s_cpu2_hb_miss_ms = 200U;
+        s_cpu2_hb_miss_ms = IPC_WATCHDOG_TIMEOUT_MS;
 
         /* CPU2 is unreachable and can no longer drive the contactor/STSW
          * GPIOs it owns (85/86 rectifier SS+main, transferred in
@@ -1128,6 +1326,7 @@ __interrupt void ISR_CPUTIMER2(void)
             GPIO_writePin(RECT_MAIN_CON_GPIO, 1U);   /* Open (active-low) */
         }
     }
+#endif
     s_cpu1_to_cpu2_hb_divider++;
     if(s_cpu1_to_cpu2_hb_divider >= 10U)
     {

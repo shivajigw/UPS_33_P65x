@@ -24,19 +24,6 @@
 #include <string.h>
 #include <math.h>
 
-/* CPU2 fault flags (bit definitions) */
-#define CPU2_FAULT_INPUT_OV         (1UL << 0)
-#define CPU2_FAULT_INPUT_UV         (1UL << 1)
-#define CPU2_FAULT_OUTPUT_OV        (1UL << 2)
-#define CPU2_FAULT_OUTPUT_UV        (1UL << 3)
-#define CPU2_FAULT_OVERLOAD         (1UL << 4)
-#define CPU2_FAULT_OVER_TEMP        (1UL << 5)
-#define CPU2_FAULT_BATT_OV          (1UL << 6)
-#define CPU2_FAULT_BATT_UV          (1UL << 7)
-#define CPU2_FAULT_CPU1_COMMS       (1UL << 8)
-#define CPU2_FAULT_DC_OV            (1UL << 9)
-#define CPU2_FAULT_DC_UV            (1UL << 10)
-
 /* Protection thresholds (RMS values, CPU2 checks slower than CPU1 hardware) */
 #define PROT_DC_OV_V                850.0f   /* Total DC bus OV (V)          */
 #define PROT_DC_UV_V                550.0f   /* Total DC bus UV (V)          */
@@ -49,6 +36,12 @@
 #define PROT_BATT_OV_V              560.0f
 #define PROT_BATT_UV_V              390.0f
 
+#define CPU2_TEST_ALLOWED_FAULTS \
+    (CPU2_FAULT_INPUT_OV | CPU2_FAULT_OUTPUT_OV | CPU2_FAULT_BATT_OV | \
+     CPU2_FAULT_DC_OV | CPU2_FAULT_OVERLOAD | CPU2_FAULT_OVER_TEMP | \
+     CPU2_FAULT_RECT_OT | CPU2_FAULT_INV_OT | CPU2_FAULT_BB_OT | \
+     CPU2_FAULT_DCBAL_OT)
+
 /* Confirmation counters (multiple consecutive 1ms ticks required to trip)   */
 #define PROT_OV_CONFIRM_MS          100U     /* 100 ms for voltage OV/UV      */
 #define PROT_OL_CONFIRM_MS          60000U   /* 60 s overload before trip     */
@@ -58,16 +51,19 @@ static uint16_t s_input_ov_count   = 0U;
 static uint16_t s_input_uv_count   = 0U;
 static uint16_t s_fast_mains_fail_count = 0U;
 static uint16_t s_fast_mains_ov_count   = 0U;
-static uint16_t s_dc_ov_count      = 0U;
-static uint16_t s_dc_uv_count      = 0U;
 static uint16_t s_output_ov_count  = 0U;
 static uint16_t s_output_uv_count  = 0U;
 static uint32_t s_overload_110_count = 0UL;
 static uint32_t s_overload_125_count = 0UL;
 static uint32_t s_overload_150_count = 0UL;
 static uint32_t s_ot_count         = 0UL;
+static uint32_t s_rect_ot_count    = 0UL;
+static uint32_t s_inv_ot_count     = 0UL;
+static uint32_t s_bb_ot_count      = 0UL;
+static uint32_t s_dcbal_ot_count   = 0UL;
 static uint16_t s_batt_ov_count    = 0U;
 static uint16_t s_batt_uv_count    = 0U;
+static uint32_t s_latched_faults   = 0UL;
 
 /* ============================================================================
  * ProtLogic_Init()
@@ -78,16 +74,24 @@ void ProtLogic_Init(void)
     s_input_uv_count  = 0U;
     s_fast_mains_fail_count = 0U;
     s_fast_mains_ov_count   = 0U;
-    s_dc_ov_count     = 0U;
-    s_dc_uv_count     = 0U;
     s_output_ov_count = 0U;
     s_output_uv_count = 0U;
     s_overload_110_count = 0UL;
     s_overload_125_count = 0UL;
     s_overload_150_count = 0UL;
     s_ot_count        = 0UL;
+    s_rect_ot_count   = 0UL;
+    s_inv_ot_count    = 0UL;
+    s_bb_ot_count     = 0UL;
+    s_dcbal_ot_count  = 0UL;
     s_batt_ov_count   = 0U;
     s_batt_uv_count   = 0U;
+    s_latched_faults  = 0UL;
+}
+
+void ProtLogic_ResetFaults(void)
+{
+    s_latched_faults = 0UL;
 }
 
 /* ============================================================================
@@ -151,28 +155,15 @@ void ProtLogic_Step(const MeteringData_t *m,
     if(batt_ov_delay_ms == 0U) { batt_ov_delay_ms = PROT_OV_CONFIRM_MS; }
     if(batt_uv_delay_ms == 0U) { batt_uv_delay_ms = PROT_OV_CONFIRM_MS; }
 
-    /* -------------------------------------------------------------------
-     * DC bus monitoring
-     * ------------------------------------------------------------------ */
-    if(m->vdc_total_V > dc_ov_V)
-    {
-        if(++s_dc_ov_count >= dc_ov_delay_ms)
-        {
-            faults |= CPU2_FAULT_DC_OV;
-            s_dc_ov_count = 0U;
-        }
-    }
-    else { s_dc_ov_count = 0U; }
-
-    if(m->vdc_total_V < dc_uv_V && m->vdc_total_V > 10.0f)
-    {
-        if(++s_dc_uv_count >= dc_uv_delay_ms)
-        {
-            faults |= CPU2_FAULT_DC_UV;
-            s_dc_uv_count = 0U;
-        }
-    }
-    else { s_dc_uv_count = 0U; }
+    /* DC OV/UV protection is authoritative on CPU1, where each physical
+     * capacitor rail is checked independently using the fast ADC path.
+     * Do not compare CPU2's calibrated TOTAL-bus metering value against the
+     * per-capacitor dc_ov_level/dc_uv_level registers: that falsely trips a
+     * healthy 700 V total bus against the 425 V per-cap OV setting. */
+    (void)dc_ov_V;
+    (void)dc_uv_V;
+    (void)dc_ov_delay_ms;
+    (void)dc_uv_delay_ms;
 
     /* -------------------------------------------------------------------
      * Fast mains fail/OV -- instantaneous Clarke (alpha-beta) magnitude of
@@ -322,25 +313,37 @@ void ProtLogic_Step(const MeteringData_t *m,
     else { s_overload_110_count = 0UL; }
 
     /* -------------------------------------------------------------------
-     * Over-temperature (all 16 MUX channels)
+     * Over-temperature, separated by the physical stage owning each MUX
+     * channel. STSW/battery-room/ambient channels remain system-wide.
      * ------------------------------------------------------------------ */
     {
-        float tmax = 0.0f;
+        float dcbal_t = (m->temp_c[0] > m->temp_c[1]) ? m->temp_c[0] : m->temp_c[1];
+        float rect_t = m->temp_c[2];
+        float inv_t = m->temp_c[3];
+        float bb_t = m->temp_c[8];
+        float system_t = m->temp_c[12];
         uint16_t ch;
-        for(ch = 0U; ch < 16U; ch++)
-        {
-            if(m->temp_c[ch] > tmax) { tmax = m->temp_c[ch]; }
-        }
-        if(tmax > ot_trip_C)
-        {
-            s_ot_count++;
-            if(s_ot_count >= ot_trip_delay_ms)
-            {
-                faults |= CPU2_FAULT_OVER_TEMP;
-                s_ot_count = 0UL;
-            }
-        }
-        else { s_ot_count = 0UL; }
+        for(ch = 4U; ch <= 6U; ch += 2U) { if(m->temp_c[ch] > rect_t) { rect_t = m->temp_c[ch]; } }
+        for(ch = 5U; ch <= 7U; ch += 2U) { if(m->temp_c[ch] > inv_t) { inv_t = m->temp_c[ch]; } }
+        for(ch = 9U; ch <= 11U; ch++) { if(m->temp_c[ch] > bb_t) { bb_t = m->temp_c[ch]; } }
+        for(ch = 13U; ch <= 15U; ch++) { if(m->temp_c[ch] > system_t) { system_t = m->temp_c[ch]; } }
+
+#define CHECK_OT_GROUP(temp_, count_, fault_) \
+        do { \
+            if((temp_) > ot_trip_C) { \
+                (count_)++; \
+                if((count_) >= ot_trip_delay_ms) { \
+                    faults |= (fault_); \
+                    (count_) = 0UL; \
+                } \
+            } else { (count_) = 0UL; } \
+        } while(0)
+        CHECK_OT_GROUP(rect_t,   s_rect_ot_count,  CPU2_FAULT_RECT_OT);
+        CHECK_OT_GROUP(inv_t,    s_inv_ot_count,   CPU2_FAULT_INV_OT);
+        CHECK_OT_GROUP(bb_t,     s_bb_ot_count,    CPU2_FAULT_BB_OT);
+        CHECK_OT_GROUP(dcbal_t,  s_dcbal_ot_count, CPU2_FAULT_DCBAL_OT);
+        CHECK_OT_GROUP(system_t, s_ot_count,       CPU2_FAULT_OVER_TEMP);
+#undef CHECK_OT_GROUP
     }
 
     /* -------------------------------------------------------------------
@@ -375,5 +378,27 @@ void ProtLogic_Step(const MeteringData_t *m,
     extern volatile uint16_t g_cpu1_comms_ok;
     if(!g_cpu1_comms_ok) { faults |= CPU2_FAULT_CPU1_COMMS; }
 
-    *fault_flags_out = faults;
+    /* Test Mode whitelist: retain only OV, OT and overload faults owned by
+     * CPU2. OC and selectable DSAT are enforced by CPU1. */
+    if((g_mb_inv_user.test_mode == 1U) ||
+       (g_mb_rect_user.test_mode == 1U))
+    {
+        faults &= CPU2_TEST_ALLOWED_FAULTS;
+        s_latched_faults &= CPU2_TEST_ALLOWED_FAULTS;
+        s_fast_mains_fail_count = 0U;
+        s_input_uv_count = 0U;
+        s_output_uv_count = 0U;
+        s_batt_uv_count = 0U;
+    }
+
+#if BENCH_DISABLE_ALL_FAULTS
+    /* Temporary unpowered-table mode: remove even system/global software
+     * faults so the sequencer cannot be held in SEQ_FAULT while checking
+     * raw PWM timing. */
+    faults = 0UL;
+    s_latched_faults = 0UL;
+#else
+    s_latched_faults |= faults;
+#endif
+    *fault_flags_out = s_latched_faults;
 }

@@ -57,7 +57,7 @@
 
 /* Set CPU2_HMI_MONITOR_TEST_BITS_ENABLE to 1 only for UPS Monitor/HMI checks.
  * These values override the CPU1 fault/status input registers exported by HMI. */
-#define CPU2_HMI_MONITOR_TEST_BITS_ENABLE   1U
+#define CPU2_HMI_MONITOR_TEST_BITS_ENABLE   0U
 #define CPU2_HMI_MONITOR_TEST_STATUS_FLAGS  (CPU1_STATUS_INV_RUNNING | \
                                              CPU1_STATUS_RECT_RUNNING | \
                                              CPU1_STATUS_BB_RUNNING | \
@@ -131,6 +131,8 @@ extern void Seq_SetStopCmd(void);
 extern void Seq_SetBypassCmd(void);
 extern void Seq_SetResetCmd(void);
 extern uint16_t FRAM_ReadParamReg(uint16_t reg_addr);
+extern uint16_t FRAM_ReadParamRange(uint16_t start_reg, uint16_t count,
+                                    uint16_t *values);
 extern uint16_t FRAM_WriteParamRange(uint16_t start_reg, uint16_t count);
 
 static uint16_t HMI_CRC16(const uint8_t *buf, uint16_t len);
@@ -205,11 +207,6 @@ static uint16_t HMI_IsAcceptedSlave(uint8_t addr)
 
 static uint16_t HMI_CanonicalRegAddr(uint16_t addr)
 {
-    if(addr == 11U)
-    {
-        return MB_REG_INV_MODBUS_ID;
-    }
-
     return addr;
 }
 
@@ -283,6 +280,19 @@ static uint16_t HMI_ToS16Scaled(float value, float scale)
 
 static uint16_t HMI_CommitRangeToFram(uint16_t start_reg, uint16_t count)
 {
+    uint32_t end_reg;
+
+    if(start_reg >= MB_PARAM_REGS)
+    {
+        return 1U;  /* Entire range is reserved compatibility space. */
+    }
+
+    end_reg = (uint32_t)start_reg + (uint32_t)count;
+    if(end_reg > (uint32_t)MB_PARAM_REGS)
+    {
+        count = (uint16_t)(MB_PARAM_REGS - start_reg);
+    }
+
     return (FRAM_WriteParamRange(start_reg, count) != 0U) ? 1U : 0U;
 }
 
@@ -476,7 +486,12 @@ static void HMI_UpdateInputRegs(void)
         m->temp_ch[ch] = HMI_ToU16Scaled_U(g_meter.temp_c[ch], 10.0f);
     }
 
-    m->reserved_0040      = 0U;
+    /* Legacy HMI read window ends at register 64. Mirror the extended
+     * winding-OT bits here; the full word remains at registers 80/81. */
+    m->winding_ot_faults  = (uint16_t)(Cpu1ToCpu2Data.fault_flags_ext &
+                                       (CPU1_FAULT2_WOUND_OT_BB |
+                                        CPU1_FAULT2_WOUND_OT_INV |
+                                        CPU1_FAULT2_WOUND_OT_DCBAL));
     m->ibypass_r_rms      = HMI_ToU16_0p1_U(g_meter.ibypass_r_rms_A);
     m->ibypass_y_rms      = HMI_ToU16_0p1_U(g_meter.ibypass_y_rms_A);
     m->ibypass_b_rms      = HMI_ToU16_0p1_U(g_meter.ibypass_b_rms_A);
@@ -511,12 +526,19 @@ static void HMI_UpdateInputRegs(void)
     m->pout_u_pf = HMI_ToU16Scaled_U(g_meter.pout_u_pf, 1000.0f);
     m->pout_v_pf = HMI_ToU16Scaled_U(g_meter.pout_v_pf, 1000.0f);
     m->pout_w_pf = HMI_ToU16Scaled_U(g_meter.pout_w_pf, 1000.0f);
+    m->bb_debug_flags    = Cpu1ToCpu2Data.bb_debug_flags;
+    m->bb_epwm15_cmpa    = Cpu1ToCpu2Data.bb_epwm15_cmpa;
+    m->bb_epwm15_tzflg   = Cpu1ToCpu2Data.bb_epwm15_tzflg;
+    m->bb_gpio38_level   = Cpu1ToCpu2Data.bb_gpio38_level;
+    m->cpu1_fw_marker    = Cpu1ToCpu2Data.cpu1_fw_marker;
 }
 
 static void HMI_FC03_ReadHolding(void)
 {
     uint16_t reg_addr = ((uint16_t)s_hmi_rx_buf[2] << 8U) | s_hmi_rx_buf[3];
     uint16_t reg_cnt  = ((uint16_t)s_hmi_rx_buf[4] << 8U) | s_hmi_rx_buf[5];
+    uint16_t fram_values[HMI_MAX_READ_REGS];
+    uint16_t use_fram_burst = 0U;
     uint16_t tx_len;
     uint16_t i;
 
@@ -530,6 +552,23 @@ static void HMI_FC03_ReadHolding(void)
     {
         HMI_SendException(HMI_FC_READ_HOLD_REGS, HMI_EX_ILLEGAL_ADDR);
         return;
+    }
+
+    if((HMI_IsRtcRange(reg_addr, reg_cnt) == 0U) &&
+       (((uint32_t)reg_addr + (uint32_t)reg_cnt) <= (uint32_t)MB_PARAM_REGS))
+    {
+        uint32_t end_reg = (uint32_t)reg_addr + (uint32_t)reg_cnt;
+
+        if(!((reg_addr <= 11U) && (end_reg > 11U)))
+        {
+            if(FRAM_ReadParamRange(HMI_CanonicalRegAddr(reg_addr), reg_cnt,
+                                   fram_values) == 0U)
+            {
+                HMI_SendException(HMI_FC_READ_HOLD_REGS, HMI_EX_SLAVE_FAILURE);
+                return;
+            }
+            use_fram_burst = 1U;
+        }
     }
 
     s_hmi_tx_buf[0] = s_req_slave_addr;
@@ -553,7 +592,9 @@ static void HMI_FC03_ReadHolding(void)
         }
         else
         {
-            val = ptr ? FRAM_ReadParamReg(canonical_addr) : 0U;
+            val = ptr ? ((use_fram_burst != 0U) ? fram_values[i]
+                                                   : FRAM_ReadParamReg(canonical_addr))
+                      : 0U;
         }
 
         s_hmi_tx_buf[tx_len++] = (uint8_t)(val >> 8U);
@@ -660,7 +701,12 @@ static void HMI_FC06_WriteSingle(void)
     ptr = MB_RegPtr(HMI_CanonicalRegAddr(reg_addr));
     if(ptr == NULL)
     {
-        HMI_SendException(HMI_FC_WRITE_SINGLE_REG, HMI_EX_ILLEGAL_ADDR);
+        /* Reserved address: accept the request and ignore the value. */
+        if(s_req_slave_addr != 0U)
+        {
+            memcpy(s_hmi_tx_buf, s_hmi_rx_buf, 6U);
+            HMI_SendResponse(6U);
+        }
         return;
     }
 
@@ -670,11 +716,13 @@ static void HMI_FC06_WriteSingle(void)
     {
         HMI_RestoreRangeFromFram(reg_addr, 1U);
         PublishCpu2ParamsFromModbus();
+        IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
         HMI_SendException(HMI_FC_WRITE_SINGLE_REG, HMI_EX_SLAVE_FAILURE);
         return;
     }
 
     PublishCpu2ParamsFromModbus();
+    IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
     Cpu2_OnHoldingRegsWritten(reg_addr, 1U);
     g_pending_cmd = 1U;
 
@@ -745,32 +793,28 @@ static void HMI_FC10_WriteMultiple(void)
 
     for(i = 0U; i < reg_cnt; i++)
     {
-        if(MB_RegPtr(HMI_CanonicalRegAddr(reg_addr + i)) == NULL)
-        {
-            HMI_SendException(HMI_FC_WRITE_MULTI_REGS, HMI_EX_ILLEGAL_ADDR);
-            return;
-        }
-    }
-
-    for(i = 0U; i < reg_cnt; i++)
-    {
         uint16_t idx  = 7U + (uint16_t)(i * 2U);
         uint16_t addr = reg_addr + i;
         uint16_t val  = ((uint16_t)s_hmi_rx_buf[idx] << 8U) | s_hmi_rx_buf[idx + 1U];
         uint16_t *ptr = MB_RegPtr(HMI_CanonicalRegAddr(addr));
 
-        *ptr = val;
+        if(ptr != NULL)
+        {
+            *ptr = val;
+        }
     }
 
     if(HMI_CommitRangeToFram(HMI_CanonicalRegAddr(reg_addr), reg_cnt) == 0U)
     {
         HMI_RestoreRangeFromFram(reg_addr, reg_cnt);
         PublishCpu2ParamsFromModbus();
+        IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
         HMI_SendException(HMI_FC_WRITE_MULTI_REGS, HMI_EX_SLAVE_FAILURE);
         return;
     }
 
     PublishCpu2ParamsFromModbus();
+    IPC_setFlagLtoR(IPC_CPU2_L_CPU1_R_BASE, IPC_FLAG_CPU2_PARAM_UPDATE);
     Cpu2_OnHoldingRegsWritten(reg_addr, reg_cnt);
     g_pending_cmd = 1U;
 

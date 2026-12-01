@@ -49,12 +49,9 @@
  *              EPWM8 SOCA at CTR=0 (inverter sync, same rate as EPWM1 ISR).
  *
  * Trip zones:
- *   - CBC: stage-local CMPSS trips routed through dedicated EPWM XBAR lines
- *          and armed on DCAEVT2, matching UPS_Rect_P65x's HAL_setupPWMforTrip()
- *          and AHF_P65x's per-phase scheme exactly: each phase gets its own
- *          TRIPn line, carrying only that phase's own CMPSS high+low
- *          (positive/negative-half OC) outputs, so CBC trips only that
- *          phase's two legs -- not the whole bridge.
+ *   - CBC: converter-local CMPSS trips routed through dedicated EPWM XBAR
+ *          lines and armed only on DCAEVT2. Any phase OC cycle-trips every
+ *          PWM leg in that converter, without affecting another converter.
  *   - OST: software/DSAT hard faults force a one-shot trip via
  *          EPWM_TZ_FORCE_EVENT_OST (PWM_ForceOST(), PWM_DisableInverter(),
  *          etc.). There is no hardware-sourced OST line (OSHT5/XBAR_TRIP5
@@ -64,6 +61,7 @@
 
 #include "../include/F28P65x_Device.h"
 #include "../include/system_params.h"
+#include "../include/ipc_shared.h"
 
 static void PWM_SetupXBAR(void)
 {
@@ -79,25 +77,45 @@ static void PWM_SetupXBAR(void)
     XBAR_disableEPWMMux(XBAR_TRIP8, 0xFFFFFFFFUL);
     XBAR_disableEPWMMux(XBAR_TRIP9, 0xFFFFFFFFUL);
 
-    /* TRIP1: Rectifier R phase OC, both current directions. */
+    /* TRIP1: all rectifier phases, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX14_CMPSS8_CTRIPH);
     XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX15_CMPSS8_CTRIPL);
-    XBAR_enableEPWMMux(XBAR_TRIP1, XBAR_MUX14 | XBAR_MUX15);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX02_CMPSS2_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX03_CMPSS2_CTRIPL);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX60_CMPSS10_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX61_CMPSS10_CTRIPL);
+#if !BENCH_DISABLE_ALL_FAULTS
+    XBAR_enableEPWMMux(XBAR_TRIP1, XBAR_MUX14 | XBAR_MUX15 |
+                                   XBAR_MUX02 | XBAR_MUX03 |
+                                   XBAR_MUX60 | XBAR_MUX61);
+#endif
 
-    /* TRIP2: Inverter U phase OC, both current directions. */
+    /* TRIP2: all inverter phases, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX58_CMPSS9_CTRIPH);
     XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX59_CMPSS9_CTRIPL);
-    XBAR_enableEPWMMux(XBAR_TRIP2, XBAR_MUX58 | XBAR_MUX59);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX12_CMPSS7_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX13_CMPSS7_CTRIPL);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX62_CMPSS11_CTRIPH);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX63_CMPSS11_CTRIPL);
+#if !BENCH_DISABLE_ALL_FAULTS
+    XBAR_enableEPWMMux(XBAR_TRIP2, XBAR_MUX58 | XBAR_MUX59 |
+                                   XBAR_MUX12 | XBAR_MUX13 |
+                                   XBAR_MUX62 | XBAR_MUX63);
+#endif
 
     /* TRIP3: Buck-boost bridge OC, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP3, XBAR_EPWM_MUX08_CMPSS5_CTRIPH);
     XBAR_setEPWMMuxConfig(XBAR_TRIP3, XBAR_EPWM_MUX09_CMPSS5_CTRIPL);
+#if !BENCH_DISABLE_ALL_FAULTS
     XBAR_enableEPWMMux(XBAR_TRIP3, XBAR_MUX08 | XBAR_MUX09);
+#endif
 
     /* TRIP4: DC balancer bridge OC, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP4, XBAR_EPWM_MUX06_CMPSS4_CTRIPH);
     XBAR_setEPWMMuxConfig(XBAR_TRIP4, XBAR_EPWM_MUX07_CMPSS4_CTRIPL);
+#if !BENCH_DISABLE_ALL_FAULTS
     XBAR_enableEPWMMux(XBAR_TRIP4, XBAR_MUX06 | XBAR_MUX07);
+#endif
 
     /* TRIP6: Rectifier Y phase OC, both current directions. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP6, XBAR_EPWM_MUX02_CMPSS2_CTRIPH);
@@ -323,7 +341,6 @@ static void EPWM_ConfigDcBalancer(uint32_t base, uint16_t period,
      * doesn't keep outputting a frozen duty cycle on real hardware while
      * halted at a breakpoint. Present in both UPS_Inv_P65x/UPS_Rect_P65x's
      * HAL_setupPWMforTrip(); was missing here. */
-    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_CBC6);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZA, EPWM_TZ_ACTION_LOW);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZB, EPWM_TZ_ACTION_LOW);
     EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO);
@@ -412,7 +429,6 @@ static void EPWM_ConfigBuckBoost(uint32_t base, uint16_t period, uint16_t dt_cnt
      * doesn't keep outputting a frozen duty cycle on real hardware while
      * halted at a breakpoint. Present in both UPS_Inv_P65x/UPS_Rect_P65x's
      * HAL_setupPWMforTrip(); was missing here. */
-    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_CBC6);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZA, EPWM_TZ_ACTION_LOW);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZB, EPWM_TZ_ACTION_LOW);
     EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO);
@@ -678,8 +694,80 @@ void PWM_EnableInverter(void)
     uint32_t bases[] = { EPWM8_BASE, EPWM9_BASE, EPWM10_BASE, EPWM11_BASE,
                          EPWM12_BASE, EPWM13_BASE };
     for(uint32_t i = 0U; i < 6U; i++) {
-        EPWM_clearTripZoneFlag(bases[i], EPWM_TZ_INTERRUPT | EPWM_TZ_FLAG_OST);
+        EPWM_clearTripZoneFlag(bases[i], EPWM_TZ_INTERRUPT |
+                                        EPWM_TZ_FLAG_OST |
+                                        EPWM_TZ_FLAG_CBC |
+                                        EPWM_TZ_FLAG_DCAEVT2);
     }
+}
+
+/* Deterministic no-power waveform used only by BENCH_DISABLE_ALL_FAULTS.
+ * This deliberately bypasses the control-loop duty calculation and every
+ * hardware trip input so a scope check can isolate the ePWM/GPIO path. */
+void PWM_BenchForcePulses(void)
+{
+#if BENCH_DISABLE_ALL_FAULTS
+    uint32_t bases[] = {
+        EPWM1_BASE, EPWM2_BASE, EPWM3_BASE, EPWM4_BASE,
+        EPWM5_BASE, EPWM14_BASE,
+        EPWM8_BASE, EPWM9_BASE, EPWM10_BASE, EPWM11_BASE,
+        EPWM12_BASE, EPWM13_BASE
+    };
+    uint32_t i;
+
+    SysCtl_enablePeripheral(SYSCTL_PERIPH_CLK_TBCLKSYNC);
+    /* Both reference converters drive their external PWM gate high while
+     * running and low while tripped. */
+    GPIO_writePin(RECT_BLOCK, 1U);
+    GPIO_writePin(INV_BLOCK, 1U);
+
+    for(i = 0U; i < (sizeof(bases) / sizeof(bases[0])); i++)
+    {
+        uint16_t period = EPWM_getTimeBasePeriod(bases[i]);
+
+        EPWM_disableTripZoneSignals(bases[i], EPWM_TZ_SIGNAL_DCAEVT2);
+        EPWM_clearTripZoneFlag(bases[i], EPWM_TZ_INTERRUPT |
+                                         EPWM_TZ_FLAG_OST |
+                                         EPWM_TZ_FLAG_CBC |
+                                         EPWM_TZ_FLAG_DCAEVT2);
+        EPWM_setActionQualifierContSWForceAction(bases[i], EPWM_AQ_OUTPUT_A,
+                                                 EPWM_AQ_SW_DISABLED);
+        EPWM_setActionQualifierContSWForceAction(bases[i], EPWM_AQ_OUTPUT_B,
+                                                 EPWM_AQ_SW_DISABLED);
+        EPWM_setCounterCompareValue(bases[i], EPWM_COUNTER_COMPARE_A,
+                                    (uint16_t)(period / 2U));
+    }
+
+ #endif
+}
+
+/* Observe the actual control-generated PWM without changing any ePWM state. */
+void PWM_BenchCaptureStatus(void)
+{
+#if BENCH_DISABLE_ALL_FAULTS
+    static uint32_t capture_calls = 0UL;
+
+    capture_calls++;
+    Cpu1ToCpu2Data.bench_pwm_calls = capture_calls;
+    Cpu1ToCpu2Data.bench_rect_tbctr = EPWM_getTimeBaseCounterValue(EPWM1_BASE);
+    Cpu1ToCpu2Data.bench_rect_tbprd = EPWM_getTimeBasePeriod(EPWM1_BASE);
+    Cpu1ToCpu2Data.bench_rect_cmpa =
+        EPWM_getCounterCompareValue(EPWM1_BASE, EPWM_COUNTER_COMPARE_A);
+    Cpu1ToCpu2Data.bench_rect_tzflg = EPWM_getTripZoneFlagStatus(EPWM1_BASE);
+    Cpu1ToCpu2Data.bench_rect_aqcsfrc = HWREGH(EPWM1_BASE + EPWM_O_AQCSFRC);
+    Cpu1ToCpu2Data.bench_inv_tbctr = EPWM_getTimeBaseCounterValue(EPWM8_BASE);
+    Cpu1ToCpu2Data.bench_inv_tbprd = EPWM_getTimeBasePeriod(EPWM8_BASE);
+    Cpu1ToCpu2Data.bench_inv_cmpa =
+        EPWM_getCounterCompareValue(EPWM8_BASE, EPWM_COUNTER_COMPARE_A);
+    Cpu1ToCpu2Data.bench_inv_tzflg = EPWM_getTripZoneFlagStatus(EPWM8_BASE);
+    Cpu1ToCpu2Data.bench_inv_aqcsfrc = HWREGH(EPWM8_BASE + EPWM_O_AQCSFRC);
+    Cpu1ToCpu2Data.bench_block_levels =
+        (uint16_t)(GPIO_readPin(RECT_BLOCK) | (GPIO_readPin(INV_BLOCK) << 1U));
+    Cpu1ToCpu2Data.bench_rect_pin_levels =
+        (uint16_t)(GPIO_readPin(0U) | (GPIO_readPin(1U) << 1U));
+    Cpu1ToCpu2Data.bench_inv_pin_levels =
+        (uint16_t)(GPIO_readPin(74U) | (GPIO_readPin(75U) << 1U));
+#endif
 }
 void PWM_DisableInverter(void)
 {
@@ -694,7 +782,10 @@ void PWM_EnableRectifier(void)
     uint32_t bases[] = { EPWM1_BASE, EPWM2_BASE, EPWM3_BASE,
                          EPWM4_BASE, EPWM5_BASE, EPWM14_BASE };
     for(uint32_t i = 0U; i < 6U; i++) {
-        EPWM_clearTripZoneFlag(bases[i], EPWM_TZ_INTERRUPT | EPWM_TZ_FLAG_OST);
+        EPWM_clearTripZoneFlag(bases[i], EPWM_TZ_INTERRUPT |
+                                        EPWM_TZ_FLAG_OST |
+                                        EPWM_TZ_FLAG_CBC |
+                                        EPWM_TZ_FLAG_DCAEVT2);
     }
 }
 void PWM_DisableRectifier(void)
@@ -707,8 +798,10 @@ void PWM_DisableRectifier(void)
 }
 void PWM_EnableBuckBoost(void)
 {
-    EPWM_clearTripZoneFlag(EPWM15_BASE, EPWM_TZ_INTERRUPT | EPWM_TZ_FLAG_OST);
-    EPWM_clearTripZoneFlag(EPWM16_BASE, EPWM_TZ_INTERRUPT | EPWM_TZ_FLAG_OST);
+    EPWM_clearTripZoneFlag(EPWM15_BASE, EPWM_TZ_INTERRUPT | EPWM_TZ_FLAG_OST |
+                                        EPWM_TZ_FLAG_CBC | EPWM_TZ_FLAG_DCAEVT2);
+    EPWM_clearTripZoneFlag(EPWM16_BASE, EPWM_TZ_INTERRUPT | EPWM_TZ_FLAG_OST |
+                                        EPWM_TZ_FLAG_CBC | EPWM_TZ_FLAG_DCAEVT2);
 }
 void PWM_DisableBuckBoost(void)
 {
@@ -717,7 +810,8 @@ void PWM_DisableBuckBoost(void)
 }
 void PWM_EnableDcBalancer(void)
 {
-    EPWM_clearTripZoneFlag(EPWM17_BASE, EPWM_TZ_INTERRUPT | EPWM_TZ_FLAG_OST);
+    EPWM_clearTripZoneFlag(EPWM17_BASE, EPWM_TZ_INTERRUPT | EPWM_TZ_FLAG_OST |
+                                        EPWM_TZ_FLAG_CBC | EPWM_TZ_FLAG_DCAEVT2);
 }
 void PWM_DisableDcBalancer(void)
 {
