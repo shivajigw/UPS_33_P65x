@@ -97,13 +97,20 @@
 #define MB_BASE_RECT_ALARM      440U
 #define MB_BASE_RECT_HARM       479U
 #define MB_BASE_RECT_PID        495U
-#define MB_BASE_RECT_OP_MODE    530U
-#define MB_BASE_RECT_EXPERT     548U
+/* RECT_PID grew from 35 to 40 words (added boost_v loop) -- every base
+ * after it shifts by +5. */
+#define MB_BASE_RECT_OP_MODE    535U
+#define MB_BASE_RECT_EXPERT     553U
 #define MB_PARAM_REGS           591U  /* Parameters plus all reserve gaps      */
 #define MB_REG_RUN_CMD         1997U
 #define MB_REG_BYPASS_CMD      1998U
 #define MB_REG_RESET_CMD       1999U
 #define MB_TOTAL_REGS          2000U  /* Includes compatibility command range  */
+#define MB_COIL_CMD_ON         0x0100U /* Common SCIA/SCIB UPS ON command       */
+#define MB_COIL_CMD_OFF        0x0101U /* Common SCIA/SCIB UPS OFF command      */
+#define MB_COIL_CMD_RESET      0x0102U /* Common SCIA/SCIB fault-reset command  */
+#define MB_COIL_ON_VALUE       0xFF00U
+#define MB_COIL_OFF_VALUE      0x0000U
 #define MB_RTC_BASE            3000U  /* DS1390 binary RTC window             */
 #define MB_RTC_REG_COUNT       8U     /* sec, min, hr, day, date, month, year, command/status */
 #define MB_HOLD_TOTAL_REGS     (MB_RTC_BASE + MB_RTC_REG_COUNT)
@@ -136,10 +143,35 @@ typedef enum
     DAC_DIAG_VBYPASS_R_V        = 21U, /* +/-500 V */
     DAC_DIAG_SYNC_ERROR_RAD     = 22U, /* +/-pi rad */
     DAC_DIAG_INV_BRIDGE_I_U_A   = 23U, /* +/-200 A */
-    DAC_DIAG_RECT_BRIDGE_I_R_A  = 24U  /* +/-200 A */
+    DAC_DIAG_RECT_BRIDGE_I_R_A  = 24U, /* +/-200 A */
+    DAC_DIAG_RECT_IQ_A          = 25U, /* +/-200 A -- q-axis current feedback,
+                                         * to check polarity on a scope same
+                                         * way as DAC_DIAG_RECT_ID_A (d-axis) */
+    /* Raw PI_Step() outputs (PICtrl_t.output), +/-1.0 modulation-index pu --
+     * distinct from the reference/feedback/error channels above, which
+     * show what feeds INTO a PI, not what comes OUT of it; and distinct
+     * from DAC_DIAG_RECT_MOD_R/DAC_DIAG_INV_MOD_U, which show the FINAL
+     * modulation after feedforward/damping/midpoint/harmonic terms are
+     * also combined in. Added to isolate a PI's own contribution from
+     * everything added to it downstream. */
+    DAC_DIAG_RECT_ID_PI_OUT         = 26U, /* +/-1.0 -- rectifier id_pi.output  */
+    DAC_DIAG_RECT_IQ_PI_OUT         = 27U, /* +/-1.0 -- rectifier iq_pi.output  */
+    DAC_DIAG_RECT_VDC_PI_OUT        = 28U, /* +/-1.0 -- rectifier vdc_pi.output */
+    /* Inverter: gi_id_pi/gi_iq_pi (grid-export current loop) and
+     * gv_pos_id_pi/gv_pos_iq_pi/gv_neg_id_pi/gv_neg_iq_pi (standalone
+     * voltage loop, pos/neg sequence) are the only inverter PI controllers
+     * actually invoked in Inverter_Step() -- vu_pi/vv_pi/vw_pi/iu_pi/
+     * iv_pi/iw_pi are dead code (never called), so no channel was added
+     * for those. */
+    DAC_DIAG_INV_GI_ID_PI_OUT       = 29U, /* +/-1.0 -- inverter gi_id_pi.output */
+    DAC_DIAG_INV_GI_IQ_PI_OUT       = 30U, /* +/-1.0 -- inverter gi_iq_pi.output */
+    DAC_DIAG_INV_GV_POS_ID_PI_OUT   = 31U, /* +/-1.0 -- inverter gv_pos_id_pi.output */
+    DAC_DIAG_INV_GV_POS_IQ_PI_OUT   = 32U, /* +/-1.0 -- inverter gv_pos_iq_pi.output */
+    DAC_DIAG_INV_GV_NEG_ID_PI_OUT   = 33U, /* +/-1.0 -- inverter gv_neg_id_pi.output */
+    DAC_DIAG_INV_GV_NEG_IQ_PI_OUT   = 34U  /* +/-1.0 -- inverter gv_neg_iq_pi.output */
 } DacDiagSelect_t;
 
-#define DAC_DIAG_SELECT_MAX DAC_DIAG_RECT_BRIDGE_I_R_A
+#define DAC_DIAG_SELECT_MAX DAC_DIAG_INV_GV_NEG_IQ_PI_OUT
 
 /*============================================================================
  * PID LOOP REGISTER STRUCT  (5 × int16_t = 5 Modbus registers per loop)
@@ -174,8 +206,10 @@ typedef struct
 } MbInvPid_t;
 
 /*============================================================================
- * RECTIFIER PID REGISTER STRUCT  (base MB_BASE_RECT_PID, 35 Modbus registers)
- * 7 loops: 4 current (pos/neg × iq/id) + DC voltage + batt voltage + batt I
+ * RECTIFIER PID REGISTER STRUCT  (base MB_BASE_RECT_PID, 40 Modbus registers)
+ * 8 loops: 4 current (pos/neg × iq/id) + DC voltage + batt voltage + batt I
+ * + boost/discharge DC-bus voltage (buck-boost's vdc_pi -- previously
+ * compile-time-only, no Modbus path existed for it at all).
  *===========================================================================*/
 typedef struct
 {
@@ -186,6 +220,7 @@ typedef struct
     MbPidLoop_t dc_v;          /* DC bus voltage outer loop                  */
     MbPidLoop_t batt_v;        /* Battery voltage loop                       */
     MbPidLoop_t batt_i;        /* Battery current loop                       */
+    MbPidLoop_t boost_v;       /* Boost/discharge DC-bus voltage loop (vdc_pi) */
 } MbRectPid_t;
 
 /*============================================================================
@@ -216,6 +251,7 @@ typedef struct
     MbPidLoopF_t dc_v;
     MbPidLoopF_t batt_v;
     MbPidLoopF_t batt_i;
+    MbPidLoopF_t boost_v;
 } MbRectPidF_t;
 
 /*============================================================================
@@ -285,7 +321,7 @@ typedef struct
     uint16_t out_uv_delay;           /* Output UV trip delay (ms, def 100)     */
     uint16_t out_ov_delay;           /* Output OV trip delay (ms, def 100)     */
     uint16_t out_ok_voltage;         /* Output OK level (V × 10, def 2300)    */
-    uint16_t out_ok_delay;           /* Output OK confirm delay (ms, def 100) */
+    uint16_t out_ok_delay;           /* Output OK confirm delay (ms, def 1000)*/
     uint16_t out_voltage_ref;        /* Output voltage reference (V × 10)     */
     uint16_t bypass_uv;              /* Bypass UV level (V × 10, def 1800)    */
     uint16_t bypass_ov;              /* Bypass OV level (V × 10, def 2800)    */
@@ -443,7 +479,7 @@ typedef struct
     uint16_t harm_13th;
     uint16_t harm_15th;
     uint16_t harm_17th;
-    uint16_t r1;
+    uint16_t harm_mu; /* Learning rate all orders (x0.001, default 100) */
     uint16_t r2;
     uint16_t r3;
     uint16_t r4;
@@ -514,8 +550,8 @@ typedef struct
     uint16_t async_transfer_delay;   /* Async (fast) transfer delay (ms)       */
     uint16_t res5;
     uint16_t res6;
-    uint16_t dac_a_select;           /* DACA diagnostic selector (0..24)      */
-    uint16_t dac_c_select;           /* DACC diagnostic selector (0..24)      */
+    uint16_t dac_a_select;           /* DACA diagnostic selector (0..34)      */
+    uint16_t dac_c_select;           /* DACC diagnostic selector (0..34)      */
 } MbInvExpert_t;
 
 /*============================================================================
@@ -580,7 +616,14 @@ typedef struct
     uint16_t walk_in_time;           /* Rectifier walk-in ramp time (ms)       */
     uint16_t batt_capacity_pct;      /* Estimated battery capacity (% × 10)    */
     uint16_t batt_temp_sensor_en;    /* Battery temperature sensor (0/1)       */
-    uint16_t r1;
+    /* Does NOT force any BB mode -- normal operation already charges the
+     * battery (buck) whenever the rectifier is running, which is all a
+     * buck bench test needs. Only disables non-latched, battery-voltage-
+     * based trips (the OV check in CPU1's BuckBoost_Step()) so a bench
+     * test without a real battery connected doesn't spuriously fault. Lets
+     * pulses and the buck output voltage be checked directly (e.g. while
+     * slowly ramping the input DC voltage). */
+    uint16_t buck_test_mode;         /* 0=normal, 1=disable battery OV trip    */
     uint16_t r2;
 } MbRectUser_t;
 
@@ -685,7 +728,7 @@ typedef struct
     uint16_t auto_offset_cal;
     uint16_t power_import_limit;
     uint16_t power_export_limit;
-    uint16_t r1;
+    uint16_t overload_102_time; /* 102-110% overload time (s x10, default 36000) */
     uint16_t r2;
     uint16_t r3;
     uint16_t r4;
@@ -709,7 +752,7 @@ typedef struct
     uint16_t harm_13th;
     uint16_t harm_15th;
     uint16_t harm_17th;
-    uint16_t r1;
+    uint16_t harm_mu; /* Learning rate all orders (x0.001, default 100) */
     uint16_t r2;
     uint16_t r3;
     uint16_t r4;
@@ -749,7 +792,11 @@ typedef struct
     int16_t  active_pwr_ref;         /* Active power ref (kW × 10, signed)    */
     uint16_t peak_curr_limit;        /* Rectifier peak current limit (A × 10) */
     uint16_t boost_peak_curr_limit;  /* Boost peak current limit (A × 10)     */
-    uint16_t dc_voltage_ref;         /* DC bus voltage reference (V × 10)     */
+    /* Signed (V × 10): ref's RecAdvSetting.c reads this straight from a
+     * plain `int DCVoltRef` with no lower-bound/sign check at all (only an
+     * upper clamp on the derived pu value), so a negative DC bus reference
+     * is a deliberately allowed value there, not an oversight. */
+    int16_t  dc_voltage_ref;         /* DC bus voltage reference (V × 10, signed) */
     uint16_t boost_voltage_ref;      /* Boost output voltage reference (V×10) */
     uint16_t buck_to_boost_v;        /* DC voltage: BUCK → BOOST switch (V×10)*/
     uint16_t boost_to_buck_v;        /* DC voltage: BOOST → BUCK switch (V×10)*/
@@ -804,7 +851,7 @@ extern MbRectCal_t     g_mb_rect_cal;      /* Block 13 –  38 words */
 extern MbRectAdcCal_t  g_mb_rect_adc_cal;  /* Block 14 –  23 words */
 extern MbRectAlarm_t   g_mb_rect_alarm;    /* Block 15 –  29 words */
 extern MbRectHarm_t    g_mb_rect_harm;     /* Block 16 –  16 words */
-extern MbRectPid_t     g_mb_rect_pid;      /* Block 17 –  35 words */
+extern MbRectPid_t     g_mb_rect_pid;      /* Block 17 –  40 words */
 extern MbRectOpMode_t  g_mb_rect_op_mode;  /* Block 18 –   8 words */
 extern MbRectExpert_t  g_mb_rect_expert;   /* Block 19 –  33 words */
 
@@ -837,7 +884,7 @@ MB_STATIC_ASSERT(sizeof(MbInvAlarm_t)    == 31U, inv_alarm);
 MB_STATIC_ASSERT(sizeof(MbInvHarm_t)     == 16U, inv_harm);
 MB_STATIC_ASSERT(sizeof(MbPidLoop_t)     ==  5U, pid_loop);   /* 5×int16     */
 MB_STATIC_ASSERT(sizeof(MbInvPid_t)      == 20U, inv_pid);    /* 4×5         */
-MB_STATIC_ASSERT(sizeof(MbRectPid_t)     == 35U, rect_pid);   /* 7×5         */
+MB_STATIC_ASSERT(sizeof(MbRectPid_t)     == 40U, rect_pid);   /* 8×5         */
 MB_STATIC_ASSERT(sizeof(MbOpMode_t)      == 10U, op_mode);
 MB_STATIC_ASSERT(sizeof(MbInvExpert_t)   == 36U, inv_expert);
 MB_STATIC_ASSERT(sizeof(MbRectNominal_t) == 14U, rect_nominal);
@@ -859,7 +906,9 @@ MB_STATIC_ASSERT(sizeof(MbRectExpert_t)  == 33U, rect_expert);
  * exactly and must not be reordered (backward compatibility).
  * Registers 0x0018–0x0040 (24–64) are extensions.
  *
- * Total: 65 input registers (0x0000–0x0040).
+ * Total: 140 input registers (0x0000-0x008B). Registers 106-139 form a
+ * state-machine diagnostic extension and should be read as a second FC04
+ * request because the Modbus maximum is 125 registers per request.
  *
  * Scale conventions:
  *   Voltage (V)    : × 10   (e.g. 2300 = 230.0 V)
@@ -871,7 +920,65 @@ MB_STATIC_ASSERT(sizeof(MbRectExpert_t)  == 33U, rect_expert);
  *   Temp (°C)      : × 10
  *   Other          : direct
  *===========================================================================*/
-#define MB_METER_TOTAL_REGS     106U
+#define MB_METER_TOTAL_REGS     144U
+
+typedef enum
+{
+    MB_SEQ_REASON_NONE = 0U,
+    MB_SEQ_REASON_INIT_COMPLETE = 1U,
+    MB_SEQ_REASON_OPERATOR_START = 2U,
+    MB_SEQ_REASON_RECTIFIER_READY = 3U,
+    MB_SEQ_REASON_DC_BUS_SETTLED = 4U,
+    MB_SEQ_REASON_INVERTER_READY = 5U,
+    MB_SEQ_REASON_GRID_LOST = 6U,
+    MB_SEQ_REASON_GRID_RESTORED = 7U,
+    MB_SEQ_REASON_BYPASS_REQUEST = 8U,
+    MB_SEQ_REASON_TRANSFER_COMPLETE = 9U,
+    MB_SEQ_REASON_TRANSFER_TIMEOUT = 10U,
+    MB_SEQ_REASON_BATTERY_LOW = 11U,
+    MB_SEQ_REASON_BATTERY_CRITICAL = 12U,
+    MB_SEQ_REASON_BATTERY_RECOVERED = 13U,
+    MB_SEQ_REASON_OPERATOR_STOP = 14U,
+    MB_SEQ_REASON_SHUTDOWN_COMPLETE = 15U,
+    MB_SEQ_REASON_FAULT = 16U,
+    MB_SEQ_REASON_FAULT_RESET = 17U,
+    MB_SEQ_REASON_UNKNOWN = 18U
+} MbSeqTransitionReason_t;
+
+typedef enum
+{
+    MB_SYS_MODE_INITIALIZING = 0U,
+    MB_SYS_MODE_STANDBY      = 1U,
+    MB_SYS_MODE_STARTING     = 2U,
+    MB_SYS_MODE_ONLINE       = 3U,
+    MB_SYS_MODE_BATTERY      = 4U,
+    MB_SYS_MODE_BYPASS       = 5U,
+    MB_SYS_MODE_XFER_TO_INV  = 6U,
+    MB_SYS_MODE_XFER_TO_BYP  = 7U,
+    MB_SYS_MODE_BATTERY_LOW  = 8U,
+    MB_SYS_MODE_SHUTDOWN     = 9U,
+    MB_SYS_MODE_FAULT        = 10U
+} MbSystemOperatingMode_t;
+
+typedef enum
+{
+    MB_CFG_MODE_INVALID     = 0U,
+    MB_CFG_MODE_OPEN_LOOP   = 1U,
+    MB_CFG_MODE_STAND_ALONE = 2U,
+    MB_CFG_MODE_GRID_TIED   = 3U,
+    MB_CFG_MODE_DG          = 4U,
+    MB_CFG_MODE_DI          = 5U,
+    MB_CFG_MODE_SMART_DI    = 6U,
+    MB_CFG_MODE_DC_BALANCER = 7U
+} MbConfiguredOperatingMode_t;
+
+#define MB_CFG_MODE_FLAG_OPEN_LOOP    (1U << 0)
+#define MB_CFG_MODE_FLAG_STAND_ALONE  (1U << 1)
+#define MB_CFG_MODE_FLAG_GRID_TIED    (1U << 2)
+#define MB_CFG_MODE_FLAG_DG           (1U << 3)
+#define MB_CFG_MODE_FLAG_DI           (1U << 4)
+#define MB_CFG_MODE_FLAG_SMART_DI     (1U << 5)
+#define MB_CFG_MODE_FLAG_DC_BALANCER  (1U << 6)
 
 /* Input register 64: compact winding over-temperature fault summary.
  * Bit positions match CPU1_FAULT2_WOUND_OT_* so legacy HMI clients whose
@@ -900,7 +1007,7 @@ typedef struct
     uint16_t vbatt;               /* [14] Battery voltage (V × 10)             */
     uint16_t ibatt;               /* [15] Battery current (A × 10, signed)     */
     uint16_t batt_soc_pct;        /* [16] Battery SOC (% × 10)                 */
-    uint16_t pout_total_kW;       /* [17] Total output active power (kW x 100) */
+    int16_t  pout_total_kW;       /* [17] Total output active power (kW x 100, signed) */
     uint16_t sout_total_kVA;      /* [18] Total apparent power (kVA × 100)     */
     uint16_t pout_pf;             /* [19] Output power factor (x 1000)         */
     uint16_t pout_load_pct;       /* [20] Output load (% × 10)                 */
@@ -925,11 +1032,11 @@ typedef struct
     uint16_t iin_r_rms;           /* [37] Input current R RMS (A × 10)         */
     uint16_t iin_y_rms;           /* [38] Input current Y RMS                  */
     uint16_t iin_b_rms;           /* [39] Input current B RMS                  */
-    uint16_t pout_u_kW;           /* [40] Output active power U (kW x 100)     */
-    uint16_t pout_v_kW;           /* [41] Output active power V (kW x 100)     */
-    uint16_t pout_w_kW;           /* [42] Output active power W (kW x 100)     */
+    int16_t  pout_u_kW;           /* [40] Output active power U (kW x 100, signed) */
+    int16_t  pout_v_kW;           /* [41] Output active power V (kW x 100, signed) */
+    int16_t  pout_w_kW;           /* [42] Output active power W (kW x 100, signed) */
     uint16_t qout_total_kVAR;     /* [43] Total reactive power (kVAR × 100)    */
-    uint16_t pin_total_kW;        /* [44] Total input active power (kW x 100)  */
+    int16_t  pin_total_kW;        /* [44] Total input active power (kW x 100, signed) */
     uint16_t efficiency_pct;      /* [45] UPS efficiency (% × 10)              */
     uint16_t output_freq_hz;      /* [46] Output frequency (Hz × 100)          */
     uint16_t bypass_freq_hz;      /* [47] Bypass frequency (Hz × 100)          */
@@ -967,9 +1074,9 @@ typedef struct
 
     /*--- Per-phase power/power factor (88-96) -- NEW, matches ref's
      * ACTUAL_VALS.Input_KW_*ph/Input_PF_*ph/Output_PF_*ph ---------------*/
-    uint16_t pin_r_kW;            /* [88] Input active power R (kW x 100)      */
-    uint16_t pin_y_kW;            /* [89] Input active power Y (kW x 100)      */
-    uint16_t pin_b_kW;            /* [90] Input active power B (kW x 100)      */
+    int16_t  pin_r_kW;            /* [88] Input active power R (kW x 100, signed) */
+    int16_t  pin_y_kW;            /* [89] Input active power Y (kW x 100, signed) */
+    int16_t  pin_b_kW;            /* [90] Input active power B (kW x 100, signed) */
     uint16_t pin_r_pf;            /* [91] Input power factor R (x 1000)        */
     uint16_t pin_y_pf;            /* [92] Input power factor Y (x 1000)        */
     uint16_t pin_b_pf;            /* [93] Input power factor B (x 1000)        */
@@ -989,6 +1096,57 @@ typedef struct
     uint16_t bb_epwm15_tzflg;      /* [103] EPWM15 TZFLG                       */
     uint16_t bb_gpio38_level;      /* [104] BB_BLOCK GPIO38 readback           */
     uint16_t cpu1_fw_marker;       /* [105] Expected 0xBB26                    */
+
+    /*--- Complete state-machine diagnostics (106-136) -------------------*/
+    uint16_t system_operating_mode; /* [106] MbSystemOperatingMode_t           */
+    uint16_t configured_mode;       /* [107] MbConfiguredOperatingMode_t       */
+    uint16_t configured_mode_flags; /* [108] MB_CFG_MODE_FLAG_* raw mask       */
+    uint16_t seq_previous_state;    /* [109] Previous SequencerState_t         */
+    uint16_t seq_state_time_lo;     /* [110] Time in current state, ms low     */
+    uint16_t seq_state_time_hi;     /* [111] Time in current state, ms high    */
+    uint16_t rect_seq_state;        /* [112] RectSeqState_t                    */
+    uint16_t rect_timer_lo;         /* [113] Rectifier state timer, ms low     */
+    uint16_t rect_timer_hi;         /* [114] Rectifier state timer, ms high    */
+    uint16_t rect_grid_ok_lo;       /* [115] Grid qualification timer, ms low  */
+    uint16_t rect_grid_ok_hi;       /* [116] Grid qualification timer, ms high */
+    uint16_t rect_seq_flags;        /* [117] b0 enable,b1 SS open,b2 main open,
+                                     *       b3 precharge OK,b4 retry,b5 fail */
+    uint16_t stsw_state;            /* [118] StswState_t                       */
+    uint16_t bypass_state;          /* [119] BypassState_t                     */
+    uint16_t bypass_hold_reason;    /* [120] BypassHoldReason_t                */
+    uint16_t stsw_flags;            /* [121] b0 transfer OK,b1 GPIO,b2 output,
+                                     *       b3 bypass,b4 held,b5 tracking    */
+    int16_t  stsw_sync_error;       /* [122] Transfer sync error, V x 10       */
+    uint16_t transfer_count_ms;     /* [123] Bypass transfer counter           */
+    uint16_t retransfer_count_ms;   /* [124] Bypass retransfer counter         */
+    uint16_t overlap_ms;            /* [125] Make-before-break overlap counter */
+    uint16_t wait_bus_count_ms;     /* [126] Parallel bus wait counter         */
+    uint16_t bb_mode;               /* [127] BbMode_t                          */
+    uint16_t bb_hw_state;           /* [128] BbHwState_t                       */
+    uint16_t bb_charge_phase;       /* [129] BbChargePhase_t                   */
+    uint16_t protection_state;      /* [130] ProtState_t                       */
+    uint16_t parallel_sync_state;   /* [131] 0=freq acquire, 1=phase lock      */
+    uint16_t parallel_sync_flags;   /* [132] b0 locked,b1 cable,b2 carrier     */
+    uint16_t cpu2_fault_hi;         /* [133] CPU2 fault flags bits 31:16       */
+    uint16_t cpu1_status_lo2;       /* [134] CPU1 ext status bits 15:0         */
+    uint16_t cpu1_status_hi2;       /* [135] CPU1 ext status bits 31:16        */
+    uint16_t rect_qualifier_flags;  /* [136] b0 input OK,b1 PLL sync OK        */
+    uint16_t seq_transition_reason; /* [137] MbSeqTransitionReason_t           */
+    uint16_t trip_reason_lo;        /* [138] Latched HMI_TRIP_REASON_* bits 15:0 */
+    uint16_t trip_reason_hi;        /* [139] Latched HMI_TRIP_REASON_* bits 31:16*/
+
+    /*--- Live per-stage CBC event counts (140-142) -- decay to 0 every
+     * 500 ms regardless of trip state (Prot_CheckCbcExcessive()); a
+     * steady nonzero reading means events are actively recurring, not a
+     * one-time latch. See that function's own header comment for how the
+     * inverter/rectifier limits are derived from oc_delay_ms. ---*/
+    uint16_t cbc_inv_count;         /* [140] Inverter CBC event count          */
+    uint16_t cbc_rect_count;        /* [141] Rectifier CBC event count         */
+    uint16_t cbc_bb_count;          /* [142] Buck-boost CBC event count        */
+
+    /*--- Buck-boost bridge current (143) -- single combined sensor, distinct
+     * from ibatt (battery terminal current) ---*/
+    int16_t  ibridge_bb;            /* [143] BB bridge current (A x 10, signed)*/
 } MbMeterRegs_t;
 
 #ifdef __TMS320C28XX__

@@ -8,7 +8,7 @@ bit,word,word_bit,mask,name,description
 6,cpu1_status_lo,6,0x0040,GRID_LOCKED,Rectifier/grid PLL locked
 7,cpu1_status_lo,7,0x0080,BATT_CHARGING,Battery charging
 8,cpu1_status_lo,8,0x0100,BATT_DISCHARGING,Battery discharging
-9,cpu1_status_lo,9,0x0200,DC_BUS_OK,DC bus voltage OK
+9,cpu1_status_lo,9,0x0200,DC_BUS_OK,Live total DC bus at or above configured level; no programmed delay
 10,cpu1_status_lo,10,0x0400,CBC_ACTIVE,Cycle-by-cycle trip active
 11,cpu1_status_lo,11,0x0800,BYP_ON,Bypass voltage healthy
 12,cpu1_status_lo,12,0x1000,INV_OL_ALARM,Inverter overload alarm
@@ -19,11 +19,11 @@ bit,word,word_bit,mask,name,description
 17,cpu1_status_hi,1,0x0002,OUT_UV,Output undervoltage latched
 18,cpu1_status_hi,2,0x0004,OUT_OV,Output overvoltage latched
 19,cpu1_status_hi,3,0x0008,REV_PWR,Reverse active power detected
-20,cpu1_status_hi,4,0x0010,RESERVED,Reserved
-21,cpu1_status_hi,5,0x0020,RESERVED,Reserved
-22,cpu1_status_hi,6,0x0040,RESERVED,Reserved
-23,cpu1_status_hi,7,0x0080,RESERVED,Reserved
-24,cpu1_status_hi,8,0x0100,RESERVED,Reserved
+20,cpu1_status_hi,4,0x0010,BYP_FREQ,Bypass frequency out of range
+21,cpu1_status_hi,5,0x0020,BYP_FAIL,Bypass source unavailable
+22,cpu1_status_hi,6,0x0040,GRID_PHASE_REV,Grid phase sequence reversed
+23,cpu1_status_hi,7,0x0080,DC_EARTH_FAULT,DC earth fault framework; no hardware input yet
+24,cpu1_status_hi,8,0x0100,INV_DC_UV,Inverter-only live self-recovering DC undervoltage; not latched
 25,cpu1_status_hi,9,0x0200,RESERVED,Reserved
 26,cpu1_status_hi,10,0x0400,RESERVED,Reserved
 27,cpu1_status_hi,11,0x0800,RESERVED,Reserved

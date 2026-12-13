@@ -40,7 +40,7 @@
     (CPU2_FAULT_INPUT_OV | CPU2_FAULT_OUTPUT_OV | CPU2_FAULT_BATT_OV | \
      CPU2_FAULT_DC_OV | CPU2_FAULT_OVERLOAD | CPU2_FAULT_OVER_TEMP | \
      CPU2_FAULT_RECT_OT | CPU2_FAULT_INV_OT | CPU2_FAULT_BB_OT | \
-     CPU2_FAULT_DCBAL_OT)
+     CPU2_FAULT_DCBAL_OT | CPU2_FAULT_FAST_MAINS_OV)
 
 /* Confirmation counters (multiple consecutive 1ms ticks required to trip)   */
 #define PROT_OV_CONFIRM_MS          100U     /* 100 ms for voltage OV/UV      */
@@ -65,6 +65,22 @@ static uint16_t s_batt_ov_count    = 0U;
 static uint16_t s_batt_uv_count    = 0U;
 static uint32_t s_latched_faults   = 0UL;
 
+/* Output UV startup inhibit -- matches ref's UV_Delay_UP (sm_inv.c): only
+ * counts up while the inverter is actually enabled and running (i.e. not
+ * OFF/tripped, same condition ref gates its own counter on with
+ * !FW1.INV_Trip), arming the UV check after a sustained 10 s of healthy
+ * running. Replaces the old `vout_avg_rms_V > 10.0f` guard, which only
+ * suppressed the trip for the instant voltage was literally near zero --
+ * it did nothing to prevent a false UV trip while output was still mid-
+ * ramp during a normal soft-start walk-in (voltage > 10 V almost
+ * immediately, but still well under output_uv_rms_V for the rest of the
+ * ramp). Output OV is intentionally NOT gated this way -- ref arms OV
+ * unconditionally (OV_Latch_Fault_Flag aside), only UV gets a startup
+ * grace period. */
+static uint32_t s_output_uv_startup_ms = 0UL;
+static uint16_t s_output_uv_armed      = 0U;
+#define PROT_OUTPUT_UV_ARM_MS 10000UL
+
 /* ============================================================================
  * ProtLogic_Init()
  * ========================================================================== */
@@ -76,6 +92,8 @@ void ProtLogic_Init(void)
     s_fast_mains_ov_count   = 0U;
     s_output_ov_count = 0U;
     s_output_uv_count = 0U;
+    s_output_uv_startup_ms = 0UL;
+    s_output_uv_armed      = 0U;
     s_overload_110_count = 0UL;
     s_overload_125_count = 0UL;
     s_overload_150_count = 0UL;
@@ -178,21 +196,33 @@ void ProtLogic_Step(const MeteringData_t *m,
      * ripple. Formula copied verbatim from rectifier_ctrl.c's vin_ab_V/
      * input_peak_V (CPU1) so the scale matches that proven implementation.
      *
-     * Computed unconditionally (not gated on cpu1->pwm_rect_enabled) so
-     * detection is already "hot" the instant the rectifier starts -- no
-     * cold-start blind spot. Only the resulting fault report stays gated
-     * on pwm_rect_enabled, unchanged from before (don't flag an input
-     * fault while the rectifier is deliberately not running). */
+     * Computed and reported fully unconditionally -- not gated on
+     * cpu1->pwm_rect_enabled -- matching ref (UPS_Rect_P65x's
+     * check_fast_grid_fail()/check_rec_trip() run every ISR tick
+     * regardless of Rectifier_State/REC_PWM_ON). This lets the input
+     * sensing/threshold/alarm chain be verified on the bench with AC
+     * applied but the rectifier bridge itself not yet enabled -- no need
+     * to power the bridge just to confirm the measurement and fault path
+     * work. */
     {
+        /* BUG FIX: beta was (2/3), not rectifier_ctrl.c's actual 1/sqrt(3)
+         * (0.57735027) -- despite this function's own comment claiming the
+         * formula was "copied verbatim" from that proven implementation.
+         * With the wrong coefficient, the computed magnitude isn't constant
+         * for a balanced sinusoid -- it ripples between 100% and ~115.5% of
+         * the true peak, twice per line cycle, purely as a scaling
+         * artifact. That's exactly what produced "random" OV trips with a
+         * stable, in-tolerance line: whenever the 200ms confirm window
+         * landed on one of those spurious ~15% overshoot peaks. */
         float vin_alpha = (2.0f/3.0f)*(cpu1->vin_r_V - 0.5f*cpu1->vin_y_V - 0.5f*cpu1->vin_b_V);
-        float vin_beta  = (2.0f/3.0f)*(cpu1->vin_y_V - cpu1->vin_b_V);
+        float vin_beta  = (cpu1->vin_y_V - cpu1->vin_b_V) * 0.57735027f;
         float vin_peak_V = sqrtf(vin_alpha*vin_alpha + vin_beta*vin_beta);
 
         if(vin_peak_V < fast_mains_fail_peak_V)
         {
             if(++s_fast_mains_fail_count >= fast_mains_fail_delay_ms)
             {
-                if(cpu1->pwm_rect_enabled) { faults |= CPU2_FAULT_INPUT_UV; }
+                faults |= CPU2_FAULT_INPUT_UV | CPU2_FAULT_FAST_MAINS_UV;
                 s_fast_mains_fail_count = 0U;
             }
         }
@@ -202,7 +232,7 @@ void ProtLogic_Step(const MeteringData_t *m,
         {
             if(++s_fast_mains_ov_count >= fast_mains_fail_delay_ms)
             {
-                if(cpu1->pwm_rect_enabled) { faults |= CPU2_FAULT_INPUT_OV; }
+                faults |= CPU2_FAULT_INPUT_OV | CPU2_FAULT_FAST_MAINS_OV;
                 s_fast_mains_ov_count = 0U;
             }
         }
@@ -210,10 +240,11 @@ void ProtLogic_Step(const MeteringData_t *m,
     }
 
     /* -------------------------------------------------------------------
-     * Slow input voltage monitoring (RMS, only checked when rectifier
-     * running) -- separate, pre-existing, longer-delay layer; unchanged.
+     * Slow input voltage monitoring (RMS) -- separate, pre-existing,
+     * longer-delay layer. Unconditional, same reasoning as the fast path
+     * above -- matches ref, and lets this be bench-verified without the
+     * rectifier bridge enabled.
      * ------------------------------------------------------------------ */
-    if(cpu1->pwm_rect_enabled)
     {
         /* Over-voltage (any phase) */
         if(m->vin_r_rms_V > input_ov_rms_V ||
@@ -228,9 +259,13 @@ void ProtLogic_Step(const MeteringData_t *m,
         }
         else { s_input_ov_count = 0U; }
 
-        /* Under-voltage (all three phases) */
-        if(m->vin_r_rms_V < input_uv_rms_V &&
-           m->vin_y_rms_V < input_uv_rms_V &&
+        /* Under-voltage (any phase) -- matches ref's three_phase_uvov_calc()
+         * (check_uvov.c), which ORs all three phases for UV exactly like
+         * OV above, not an AND-all-three ("all phases must sag") that was
+         * here before. A single phase sagging while the other two stay
+         * healthy is still a real input fault. */
+        if(m->vin_r_rms_V < input_uv_rms_V ||
+           m->vin_y_rms_V < input_uv_rms_V ||
            m->vin_b_rms_V < input_uv_rms_V)
         {
             if(++s_input_uv_count >= input_uv_delay_ms)
@@ -244,9 +279,11 @@ void ProtLogic_Step(const MeteringData_t *m,
     }
 
     /* -------------------------------------------------------------------
-     * Output voltage monitoring (check when inverter on output)
+     * Output voltage monitoring -- unconditional, same reasoning as the
+     * input checks above (matches ref's check_output_voltage(), always
+     * running regardless of SW1.INV_ON; bench-verifiable without the
+     * inverter bridge enabled).
      * ------------------------------------------------------------------ */
-    if(cpu1->pwm_inv_enabled)
     {
         /* Over-voltage (any phase) */
         if(m->vout_u_rms_V > output_ov_rms_V ||
@@ -261,11 +298,36 @@ void ProtLogic_Step(const MeteringData_t *m,
         }
         else { s_output_ov_count = 0U; }
 
-        /* Under-voltage (all phases) */
-        if(m->vout_u_rms_V < output_uv_rms_V &&
-           m->vout_v_rms_V < output_uv_rms_V &&
-           m->vout_w_rms_V < output_uv_rms_V &&
-           m->vout_avg_rms_V > 10.0f)   /* Ignore at startup */
+        /* Startup inhibit: only counts up, and only arms, while the
+         * inverter is actually enabled -- matches ref's UV_Delay_UP being
+         * reset by !FW1.INV_Trip (true whenever OFF/tripped). Disarms
+         * immediately the moment the inverter isn't enabled, same as
+         * ref resetting UV_Delay_Count/UV_Delay_UP in that same branch. */
+        if(cpu1->pwm_inv_enabled)
+        {
+            if(!s_output_uv_armed)
+            {
+                s_output_uv_startup_ms++;
+                if(s_output_uv_startup_ms >= PROT_OUTPUT_UV_ARM_MS) { s_output_uv_armed = 1U; }
+            }
+        }
+        else
+        {
+            s_output_uv_startup_ms = 0UL;
+            s_output_uv_armed      = 0U;
+            s_output_uv_count      = 0U;
+        }
+
+        /* Under-voltage (any phase) -- same OR-across-phases correction as
+         * the input UV check above, matching ref's shared
+         * three_phase_uvov_calc(). Armed only after the startup grace
+         * period above -- replaces the old `vout_avg_rms_V > 10.0f` guard,
+         * see the static vars' comment for why that didn't actually cover
+         * the soft-start ramp window. */
+        if(s_output_uv_armed &&
+           (m->vout_u_rms_V < output_uv_rms_V ||
+            m->vout_v_rms_V < output_uv_rms_V ||
+            m->vout_w_rms_V < output_uv_rms_V))
         {
             if(++s_output_uv_count >= output_uv_delay_ms)
             {
@@ -377,6 +439,14 @@ void ProtLogic_Step(const MeteringData_t *m,
      * ------------------------------------------------------------------ */
     extern volatile uint16_t g_cpu1_comms_ok;
     if(!g_cpu1_comms_ok) { faults |= CPU2_FAULT_CPU1_COMMS; }
+
+    /* -------------------------------------------------------------------
+     * Rectifier precharge timeout (rect_sequencer.c's own sticky latch,
+     * previously invisible on the HMI -- see CPU2_FAULT_PRECHARGE_FAIL's
+     * header comment).
+     * ------------------------------------------------------------------ */
+    extern RectSeqCtrl_t g_rectseq;
+    if(g_rectseq.precharge_fail_latched) { faults |= CPU2_FAULT_PRECHARGE_FAIL; }
 
     /* Test Mode whitelist: retain only OV, OT and overload faults owned by
      * CPU2. OC and selectable DSAT are enforced by CPU1. */

@@ -80,6 +80,11 @@ typedef enum
 
 static ProtState_t s_prot_state = PROT_IDLE;
 
+uint16_t Prot_GetState(void)
+{
+    return (uint16_t)s_prot_state;
+}
+
 /* DC OV fast: EMA-filtered (alpha=0.9, fixed) max(vdc_pos_V, vdc_neg_V),
  * compared every ISR_EPWM1 call -- see Prot_CheckDcOvFast() below.         */
 static float s_dc_ov_fast_filt_V = 0.0f;
@@ -172,7 +177,7 @@ static ProtAdvParams_t s_adv;   /* Zero-initialised; defaults set in Prot_Init()
 /* Output UV/OV detection counters and state (counts in ms ticks) */
 static uint16_t  s_out_uv_count     = 0U;
 static uint16_t  s_out_ov_count     = 0U;
-static uint16_t  s_out_ok_count     = 0U;
+static uint16_t  s_out_ok_count     = 0U;   /* OV-only re-arm debounce        */
 static uint16_t  s_out_uv_latched   = 0U;   /* 1 = UV trip condition active    */
 static uint16_t  s_out_ov_latched   = 0U;
 static uint16_t  s_byp_uv_count     = 0U;
@@ -186,6 +191,7 @@ static uint16_t  s_uv_armed         = 0U;   /* 1 = startup inhibit expired      
 /* Overtemperature counters (counts at 100 ms tick) */
 static uint16_t  s_ot_trip_count    = 0U;   /* Counts toward 10 × 100 ms trip  */
 static uint16_t  s_ot_stsw_count   = 0U;
+static uint16_t  s_ot_bb_count     = 0U;    /* Matches ref's BB_HS_temp_nok_count */
 
 /* Overload counters (counts at 100 ms tick) */
 static uint16_t  s_ol_110_count     = 0U;
@@ -198,15 +204,13 @@ static uint16_t  s_rect_ol_102_count  = 0U;  /* D2: 102–110 % band counter */
 static uint32_t  s_dc_earth_count     = 0UL; /* D6: DC earth fault debounce */
 static uint16_t  s_rect_rev_pwr_count = 0U;
 static uint16_t  s_rect_imbal_count   = 0U;
-static uint16_t  s_inv_oc_soft_count  = 0U;
-static uint16_t  s_rect_oc_soft_count = 0U;
 static uint16_t  s_cbc_inv_count      = 0U;
 static uint16_t  s_cbc_rect_count     = 0U;
 static uint16_t  s_cbc_bb_count       = 0U;
-static uint16_t  s_cbc_dcbal_count    = 0U;
 static uint16_t  s_dsat_inv_u_count   = 0U;
 static uint16_t  s_dsat_inv_v_count   = 0U;
 static uint16_t  s_dsat_inv_w_count   = 0U;
+static uint16_t  s_dsat_bb_count      = 0U;   /* Matches ref's Dsat_bb_delay_count */
 /* CPU1 starts before CPU2 has finished loading the saved FRAM image. Do not
  * evaluate the user-disableable DSAT inputs against compile-time defaults
  * during that window, or an active input can latch a trip before the saved
@@ -229,6 +233,7 @@ void Prot_Init(void)
     s_dc_uv_ok_count       = 0U;
     s_inv_dcuv_latched     = 0U;
     Cpu1ToCpu2Data.status_flags &= ~CPU1_STATUS_INV_DC_UV_TRIP;
+    Cpu1ToCpu2Data.trip_reason_flags = 0UL;
 
     /* Load compile-time defaults into advanced params.
      * CPU2 will override these via Prot_UpdateAdvParams() after boot. */
@@ -281,7 +286,7 @@ void Prot_Init(void)
     s_byp_uv_count   = 0U;  s_byp_ov_count   = 0U;  s_byp_freq_count = 0U;
     s_byp_fail_count = 0U;  s_byp_ok_count   = 0U;
     s_uv_startup_ms  = 0UL; s_uv_armed       = 0U;
-    s_ot_trip_count  = 0U;  s_ot_stsw_count  = 0U;
+    s_ot_trip_count  = 0U;  s_ot_stsw_count  = 0U;  s_ot_bb_count = 0U;
     s_ol_110_count   = 0U;  s_ol_125_count   = 0U;  s_ol_150_count = 0U;
     s_rect_ot_trip_count = 0U;
     s_rect_ol_125_count  = 0U;
@@ -290,15 +295,13 @@ void Prot_Init(void)
     s_dc_earth_count     = 0UL;
     s_rect_rev_pwr_count = 0U;
     s_rect_imbal_count   = 0U;
-    s_inv_oc_soft_count  = 0U;
-    s_rect_oc_soft_count = 0U;
     s_cbc_inv_count      = 0U;
     s_cbc_rect_count     = 0U;
     s_cbc_bb_count       = 0U;
-    s_cbc_dcbal_count    = 0U;
     s_dsat_inv_u_count   = 0U;
     s_dsat_inv_v_count   = 0U;
     s_dsat_inv_w_count   = 0U;
+    s_dsat_bb_count      = 0U;
     s_dsat_params_valid  = 0U;
 }
 
@@ -329,7 +332,9 @@ void Prot_TripAll(uint32_t fault, uint32_t fault_ext)
     /* 2. Assert all block signals (gate driver disable) */
     GPIO_writePin(RECT_BLOCK, 0U);   /* Rectifier PWM gate disable (pin112) */
     GPIO_writePin(INV_BLOCK, 0U);    /* Inverter PWM gate disable (pin1) */
-    GPIO_writePin(BB_BLOCK, 1U);     /* BB Block     (pin85)  */
+    GPIO_writePin(BB_BLOCK, 0U);     /* BB PWM gate disable (pin85), now same
+                                       * high=enable/low=block polarity as
+                                       * RECT_BLOCK/INV_BLOCK above */
     GPIO_writePin(DCBAL_BLOCK, 1U);  /* DCBal Block  (pin79)  */
 
     /* 2b. Output contactor (GPIO34) and bypass STSW (GPIO17/48) are CPU2-
@@ -395,7 +400,7 @@ static void Prot_TripStageLocal(uint32_t fault, uint32_t fault_ext)
         Inverter_Disable(&g_inv);
     }
     else if(((fault & CPU1_FAULT_BB_LOCAL_MASK) != 0UL) ||
-            ((fault_ext & CPU1_FAULT2_WOUND_OT_BB) != 0UL))
+            ((fault_ext & CPU1_FAULT2_BB_LOCAL_MASK) != 0UL))
     {
         BuckBoost_Disable(&g_bb);
     }
@@ -429,7 +434,9 @@ void Prot_Reset(void)
     if((s_prot_state != PROT_TRIPPED) &&
        (s_prot_state != PROT_LOCKOUT) &&
        ((g_cpu1_fault_flags & CPU1_FAULT_STAGE_LOCAL_MASK) == 0UL) &&
-       ((g_cpu1_fault_flags_ext & CPU1_FAULT2_STAGE_LOCAL_MASK) == 0UL))
+       ((g_cpu1_fault_flags_ext & CPU1_FAULT2_STAGE_LOCAL_MASK) == 0UL) &&
+       (Cpu1ToCpu2Data.trip_reason_flags == 0UL) &&
+       (s_out_uv_latched == 0U))
     {
         return;   /* Nothing globally or locally latched                      */
     }
@@ -437,12 +444,9 @@ void Prot_Reset(void)
     /* Clear EPWM one-shot trip flags (does NOT re-enable outputs) */
     PWM_ClearOST();
 
-    /* Clear CMPSS latch flags -- both halves on every bridge-current module
-     * (see adc_setup.c CMPSS_Setup(): all 8 now have an active low
-     * comparator too, not just CMPSS8). */
+    /* Clear the active bridge-current CMPSS latch flags. */
     CMPSS_clearFilterLatchHigh(CMPSS2_BASE);
     CMPSS_clearFilterLatchLow(CMPSS2_BASE);
-    CMPSS_clearFilterLatchHigh(CMPSS4_BASE);
     CMPSS_clearFilterLatchLow(CMPSS4_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS5_BASE);
     CMPSS_clearFilterLatchLow(CMPSS5_BASE);
@@ -459,16 +463,14 @@ void Prot_Reset(void)
 
     g_cpu1_fault_flags     = 0UL;
     g_cpu1_fault_flags_ext = 0UL;
+    Cpu1ToCpu2Data.trip_reason_flags = 0UL;
     s_dc_ov_slow_count     = 0U;
     s_rect_dc_ov_slow_count = 0U;
     s_dc_uv_count          = 0U;
     g_cbc_trip_count       = 0U;
-    s_inv_oc_soft_count    = 0U;
-    s_rect_oc_soft_count   = 0U;
     s_cbc_inv_count        = 0U;
     s_cbc_rect_count       = 0U;
     s_cbc_bb_count         = 0U;
-    s_cbc_dcbal_count      = 0U;
     s_byp_uv_count         = 0U;
     s_byp_ov_count         = 0U;
     s_byp_freq_count       = 0U;
@@ -477,6 +479,13 @@ void Prot_Reset(void)
     s_dsat_inv_u_count     = 0U;
     s_dsat_inv_v_count     = 0U;
     s_dsat_inv_w_count     = 0U;
+    s_dsat_bb_count        = 0U;
+    /* Output UV is latched outside g_cpu1_fault_flags (see
+     * Prot_CheckOutputVoltage()) specifically so it doesn't escalate the
+     * whole sequencer to SEQ_FAULT -- clear it explicitly here instead,
+     * mirroring ref's Reset_cmd block forcing Output_Volt.UV_Flag=0. */
+    s_out_uv_latched       = 0U;
+    Cpu1ToCpu2Data.status_flags &= ~CPU1_STATUS_OUT_UV;
     s_prot_state           = PROT_ARMED;
 }
 
@@ -543,8 +552,23 @@ void Prot_CheckDsat(void)
         s_dsat_inv_w_count = 0U;
     }
 
-    /* Buck/Boost DSAT (no separate disable, always checked) */
-    if(!GPIO_readPin(80U))  { Prot_TripStageLocal(CPU1_FAULT_DSAT_BB, 0UL); }
+    /* Buck/Boost DSAT (no separate disable, always checked). Matches ref's
+     * check_dsat_ilimit() exactly: a 10 ms debounce (Dsat_bb_delay_count
+     * >=10) before tripping -- this was previously missing here (tripped
+     * on the very first low reading, no debounce at all), unlike every
+     * other DSAT input in this function that does debounce. */
+    if(!GPIO_readPin(80U))
+    {
+        if(++s_dsat_bb_count >= 10U)
+        {
+            s_dsat_bb_count = 0U;
+            Prot_TripStageLocal(CPU1_FAULT_DSAT_BB, 0UL);
+        }
+    }
+    else
+    {
+        s_dsat_bb_count = 0U;
+    }
 
     /* DC Balancer DSAT */
     if(!GPIO_readPin(65U))  { Prot_TripStageLocal(CPU1_FAULT_DSAT_DCBAL, 0UL); }
@@ -784,103 +808,182 @@ void Prot_CheckInverterDcUv(void)
  * After a CMPSS hardware CBC trip, confirm in software before escalating to
  * a hard latched fault (e.g., if CBC trips excessively → escalate to OST).
  *===========================================================================*/
+/* Consume only the captured DCAEVT2 flags. CBC6/debugger events must not
+ * count as overcurrent, and a partner-leg event arriving after the snapshot
+ * must remain pending for the next poll. Hardware CBC recovery is unchanged. */
+static uint16_t Prot_ConsumeOcPair(uint32_t first, uint32_t second)
+{
+    uint16_t first_trip = EPWM_getTripZoneFlagStatus(first) & EPWM_TZ_FLAG_DCAEVT2;
+    uint16_t second_trip = EPWM_getTripZoneFlagStatus(second) & EPWM_TZ_FLAG_DCAEVT2;
+    if(first_trip) { EPWM_clearTripZoneFlag(first, EPWM_TZ_FLAG_DCAEVT2); }
+    if(second_trip) { EPWM_clearTripZoneFlag(second, EPWM_TZ_FLAG_DCAEVT2); }
+    return (first_trip | second_trip) ? 1U : 0U;
+}
+
 void Prot_CheckOcSoft(void)
 {
-    /* Check if any CMPSS is currently tripped (DACH latched) */
+    /* Count polling intervals containing a captured hardware OC event.
+     * Rectifier events used to be gated on (g_rect.enabled && test_mode!=1)
+     * here -- ref's own check_rec_trip() (sm_rec.c:934-953) has no such
+     * gate at all, counting OVERCURRENT_DETECTED_REC_L1/L2/L3 and setting
+     * FW1.Rec_OC_Trip unconditionally, exactly like the inverter path
+     * below. That gate also duplicated (and pre-empted) test-mode handling
+     * that already exists correctly downstream: CPU1_TEST_ALLOWED_FAULTS
+     * explicitly keeps BOTH CPU1_FAULT_INV_OC and CPU1_FAULT_RECT_OC exempt
+     * from the general test-mode fault filter in Prot_TripStageLocal()/
+     * Prot_TripAll(), so there was never a need for a second, earlier gate
+     * here -- it only meant a genuine CMPSS/CBC overcurrent event on the
+     * rectifier while !g_rect.enabled (e.g. mid walk-in) was silently
+     * discarded: the hardware TZ/CBC limiting still ran, but nothing ever
+     * got latched or reported, unlike the inverter's always-unconditional
+     * counting. */
     uint16_t cmpss_trip = 0U;
     uint16_t inv_cmpss_trip = 0U;
     uint16_t rect_cmpss_trip = 0U;
     uint16_t bb_cmpss_trip = 0U;
-    uint16_t dcbal_cmpss_trip = 0U;
 
-#define CMPSS_FILTER_TRIP_MASK (CMPSS_STS_HI_FILTOUT | CMPSS_STS_LO_FILTOUT)
-    if(CMPSS_getStatus(CMPSS9_BASE)  & CMPSS_FILTER_TRIP_MASK) { cmpss_trip = 1U; inv_cmpss_trip = 1U; }
-    if(CMPSS_getStatus(CMPSS7_BASE)  & CMPSS_FILTER_TRIP_MASK) { cmpss_trip = 1U; inv_cmpss_trip = 1U; }
-    if(CMPSS_getStatus(CMPSS11_BASE) & CMPSS_FILTER_TRIP_MASK) { cmpss_trip = 1U; inv_cmpss_trip = 1U; }
-    if(CMPSS_getStatus(CMPSS8_BASE)  & CMPSS_FILTER_TRIP_MASK) { cmpss_trip = 1U; rect_cmpss_trip = 1U; }
-    if(CMPSS_getStatus(CMPSS2_BASE)  & CMPSS_FILTER_TRIP_MASK) { cmpss_trip = 1U; rect_cmpss_trip = 1U; }
-    if(CMPSS_getStatus(CMPSS10_BASE) & CMPSS_FILTER_TRIP_MASK) { cmpss_trip = 1U; rect_cmpss_trip = 1U; }
-    if(CMPSS_getStatus(CMPSS5_BASE)  & CMPSS_FILTER_TRIP_MASK) { cmpss_trip = 1U; bb_cmpss_trip = 1U; }
-    if(CMPSS_getStatus(CMPSS4_BASE)  & CMPSS_FILTER_TRIP_MASK) { cmpss_trip = 1U; dcbal_cmpss_trip = 1U; }
-#undef CMPSS_FILTER_TRIP_MASK
+    /* Match UPS_Inv/UPS_Rect: use latched PWM events, not instantaneous
+     * CMPSS filter levels. A pulse that ended before this ISR still counts.
+     * Multiple events within one polling interval coalesce into one count. */
+    if(Prot_ConsumeOcPair(EPWM8_BASE, EPWM9_BASE))
+    {
+        cmpss_trip = 1U;
+        inv_cmpss_trip = 1U;
+    }
+    if(Prot_ConsumeOcPair(EPWM10_BASE, EPWM11_BASE))
+    {
+        cmpss_trip = 1U;
+        inv_cmpss_trip = 1U;
+    }
+    if(Prot_ConsumeOcPair(EPWM12_BASE, EPWM13_BASE))
+    {
+        cmpss_trip = 1U;
+        inv_cmpss_trip = 1U;
+    }
+    if(Prot_ConsumeOcPair(EPWM1_BASE, EPWM2_BASE))
+    {
+        cmpss_trip = 1U;
+        rect_cmpss_trip = 1U;
+    }
+    if(Prot_ConsumeOcPair(EPWM3_BASE, EPWM4_BASE))
+    {
+        cmpss_trip = 1U;
+        rect_cmpss_trip = 1U;
+    }
+    if(Prot_ConsumeOcPair(EPWM5_BASE, EPWM14_BASE))
+    {
+        cmpss_trip = 1U;
+        rect_cmpss_trip = 1U;
+    }
+    if(Prot_ConsumeOcPair(EPWM15_BASE, EPWM16_BASE))
+    {
+        cmpss_trip = 1U;
+        bb_cmpss_trip = 1U;
+    }
 
     if(cmpss_trip)
     {
         if(g_cbc_trip_count < 0xFFFFU) { g_cbc_trip_count++; }
         /* CBC trip count checked in ISR_CPUTIMER0 (1 ms)                    */
     }
+    /* Confirm-and-trip used to happen right here too, on a SEPARATE
+     * Fsw-rate counter (s_inv_oc_soft_count/s_rect_oc_soft_count) with its
+     * own oc_delay_ms-derived limit -- racing against Prot_CheckCbcExcessive()
+     * below, which escalates the SAME s_cbc_inv_count/s_cbc_rect_count
+     * against a fixed CBC_TRIP_COUNT_MAX (100 ticks, ~9.5 ms at a typical
+     * Fsw) regardless of oc_delay_ms. Since 100 ticks is far shorter than
+     * almost any configured delay, that fixed path always won the race for
+     * a sustained condition, making oc_delay_ms appear to have no effect.
+     * Consolidated into one place: this function only counts now;
+     * Prot_CheckCbcExcessive() is the sole confirm-and-trip point, with its
+     * inverter/rectifier limits now themselves derived from oc_delay_ms. */
     if(inv_cmpss_trip && s_cbc_inv_count < 0xFFFFU) { s_cbc_inv_count++; }
     if(rect_cmpss_trip && s_cbc_rect_count < 0xFFFFU) { s_cbc_rect_count++; }
     if(bb_cmpss_trip && s_cbc_bb_count < 0xFFFFU) { s_cbc_bb_count++; }
-    if(dcbal_cmpss_trip && s_cbc_dcbal_count < 0xFFFFU) { s_cbc_dcbal_count++; }
+}
 
-    if(inv_cmpss_trip && (s_adv.inv_oc_delay_ms > 0U))
+/* Sole confirm-and-trip point for hardware CBC/OC events, one converter at
+ * a time, using only the CMPSS source that actually produced them.
+ *
+ * Inverter/rectifier limits are now derived from their own Modbus-settable
+ * oc_delay_ms (same ms-to-Fsw-ticks conversion that used to live in
+ * Prot_CheckOcSoft() as a separate, competing counter -- consolidated here
+ * per the single-mechanism decision, so oc_delay_ms is the one authoritative
+ * knob instead of racing against a fixed count). Buck-boost has no such
+ * Modbus setting, so it keeps the fixed CBC_TRIP_COUNT_MAX.
+ *
+ * Called every 1 ms (ISR_CPUTIMER2) -- s_cbc_decay_ms below ages the three
+ * counters out every 500 ms regardless of trip state, matching both
+ * reference projects' OC confirm counters (sm_inv.c:974 oc_trip_count
+ * zeroed every 100 ms; sm_rec.c:1614-1615 same) and AHF_P65x's own
+ * cbc_event_count (main.c:1907-1914, zeroed every 500 ms). Without this,
+ * the counters are purely cumulative since the last boot/fault-reset, so
+ * harmless, correctly hardware-limited CBC events spread out over the
+ * unit's operating life would eventually accumulate past the limit and
+ * trip a stage for no real fault. A configured oc_delay_ms longer than
+ * ~500 ms would never be able to accumulate that many ticks inside one
+ * decay window; delays in the normal confirm-delay range (tens of ms) are
+ * unaffected. */
+void Prot_CheckCbcExcessive(void)
+{
+    static uint16_t s_cbc_decay_ms = 0U;
+
+    if(s_adv.inv_oc_delay_ms > 0U)
     {
-        /* Convert ms to ISR_EPWM1 ticks at the LIVE rate (2×Fsw or 1×Fsw,
-         * see PWM_GetIsrRateHz()) -- this function runs every ISR_EPWM1
-         * call, so the compiled-in SAMP_FREQ_DEFAULT_HZ is only correct at
-         * the default Fsw in double-update mode. */
         uint32_t inv_oc_limit = (uint32_t)s_adv.inv_oc_delay_ms *
                                 (PWM_GetIsrRateHz() / 1000U);
         if(inv_oc_limit == 0U) { inv_oc_limit = 1U; }
 
-        s_inv_oc_soft_count++;
-        if((uint32_t)s_inv_oc_soft_count >= inv_oc_limit)
+        if((uint32_t)s_cbc_inv_count >= inv_oc_limit)
         {
-            s_inv_oc_soft_count = 0U;
+            s_cbc_inv_count = 0U;
             Prot_TripStageLocal(CPU1_FAULT_INV_OC, 0UL);
-            return;
         }
     }
-    else
-    {
-        s_inv_oc_soft_count = 0U;
-    }
 
-    if(rect_cmpss_trip && (g_rect.oc_delay_ms > 0U))
+    /* Buck-boost shares the rectifier's own oc_delay_ms -- it has no
+     * Modbus-settable delay of its own, and shares the rectifier's DC bus/
+     * board section, so reuse rect_oc_limit rather than the fixed
+     * CBC_TRIP_COUNT_MAX. */
+    if(g_rect.oc_delay_ms > 0U)
     {
-        /* See the inv_oc_limit comment above -- same live-rate conversion. */
         uint32_t rect_oc_limit = (uint32_t)g_rect.oc_delay_ms *
                                  (PWM_GetIsrRateHz() / 1000U);
         if(rect_oc_limit == 0U) { rect_oc_limit = 1U; }
 
-        s_rect_oc_soft_count++;
-        if((uint32_t)s_rect_oc_soft_count >= rect_oc_limit)
+        if((uint32_t)s_cbc_rect_count >= rect_oc_limit)
         {
-            s_rect_oc_soft_count = 0U;
+            s_cbc_rect_count = 0U;
             Prot_TripStageLocal(CPU1_FAULT_RECT_OC, 0UL);
         }
+        if((uint32_t)s_cbc_bb_count >= rect_oc_limit)
+        {
+            s_cbc_bb_count = 0U;
+            Prot_TripStageLocal(CPU1_FAULT_BB_OC, 0UL);
+        }
     }
-    else
+
+    if(++s_cbc_decay_ms >= 500U)
     {
-        s_rect_oc_soft_count = 0U;
+        s_cbc_decay_ms   = 0U;
+        s_cbc_inv_count  = 0U;
+        s_cbc_rect_count = 0U;
+        s_cbc_bb_count   = 0U;
     }
 }
 
-/* Escalate repeated hardware CBC events only on the converter whose CMPSS
- * source produced them. The generic counter remains available for status. */
-void Prot_CheckCbcExcessive(void)
+/*============================================================================
+ * Prot_GetCbcCounts()
+ * Live per-stage CBC event counts for telemetry relay (main_cpu1.c). Read-
+ * only snapshot -- does not reset or otherwise affect Prot_CheckCbcExcessive()'s
+ * own counting/decay/trip logic above.
+ *===========================================================================*/
+void Prot_GetCbcCounts(uint16_t *inv_count, uint16_t *rect_count,
+                       uint16_t *bb_count)
 {
-    if(s_cbc_inv_count > CBC_TRIP_COUNT_MAX)
-    {
-        s_cbc_inv_count = 0U;
-        Prot_TripStageLocal(CPU1_FAULT_INV_OC, 0UL);
-    }
-    if(s_cbc_rect_count > CBC_TRIP_COUNT_MAX)
-    {
-        s_cbc_rect_count = 0U;
-        Prot_TripStageLocal(CPU1_FAULT_RECT_OC, 0UL);
-    }
-    if(s_cbc_bb_count > CBC_TRIP_COUNT_MAX)
-    {
-        s_cbc_bb_count = 0U;
-        Prot_TripStageLocal(CPU1_FAULT_BB_OC, 0UL);
-    }
-    if(s_cbc_dcbal_count > CBC_TRIP_COUNT_MAX)
-    {
-        s_cbc_dcbal_count = 0U;
-        Prot_TripStageLocal(CPU1_FAULT_DCBAL_OC, 0UL);
-    }
+    *inv_count  = s_cbc_inv_count;
+    *rect_count = s_cbc_rect_count;
+    *bb_count   = s_cbc_bb_count;
 }
 
 /*============================================================================
@@ -1057,6 +1160,26 @@ void Prot_UpdateAdvParams(const volatile Cpu2ToCpu1_t *par)
     if(par->rect_rev_pwr_thresh_kW > 0.0f)  s_adv.rect_rev_pwr_thresh_kW = par->rect_rev_pwr_thresh_kW;
     if(par->rect_rev_pwr_trip_ms > 0U)      s_adv.rect_rev_pwr_trip_ms = par->rect_rev_pwr_trip_ms;
 
+    /* Bridge current transducer full-scale -- Modbus-settable (transducer
+     * ratings vary by system/board revision, matching ref's own
+     * RectBridgeIMax/Booster1BridgeIMax calibration registers). Update the
+     * live value first so the CMPSS threshold below and adc_setup.c's
+     * ADC-to-amps conversion both read the same, consistent number; falls
+     * back to each struct's compiled default (set in *_Init()) if this
+     * register is still 0 (uncalibrated). */
+    if(par->rect_bridge_curr_fullscale_A > 0.0f)
+    {
+        g_rect.bridge_curr_fullscale_A = par->rect_bridge_curr_fullscale_A;
+    }
+    if(par->inv_bridge_curr_fullscale_A > 0.0f)
+    {
+        g_inv.bridge_curr_fullscale_A = par->inv_bridge_curr_fullscale_A;
+    }
+    if(par->boost_bridge_curr_fullscale_A > 0.0f)
+    {
+        g_bb.bridge_curr_fullscale_A = par->boost_bridge_curr_fullscale_A;
+    }
+
     /* CMPSS hardware OC trip DAC thresholds -- matches ref's HAL_setupCMPSS(
      * base, trip_limit, max_sense): the same user-settable peak-current-limit
      * value already used as the software current-loop clamp (Rectifier_
@@ -1064,19 +1187,20 @@ void Prot_UpdateAdvParams(const volatile Cpu2ToCpu1_t *par)
      * comparator trip point here, live, same as every other field above. */
     if(par->rect_peak_curr_limit_A > 0.0f)
     {
-        CMPSS_SetOcThreshold(CMPSS2_BASE,  par->rect_peak_curr_limit_A, RECT_BRIDGE_CURR_FULLSCALE_A);
-        CMPSS_SetOcThreshold(CMPSS8_BASE,  par->rect_peak_curr_limit_A, RECT_BRIDGE_CURR_FULLSCALE_A);
-        CMPSS_SetOcThreshold(CMPSS10_BASE, par->rect_peak_curr_limit_A, RECT_BRIDGE_CURR_FULLSCALE_A);
+        CMPSS_SetOcThreshold(CMPSS2_BASE,  par->rect_peak_curr_limit_A, g_rect.bridge_curr_fullscale_A);
+        CMPSS_SetOcThreshold(CMPSS8_BASE,  par->rect_peak_curr_limit_A, g_rect.bridge_curr_fullscale_A);
+        CMPSS_SetOcThreshold(CMPSS10_BASE, par->rect_peak_curr_limit_A, g_rect.bridge_curr_fullscale_A);
     }
     if(par->inv_peak_curr_limit_A > 0.0f)
     {
-        CMPSS_SetOcThreshold(CMPSS7_BASE,  par->inv_peak_curr_limit_A, INV_BRIDGE_CURR_FULLSCALE_A);
-        CMPSS_SetOcThreshold(CMPSS9_BASE,  par->inv_peak_curr_limit_A, INV_BRIDGE_CURR_FULLSCALE_A);
-        CMPSS_SetOcThreshold(CMPSS11_BASE, par->inv_peak_curr_limit_A, INV_BRIDGE_CURR_FULLSCALE_A);
+        CMPSS_SetOcThreshold(CMPSS7_BASE,  par->inv_peak_curr_limit_A, g_inv.bridge_curr_fullscale_A);
+        CMPSS_SetOcThreshold(CMPSS9_BASE,  par->inv_peak_curr_limit_A, g_inv.bridge_curr_fullscale_A);
+        CMPSS_SetOcThreshold(CMPSS11_BASE, par->inv_peak_curr_limit_A, g_inv.bridge_curr_fullscale_A);
+        CMPSS_SetLowOcThreshold(CMPSS4_BASE, par->inv_peak_curr_limit_A, g_inv.bridge_curr_fullscale_A);
     }
     if(par->boost_peak_curr_limit_A > 0.0f)
     {
-        CMPSS_SetOcThreshold(CMPSS5_BASE,  par->boost_peak_curr_limit_A, BB_BRIDGE_CURR_FULLSCALE_A);
+        CMPSS_SetOcThreshold(CMPSS5_BASE,  par->boost_peak_curr_limit_A, g_bb.bridge_curr_fullscale_A);
     }
 
     s_adv.dsat_inv_disable  = (par->inv_dsat_disable != 0U) ? 1U : 0U;
@@ -1180,44 +1304,107 @@ void Prot_UpdateAdvParams(const volatile Cpu2ToCpu1_t *par)
  * Prot_CheckOutputVoltage()
  * Called every 1 ms from ISR_CPUTIMER0 while inverter is running.
  *
- * Compares the decaying-peak voltages (updated by Inverter_Step at 2×Fsw)
- * against Modbus-settable UV/OV thresholds with confirmation delays.
+ * Compares one-cycle RMS voltages (g_inv.sa_vinv[].vRms, via
+ * POWER_MEAS_SINE_ANALYZER -- see Inverter_Step()) against Modbus-settable
+ * UV/OV thresholds with confirmation delays. Source is always the
+ * inverter bridge (sa_vinv) in BOTH modes -- explicit instruction,
+ * deliberately overriding ref's TEST_MODE==3 switch to the load-side
+ * sensor (ACTUAL_VALS.Output_Volt_Uph); not itself a ref port. Confirmed
+ * mapping for reference: ref's default "Output_Volt" source (Inv_V_Uph,
+ * itself vInvRms_*_sensed_Volts -- genuine RMS, not peak) <-> this port's
+ * sa_vinv; ref's TEST_MODE==3 source (Output_Volt_Uph, vOutputRms_*) <->
+ * this port's sa_vout, deliberately NOT used here.
  *
- * UV startup inhibit: UV trips are blocked for 10 s after the inverter is
- * enabled (matches UPS_Inv_P65x UV_Delay_UP / UV_Enable_Flag logic) to
- * prevent false trips during soft-start ramp.
+ * Latch policy and arming timing still differ by mode, matching ref's
+ * TEST_MODE==3 split in check_output_voltage()/check_slow_functions():
  *
- * On confirmed UV or OV: calls Prot_TripAll() and updates Cpu1ToCpu2Data
- * status_flags so that CPU2 sequencer sees the event.
+ *  - Standalone (test_mode != 3): UV startup inhibit -- blocked for 10 s
+ *    after enable (matches UPS_Inv_P65x UV_Delay_UP). Both UV and OV latch
+ *    (require Prot_Reset()) -- see the per-branch comments below for why,
+ *    verified against ref.
+ *
+ *  - Grid-export (test_mode == 3): armed immediately, no startup inhibit
+ *    (matches ref's Output_Volt.UV_Enable_Flag=1 unconditional in this
+ *    mode). OV self-clears with auto re-enable instead of latching
+ *    (matches ref skipping OV_Latch_Fault_Flag=1 entirely for
+ *    TEST_MODE==3 in check_slow_functions()) -- in grid-export/current-
+ *    controlled operation the bridge tracks the PCC/grid waveform rather
+ *    than generating its own, so self-recovery is still meaningful even
+ *    though the source is bridge-side here.
  *===========================================================================*/
 void Prot_CheckOutputVoltage(void)
 {
     uint32_t stat;
     float pu, pv, pw;
+    uint16_t grid_tied = (g_inv.test_mode == 3U) ? 1U : 0U;
 
     if(s_prot_state != PROT_ARMED) { return; }
     if(!g_inv.enabled)
     {
-        /* Inverter off: reset startup inhibit and detection counters */
+        /* Inverter off: reset startup inhibit and detection counters.
+         *
+         * Standalone UV/OV: s_out_uv_latched/s_out_ov_latched and their
+         * status bits are deliberately left untouched here -- verified
+         * against ref (UPS_Inv_P65x sm_inv.c): once Output_Volt.UV_Flag/
+         * OV_Flag trips the inverter off, nothing clears it again until
+         * either genuine voltage recovery (can't happen from bridge-side
+         * sa_vinv while PWM is stopped -- no switching, no RMS signal to
+         * measure) or an explicit Reset_cmd. Only Prot_Reset() clears
+         * them here (mirrors Reset_cmd).
+         *
+         * Grid-export OV: DOES need to keep running even while disabled,
+         * to evaluate recovery and auto re-enable -- see the dedicated
+         * early-exit below, which runs instead of this reset+return when
+         * grid-tied and OV-latched. */
+        if(grid_tied && s_out_ov_latched)
+        {
+            pu = g_inv.sa_vinv[0].vRms;
+            pv = g_inv.sa_vinv[1].vRms;
+            pw = g_inv.sa_vinv[2].vRms;
+            if(pu >= s_adv.out_ok_V && pv >= s_adv.out_ok_V && pw >= s_adv.out_ok_V)
+            {
+                if(++s_out_ok_count >= s_adv.out_ok_delay_ms)
+                {
+                    s_out_ok_count   = 0U;
+                    s_out_ov_latched = 0U;
+                    Cpu1ToCpu2Data.status_flags &= ~CPU1_STATUS_OUT_OV;
+                    if((s_prot_state == PROT_ARMED) && Cpu2WantsInverterRunning())
+                    {
+                        Inverter_Enable(&g_inv);
+                    }
+                }
+            }
+            else
+            {
+                s_out_ok_count = 0U;
+            }
+            return;
+        }
         s_uv_startup_ms  = 0UL;
         s_uv_armed       = 0U;
         s_out_uv_count   = 0U;
         s_out_ov_count   = 0U;
         s_out_ok_count   = 0U;
-        s_out_uv_latched = 0U;
-        s_out_ov_latched = 0U;
         return;
     }
-    /* Advance UV startup inhibit counter (10 s before UV is armed) */
-    if(!s_uv_armed)
+    /* Advance UV startup inhibit counter (10 s before UV is armed) --
+     * skipped entirely for grid-export mode, which is armed from the
+     * first tick, matching ref's unconditional UV_Enable_Flag=1 there. */
+    if(!s_uv_armed && !grid_tied)
     {
         s_uv_startup_ms++;
         if(s_uv_startup_ms >= 10000UL) { s_uv_armed = 1U; }
     }
 
-    pu = g_inv.vout_peak_u_V;
-    pv = g_inv.vout_peak_v_V;
-    pw = g_inv.vout_peak_w_V;
+    /* UV/OV detection is on the bridge side (sa_vinv RMS) in both modes --
+     * explicit instruction, overriding ref's TEST_MODE==3 load-side-sensor
+     * switch (Output_Volt_Uph). Only the latch policy / arming timing
+     * still differ by mode (grid-export: armed immediately, OV
+     * self-clears; standalone: 10 s startup inhibit, OV latched) -- see
+     * function header. */
+    pu = g_inv.sa_vinv[0].vRms;
+    pv = g_inv.sa_vinv[1].vRms;
+    pw = g_inv.sa_vinv[2].vRms;
     stat = Cpu1ToCpu2Data.status_flags;
 
     /* --- Overvoltage: ANY phase above OV threshold ----------------------- */
@@ -1225,12 +1412,22 @@ void Prot_CheckOutputVoltage(void)
     {
         s_out_ov_count++;
         s_out_ok_count = 0U;
-        if(s_out_ov_count >= s_adv.out_ov_delay_ms)
+        if((s_out_ov_count >= s_adv.out_ov_delay_ms) && !s_out_ov_latched)
         {
             s_out_ov_latched = 1U;
             stat |= CPU1_STATUS_OUT_OV;
             Cpu1ToCpu2Data.status_flags = stat;
-            Prot_TripStageLocal(CPU1_FAULT_OUT_OV, 0UL);
+            if(grid_tied)
+            {
+                /* Self-clearing (see function header) -- NOT routed
+                 * through Prot_TripStageLocal/g_cpu1_fault_flags, same
+                 * reasoning as the standalone-mode UV case below. */
+                Inverter_Disable(&g_inv);
+            }
+            else
+            {
+                Prot_TripStageLocal(CPU1_FAULT_OUT_OV, 0UL);
+            }
             return;
         }
     }
@@ -1239,20 +1436,49 @@ void Prot_CheckOutputVoltage(void)
         s_out_ov_count = 0U;
     }
 
-    /* --- Undervoltage: ANY phase below UV threshold (armed after 10 s) --- */
-    if((g_inv.test_mode != 1U) && s_uv_armed)
+    /* --- Undervoltage: ANY phase below UV threshold (armed after 10 s) ---
+     * Latched (needs Prot_Reset()), direct Inverter_Disable() -- but NOT
+     * routed through Prot_TripStageLocal/g_cpu1_fault_flags, to avoid
+     * Seq_Step() treating it as a reason to drive the *whole* sequencer to
+     * SEQ_FAULT (same reasoning as Prot_CheckInverterDcUv above).
+     *
+     * Verified against ref (UPS_Inv_P65x check_uvov.c / sm_inv.c):
+     * Output_Volt.UV_Latch_Fault_Flag itself is never set to 1 (only
+     * OV_Latch_Fault_Flag is), so three_phase_uvov_calc()'s self-clear
+     * line is reachable in principle -- but it only fires once voltage
+     * is sustained back in the OK range, which can't happen from
+     * sa_vinv (bridge-side) while PWM is stopped. In practice ref's
+     * output UV only ever clears via an explicit Reset_cmd (sm_inv.c's
+     * ResetKeyStatus block forces Output_Volt.UV_Flag=0) -- i.e.
+     * effectively latched, same as OV. Only Prot_Reset() clears
+     * s_out_uv_latched/CPU1_STATUS_OUT_UV here, mirroring that.
+     *
+     * A real short-circuit fault is additionally caught and held by the
+     * independently-latched CPU1_FAULT_INV_OC/Dsat path (Prot_TripStageLocal,
+     * unaffected by this function) -- so a short circuit is never silently
+     * lost even though UV itself isn't what's doing the latching semantics
+     * on the fault-flags side.
+     *
+     * DC UV (Prot_CheckInverterDcUv above) stays the one genuinely
+     * self-recovering exception, per ref excluding Inv_DCUV from
+     * Inv_Fault. */
+    if((g_inv.test_mode != 1U) && (s_uv_armed || grid_tied))
     {
-        if(pu < s_adv.out_uv_V || pv < s_adv.out_uv_V || pw < s_adv.out_uv_V)
+        /* Grid-export's own fast anti-islanding trip (Inverter_Step(),
+         * matches ref's check_fast_grid_fail()) feeds this same UV path
+         * as an additional, already-debounced trip source -- no further
+         * delay needed here, it ran its own ~5 ms debounce already. */
+        if((grid_tied && (g_inv.fast_grid_fail != 0U)) ||
+           pu < s_adv.out_uv_V || pv < s_adv.out_uv_V || pw < s_adv.out_uv_V)
         {
             s_out_uv_count++;
-            s_out_ok_count = 0U;
-            if(s_out_uv_count >= s_adv.out_uv_delay_ms)
+            if(((s_out_uv_count >= s_adv.out_uv_delay_ms) ||
+                (grid_tied && (g_inv.fast_grid_fail != 0U))) && !s_out_uv_latched)
             {
                 s_out_uv_latched = 1U;
                 stat |= CPU1_STATUS_OUT_UV;
                 Cpu1ToCpu2Data.status_flags = stat;
-                Prot_TripStageLocal(CPU1_FAULT_OUT_UV, 0UL);
-                return;
+                Inverter_Disable(&g_inv);
             }
         }
         else
@@ -1262,24 +1488,29 @@ void Prot_CheckOutputVoltage(void)
     }
     else if(g_inv.test_mode == 1U)
     {
-        s_out_uv_count = 0U;
+        s_out_uv_count   = 0U;
         s_out_uv_latched = 0U;
         stat &= ~CPU1_STATUS_OUT_UV;
         Cpu1ToCpu2Data.status_flags = stat;
     }
 
-    /* --- OK (re-arm): ALL phases above OK level, clear status flags ------- */
+    /* --- OK (re-arm): ALL phases above OK level, clear OV status flag ----
+     * Standalone-mode OV only -- stays sticky (Prot_Reset() only). Grid-
+     * export OV's own recovery is handled by the dedicated branch inside
+     * the !g_inv.enabled early-exit above (unreachable from here, since
+     * grid_tied+latched already returned there before enabled could be
+     * true again). UV's own self-recovery is handled above too,
+     * independently of this block. */
     if(pu >= s_adv.out_ok_V && pv >= s_adv.out_ok_V && pw >= s_adv.out_ok_V)
     {
-        if(s_out_uv_latched || s_out_ov_latched)
+        if(s_out_ov_latched)
         {
             s_out_ok_count++;
             if(s_out_ok_count >= s_adv.out_ok_delay_ms)
             {
-                s_out_uv_latched = 0U;
                 s_out_ov_latched = 0U;
                 s_out_ok_count   = 0U;
-                stat &= ~(CPU1_STATUS_OUT_UV | CPU1_STATUS_OUT_OV);
+                stat &= ~CPU1_STATUS_OUT_OV;
                 Cpu1ToCpu2Data.status_flags = stat;
             }
         }
@@ -1298,6 +1529,10 @@ void Prot_CheckOutputVoltage(void)
  * Cpu1ToCpu2Data.status_flags.  Does NOT call Prot_TripAll() — the CPU2
  * sequencer decides whether to transfer to bypass based on these flags.
  *
+ * Source is one-cycle RMS (g_inv.sa_vbyp[].vRms, via
+ * POWER_MEAS_SINE_ANALYZER -- see Inverter_Step()), matching ref's own
+ * vBypassRms_*_sensed_Volts (sm_inv.c) -- not a decaying peak hold.
+ *
  * BYP_ON:  ALL 3 bypass phases within [byp_ok_V, byp_ov_V]
  * BYP_UV:  ANY phase below byp_uv_V
  * BYP_OV:  ANY phase above byp_ov_V
@@ -1312,9 +1547,9 @@ void Prot_CheckBypassVoltage(void)
     uint16_t byp_fail_delay_ms;
     uint16_t byp_ok_delay_ms;
 
-    pr = g_inv.vbyp_peak_r_V;
-    py = g_inv.vbyp_peak_y_V;
-    pb = g_inv.vbyp_peak_b_V;
+    pr = g_inv.sa_vbyp[0].vRms;
+    py = g_inv.sa_vbyp[1].vRms;
+    pb = g_inv.sa_vbyp[2].vRms;
     freq = g_inv.bypass_freq_hz;
 
     byp_uv_delay_ms = s_adv.byp_uv_delay_ms;
@@ -1539,6 +1774,51 @@ void Prot_CheckOvertemp(void)
         s_ot_stsw_count = 0U;
     }
 
+    /* --- Buck-boost IGBT/heatsink OT alarm / trip -------------------------
+     * Matches UPS_Rect_P65x's check_booster()-adjacent code: Max_BB_Temp =
+     * max(BB_HS_Temp1, BB_HS_Temp2) vs BB_OT_ALARM_LEVEL/BB_OT_TRIP_LEVEL,
+     * with a fixed 10-tick (1 s) debounce on the trip specifically -- ref
+     * does not make this particular debounce configurable the way
+     * ot_trip_delay_ms is for INV/STSW above, so this doesn't reuse
+     * ot_trip_limit. This fault bit (CPU1_FAULT2_BB_OT) previously didn't
+     * exist at all -- the BB_IGBT_TEMP1/2 sensors were already being read
+     * for fan-speed control (fan_ctrl.c) but nothing compared them against
+     * a trip threshold, a real protection gap, not a deliberate omission. */
+    {
+        float max_bb = g_fan.temp_C[TMUX_BB_IGBT_TEMP1];
+        if(g_fan.temp_C[TMUX_BB_IGBT_TEMP2] > max_bb)
+        {
+            max_bb = g_fan.temp_C[TMUX_BB_IGBT_TEMP2];
+        }
+
+        if(max_bb >= Cpu2ToCpu1Data.boost_ot_alarm_level_C)
+        {
+            stat |= CPU1_STATUS_BB_OT_ALARM;
+        }
+        else
+        {
+            stat &= ~CPU1_STATUS_BB_OT_ALARM;
+            s_ot_bb_count = 0U;
+        }
+
+        if(max_bb >= Cpu2ToCpu1Data.boost_ot_trip_level_C)
+        {
+            s_ot_bb_count++;
+            if(s_ot_bb_count >= 10U)   /* 1 s, matches ref's literal >=10 check */
+            {
+                s_ot_bb_count = 0U;
+                stat |= CPU1_STATUS_BB_OT_ALARM;
+                Cpu1ToCpu2Data.status_flags = stat;
+                Prot_TripStageLocal(0UL, CPU1_FAULT2_BB_OT);
+                return;
+            }
+        }
+        else
+        {
+            s_ot_bb_count = 0U;
+        }
+    }
+
     Cpu1ToCpu2Data.status_flags = stat;
 }
 
@@ -1657,7 +1937,7 @@ void Prot_CheckRectifierSlow(void)
     uint16_t rect_ol_125_limit;
     uint16_t rect_ol_150_limit;
 
-    if(s_prot_state != PROT_ARMED || !g_rect.enabled)
+    if(s_prot_state != PROT_ARMED)
     {
         s_rect_ot_trip_count = 0U;
         s_rect_ol_125_count  = 0U;
@@ -1666,6 +1946,13 @@ void Prot_CheckRectifierSlow(void)
         return;
     }
 
+    /* Over-temperature: the heatsink NTC reads a real value regardless of
+     * whether the rectifier bridge is enabled -- unconditional, matching
+     * the equally-unconditional OT group in CPU2's protection_logic.c, so
+     * this can be bench-verified (e.g. heat the sensor directly) without
+     * powering the bridge. Overload below genuinely can't be checked this
+     * way -- there's no AC input current without the bridge actually
+     * rectifying -- so that part keeps its own g_rect.enabled gate. */
     rect_temp = g_fan.temp_C[TMUX_RECT_R_TEMP];
     if(g_fan.temp_C[TMUX_RECT_Y_TEMP] > rect_temp) { rect_temp = g_fan.temp_C[TMUX_RECT_Y_TEMP]; }
     if(g_fan.temp_C[TMUX_RECT_B_TEMP] > rect_temp) { rect_temp = g_fan.temp_C[TMUX_RECT_B_TEMP]; }
@@ -1690,6 +1977,14 @@ void Prot_CheckRectifierSlow(void)
     else
     {
         s_rect_ot_trip_count = 0U;
+    }
+
+    if(!g_rect.enabled)
+    {
+        s_rect_ol_125_count = 0U;
+        s_rect_ol_150_count = 0U;
+        s_rect_ol_102_count = 0U;
+        return;
     }
 
     i_r = g_adc_shadow.iin_r_A; if(i_r < 0.0f) { i_r = -i_r; }

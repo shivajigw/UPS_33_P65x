@@ -17,7 +17,7 @@ fc04_register,field,register_bit,cpu_fault_bit,hex_mask,fault_name,description
 1,cpu1_fault_lo,15,15,0x8000,CPU1_FAULT_CBC_EXCESSIVE,Excessive cycle-by-cycle trips
 2,cpu1_fault_hi,0,16,0x0001,CPU1_FAULT_CLA_WDG,CLA watchdog fault
 2,cpu1_fault_hi,1,17,0x0002,CPU1_FAULT_CPU2_COMMS_LOSS,CPU2 communication loss
-2,cpu1_fault_hi,2,18,0x0004,CPU1_FAULT_PRECHARGE_FAIL,Static-switch precharge timeout
+2,cpu1_fault_hi,2,18,0x0004,CPU1_FAULT_PRECHARGE_FAIL,Defined but unused; precharge timeout is HMI trip-reason bit 1
 2,cpu1_fault_hi,3,19,0x0008,CPU1_FAULT_EPO,Emergency power-off
 2,cpu1_fault_hi,4,20,0x0010,CPU1_FAULT_WOUND_OT_RECT,Rectifier winding over-temperature
 2,cpu1_fault_hi,5,21,0x0020,CPU1_FAULT_FAN_FAIL_1,Fan 1 failure
@@ -40,10 +40,10 @@ fc04_register,field,register_bit,cpu_fault_bit,hex_mask,fault_name,description
 3,cpu2_fault_lo,6,6,0x0040,CPU2_FAULT_BATT_OV,Battery over-voltage
 3,cpu2_fault_lo,7,7,0x0080,CPU2_FAULT_BATT_UV,Battery under-voltage
 3,cpu2_fault_lo,8,8,0x0100,CPU2_FAULT_CPU1_COMMS,CPU1 communication fault
-3,cpu2_fault_lo,9,9,0x0200,Reserved,Not currently defined
-3,cpu2_fault_lo,10,10,0x0400,Reserved,Not currently defined
-3,cpu2_fault_lo,11,11,0x0800,Reserved,Not currently defined
-3,cpu2_fault_lo,12,12,0x1000,Reserved,Not currently defined
-3,cpu2_fault_lo,13,13,0x2000,Reserved,Not currently defined
-3,cpu2_fault_lo,14,14,0x4000,Reserved,Not currently defined
+3,cpu2_fault_lo,9,9,0x0200,CPU2_FAULT_DC_OV,Defined but unused; CPU1 owns DC overvoltage protection
+3,cpu2_fault_lo,10,10,0x0400,CPU2_FAULT_DC_UV,Defined but unused; inverter DC UV is CPU1 live status bit 24
+3,cpu2_fault_lo,11,11,0x0800,CPU2_FAULT_RECT_OT,Rectifier over-temperature
+3,cpu2_fault_lo,12,12,0x1000,CPU2_FAULT_INV_OT,Inverter over-temperature
+3,cpu2_fault_lo,13,13,0x2000,CPU2_FAULT_BB_OT,Buck-boost over-temperature
+3,cpu2_fault_lo,14,14,0x4000,CPU2_FAULT_DCBAL_OT,DC-balancer over-temperature
 3,cpu2_fault_lo,15,15,0x8000,Reserved,Not currently defined

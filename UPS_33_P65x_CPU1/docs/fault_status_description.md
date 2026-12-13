@@ -24,7 +24,7 @@ These flags are reported in `Cpu1ToCpu2Data.status_flags`. Bits 0 to 10 are rebu
 | 6 | `0x00000040` | `CPU1_STATUS_GRID_LOCKED` | Rectifier/grid SPLL is locked. |
 | 7 | `0x00000080` | `CPU1_STATUS_BATT_CHARGING` | Battery current is positive and above the charge indication threshold. |
 | 8 | `0x00000100` | `CPU1_STATUS_BATT_DISCHARGING` | Battery current is negative and below the discharge indication threshold. |
-| 9 | `0x00000200` | `CPU1_STATUS_DC_BUS_OK` | Total DC bus is above the configured DC OK threshold. |
+| 9 | `0x00000200` | `CPU1_STATUS_DC_BUS_OK` | Live status set when total DC bus is at or above the configured DC OK threshold; evaluated every 1 ms with no programmed qualification delay. |
 | 10 | `0x00000400` | `CPU1_STATUS_CBC_ACTIVE` | At least one cycle-by-cycle current-limit trip has been counted. |
 | 11 | `0x00000800` | `CPU1_STATUS_BYP_ON` | Bypass source is healthy: all three bypass phase peaks are within the configured voltage window and bypass frequency is within range for the configured OK delay. |
 | 12 | `0x00001000` | `CPU1_STATUS_INV_OL_ALARM` | Inverter overload pre-trip alarm. Set when overload timing reaches the alarm point, or immediately before an inverter overload trip. Cleared when load drops below 100 percent. |
@@ -37,6 +37,9 @@ These flags are reported in `Cpu1ToCpu2Data.status_flags`. Bits 0 to 10 are rebu
 | 19 | `0x00080000` | `CPU1_STATUS_REV_PWR` | Reverse active power detected on rectifier. Set while rectifier active power is below the negative reverse-power threshold; trips if sustained for the configured delay. |
 | 20 | `0x00100000` | `CPU1_STATUS_BYP_FREQ` | Bypass frequency is outside the configured minimum/maximum frequency range for the configured delay. |
 | 21 | `0x00200000` | `CPU1_STATUS_BYP_FAIL` | Bypass source unavailable. Set when all bypass phase peaks are near zero for the configured fail delay. |
+| 22 | `0x00400000` | `CPU1_STATUS_GRID_PHASE_REV` | Live grid phase-sequence reversal indication. |
+| 23 | `0x00800000` | `CPU1_STATUS_DC_EARTH_FAULT` | DC earth-fault status framework; no hardware input is currently assigned. |
+| 24 | `0x01000000` | `CPU1_STATUS_INV_DC_UV_TRIP` | Inverter-only live, self-recovering DC-bus undervoltage indication. Despite the legacy symbol name, it is not latched. |
 
 ## Fault Flags
 
@@ -46,7 +49,7 @@ These flags are reported in `Cpu1ToCpu2Data.fault_flags` and latched in `g_cpu1_
 | --- | --- | --- | --- |
 | 0 | `0x00000001` | `CPU1_FAULT_DC_OV_FAST` | Fast DC bus overvoltage detected by CLA Task 1 using the fast DC OV threshold. |
 | 1 | `0x00000002` | `CPU1_FAULT_DC_OV_SLOW` | Slow DC bus overvoltage. Set when either positive or negative DC rail exceeds the configured per-capacitor OV threshold for the configured confirmation count. |
-| 2 | `0x00000004` | `CPU1_FAULT_DC_UV` | DC bus undervoltage. Set when either DC rail is below the configured per-capacitor UV threshold for the configured confirmation count, after the bus has risen above the startup ignore level. |
+| 2 | `0x00000004` | `CPU1_FAULT_DC_UV` | Retired. Inverter DC undervoltage uses live, self-recovering status bit 24. |
 | 3 | `0x00000008` | `CPU1_FAULT_INV_OC` | Inverter overcurrent. Set when inverter CMPSS overcurrent remains active long enough to satisfy the software confirmation delay. |
 | 4 | `0x00000010` | `CPU1_FAULT_RECT_OC` | Rectifier overcurrent. Set when rectifier CMPSS overcurrent remains active long enough to satisfy the software confirmation delay. |
 | 5 | `0x00000020` | `CPU1_FAULT_BB_OC` | Buck-boost overcurrent fault bit. Defined in IPC, but no CPU1 trip call was found in the current source tree. |
@@ -62,7 +65,7 @@ These flags are reported in `Cpu1ToCpu2Data.fault_flags` and latched in `g_cpu1_
 | 15 | `0x00008000` | `CPU1_FAULT_CBC_EXCESSIVE` | Excessive cycle-by-cycle trips. Set when the CBC trip counter exceeds `CBC_TRIP_COUNT_MAX`. |
 | 16 | `0x00010000` | (retired) | Was `CPU1_FAULT_CLA_WDG`. CLA unused for now; bit not reused. |
 | 17 | `0x00020000` | `CPU1_FAULT_CPU2_COMMS_LOSS` | CPU2 communication loss. Set when CPU2 heartbeat is missed for more than 200 ms. |
-| 18 | `0x00040000` | `CPU1_FAULT_PRECHARGE_FAIL` | Rectifier soft-start precharge failed. Set when DC bus does not reach the precharge threshold before the rectifier precharge timeout. |
+| 18 | `0x00040000` | `CPU1_FAULT_PRECHARGE_FAIL` | Defined but unused. CPU2 reports this through latched `HMI_TRIP_REASON_RECT_PRECHARGE`. |
 | 19 | `0x00080000` | `CPU1_FAULT_EPO` | Emergency power-off input asserted. |
 | 20 | `0x00100000` | `CPU1_FAULT_WOUND_OT_RECT` | Rectifier winding over-temperature; stops only rectifier PWM. |
 | 21 | `0x00200000` | `CPU1_FAULT_FAN_FAIL_1` | Fan 1 failure input asserted. |
@@ -86,3 +89,16 @@ These flags are reported in `Cpu1ToCpu2Data.fault_flags` and latched in `g_cpu1_
 
 Extended CPU1 fault register 80 uses bit 0 for buck-boost winding OT and bit 1
 for inverter winding OT. These faults stop only their corresponding PWM stage.
+
+## Output Voltage Timing
+
+- Output OK/recovery delay is settable through Inv User `out_ok_delay`
+  (holding register 33). Its factory default is 1000 ms.
+- CPU1 output-UV checking is inhibited for 10000 ms after inverter enable,
+  matching the reference `UV_Delay_UP` behavior. This enable delay is currently
+  hardcoded and is separate from `out_uv_delay`.
+- Output UV confirmation is settable through Inv User `out_uv_delay` (holding
+  register 30), with a factory default of 100 ms.
+- CPU2's independent output-UV check currently has no equivalent 10-second
+  startup inhibit; it checks after inverter PWM enable once output average RMS
+  exceeds 10 V.

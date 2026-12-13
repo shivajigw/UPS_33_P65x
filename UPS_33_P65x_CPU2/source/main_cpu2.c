@@ -266,6 +266,7 @@ void PublishCpu2ParamsFromModbus(void)
     Cpu2ToCpu1Data.inv_test_mode           = iu->test_mode;
     Cpu2ToCpu1Data.inv_open_loop           = g_mb_op_mode.open_loop;
     Cpu2ToCpu1Data.rect_test_mode          = u->test_mode;
+    Cpu2ToCpu1Data.bb_buck_test_mode       = u->buck_test_mode;
     Cpu2ToCpu1Data.rect_open_loop          = g_mb_rect_op_mode.open_loop;
     Cpu2ToCpu1Data.inv_active_pwr_ref_kW    = (float)ie->active_pwr_ref   * 0.1f;
     Cpu2ToCpu1Data.inv_reactive_pwr_ref_kvar = (float)ie->reactive_pwr_ref * 0.1f;
@@ -300,6 +301,9 @@ void PublishCpu2ParamsFromModbus(void)
     Cpu2ToCpu1Data.inv_line_drop_comp      = MB_PID_TO_FLOAT(ie->line_drop_comp);
     Cpu2ToCpu1Data.inv_async_xfer_delay_ms = ie->async_transfer_delay;
     Cpu2ToCpu1Data.inv_harm_enable         = BuildInvHarmEnableMask(ih);
+    Cpu2ToCpu1Data.inv_harm_mu =
+        (ih->harm_mu > 0U && ih->harm_mu < 1000U)
+        ? (float)ih->harm_mu * 0.001f : 0.1f;
 
     Cpu2ToCpu1Data.op_v_pos_iq_kp      = MB_PID_TO_FLOAT(ip->op_v_pos_iq.kp);
     Cpu2ToCpu1Data.op_v_pos_iq_ki      = MB_PID_TO_FLOAT(ip->op_v_pos_iq.ki);
@@ -325,6 +329,24 @@ void PublishCpu2ParamsFromModbus(void)
         SelectDcRailCal(g_mb_inv_cal.dc_v_pos_cal, g_mb_rect_cal.dc_v_pos_cal);
     Cpu2ToCpu1Data.dc_v_neg_cal =
         SelectDcRailCal(g_mb_inv_cal.dc_v_neg_cal, g_mb_rect_cal.dc_v_neg_cal);
+
+    /* Transducer full-scale ("max sense") calibration -- these registers
+     * already existed in the Modbus map (MbRectCal_t/MbInvCal_t), matching
+     * ref's own InputVMax/BattVMax/DcVPosMax/RectBridgeIMax/OpVMax/InvVMax/
+     * BypVMax/InvIMax naming exactly, but were never relayed to CPU1 or
+     * consumed anywhere -- wired up now so current/voltage transducer
+     * ratings can actually be calibrated per board, same as ref. */
+    Cpu2ToCpu1Data.input_v_fullscale_V      = (float)g_mb_rect_cal.input_v_max * 0.1f;
+    Cpu2ToCpu1Data.input_i_fullscale_A      = (float)g_mb_rect_cal.input_i_max * 0.1f;
+    Cpu2ToCpu1Data.batt_v_fullscale_V       = (float)g_mb_rect_cal.batt_v_max * 0.1f;
+    Cpu2ToCpu1Data.dc_v_fullscale_V         = (float)g_mb_rect_cal.dc_v_pos_max * 0.1f;
+    Cpu2ToCpu1Data.rect_bridge_curr_fullscale_A  = (float)g_mb_rect_cal.rect_bridge_i_max * 0.1f;
+    Cpu2ToCpu1Data.boost_bridge_curr_fullscale_A = (float)g_mb_rect_cal.boost1_bridge_i_max * 0.1f;
+    Cpu2ToCpu1Data.output_v_fullscale_V     = (float)g_mb_inv_cal.out_v_max * 0.1f;
+    Cpu2ToCpu1Data.output_i_fullscale_A     = (float)g_mb_inv_cal.out_i_max * 0.1f;
+    Cpu2ToCpu1Data.inv_v_fullscale_V        = (float)g_mb_inv_cal.inv_v_max * 0.1f;
+    Cpu2ToCpu1Data.inv_bridge_curr_fullscale_A = (float)g_mb_inv_cal.inv_i_max * 0.1f;
+    Cpu2ToCpu1Data.bypass_v_fullscale_V     = (float)g_mb_inv_cal.bypass_v_max * 0.1f;
 
     Cpu2ToCpu1Data.inv_dc_ok_level_V       = (float)ia->dc_ok_level * 0.1f;
     /* dc_ov_level/dc_uv_level are per-capacitor volts x10 directly (matching
@@ -369,6 +391,9 @@ void PublishCpu2ParamsFromModbus(void)
     Cpu2ToCpu1Data.rect_rev_pwr_thresh_kW  = (float)(int16_t)e->rect_rev_pwr_threshold * 0.1f;
     Cpu2ToCpu1Data.rect_rev_pwr_trip_ms    = e->rect_rev_pwr_trip_dly;
     Cpu2ToCpu1Data.rect_harm_enable        = BuildRectHarmEnableMask(h);
+    Cpu2ToCpu1Data.rect_harm_mu =
+        (h->harm_mu > 0U && h->harm_mu < 1000U)
+        ? (float)h->harm_mu * 0.001f : 0.1f;
 
     Cpu2ToCpu1Data.ip_i_pos_iq_kp      = MB_PID_TO_FLOAT(p->ip_i_pos_iq.kp);
     Cpu2ToCpu1Data.ip_i_pos_iq_ki      = MB_PID_TO_FLOAT(p->ip_i_pos_iq.ki);
@@ -406,12 +431,21 @@ void PublishCpu2ParamsFromModbus(void)
     Cpu2ToCpu1Data.batt_i_kd               = MB_PID_TO_FLOAT(p->batt_i.kd);
     Cpu2ToCpu1Data.batt_i_out_min          = MB_PID_TO_FLOAT(p->batt_i.out_min);
     Cpu2ToCpu1Data.batt_i_out_max          = MB_PID_TO_FLOAT(p->batt_i.out_max);
+    Cpu2ToCpu1Data.boost_v_kp               = MB_PID_TO_FLOAT(p->boost_v.kp);
+    Cpu2ToCpu1Data.boost_v_ki               = MB_PID_TO_FLOAT(p->boost_v.ki);
+    Cpu2ToCpu1Data.boost_v_kd               = MB_PID_TO_FLOAT(p->boost_v.kd);
+    Cpu2ToCpu1Data.boost_v_out_min          = MB_PID_TO_FLOAT(p->boost_v.out_min);
+    Cpu2ToCpu1Data.boost_v_out_max          = MB_PID_TO_FLOAT(p->boost_v.out_max);
 
     Cpu2ToCpu1Data.rect_dc_ov_level_V      = (float)a->dc_ov_level * 0.1f;
     Cpu2ToCpu1Data.rect_dc_ov_delay_ms     = a->dc_ov_delay;
     Cpu2ToCpu1Data.rect_ot_trip_level_C    = (float)a->ot_trip_level * 0.1f;
     Cpu2ToCpu1Data.rect_ot_alarm_level_C   = (float)a->ot_alarm_level * 0.1f;
     Cpu2ToCpu1Data.boost_ot_trip_level_C   = (float)a->boost_ot_trip_level * 0.1f;
+    Cpu2ToCpu1Data.boost_ot_alarm_level_C  = (float)a->boost_ot_alarm_level * 0.1f;
+    Cpu2ToCpu1Data.rect_overload_102_time_s =
+        (a->overload_102_time > 0U)
+        ? (float)a->overload_102_time * 0.1f : 3600.0f;
     Cpu2ToCpu1Data.rect_overload_125_time_s = (float)a->overload_125_time * 0.1f;
     Cpu2ToCpu1Data.rect_overload_150_time_s = (float)a->overload_150_time * 0.1f;
     Cpu2ToCpu1Data.rect_power_import_kW    = (float)a->power_import_limit * 0.1f;
@@ -803,17 +837,20 @@ __interrupt void ISR_CPU2_TIMER2(void)
      * after the sequencer and was never read by it at all). */
     ProtLogic_Step(&g_meter, &s_cpu1_1ms_shadow, &g_cpu2_fault_flags);
 
-    /* Step 2b: Rectifier precharge/contactor sequencer -- runs before the
-     * overall sequencer so SEQ_RECT_STARTING (below) reads this tick's
-     * g_rectseq.state, not last tick's. */
-    RectSeq_Step(&g_rectseq, &s_cpu1_1ms_shadow, &g_meter,
-                 (Cpu2ToCpu1_t *)&Cpu2ToCpu1Data, g_cpu2_fault_flags);
-
-    /* Step 3: Sequencer */
+    /* Step 2b: Overall sequencer/policy.  This must run before the rectifier
+     * step: it owns g_rectseq.enable_req, so the rectifier must consume this
+     * tick's request rather than observing a one-tick-old zero and entering
+     * IDLE before the policy can restore it. */
     Seq_Step(&g_seq_state, &g_meter, &s_cpu1_1ms_shadow, (Cpu2ToCpu1_t *)&Cpu2ToCpu1Data,
              g_cpu2_fault_flags);
 
-    /* Step 3b: Static bypass transfer/retransfer sequencer -- runs after
+    /* Step 2c: Rectifier precharge/contactor sequencer.  Mains qualification
+     * and fault checks are evaluated after the current enable policy, so a
+     * transient policy update cannot be misinterpreted as an operator stop. */
+    RectSeq_Step(&g_rectseq, &s_cpu1_1ms_shadow, &g_meter,
+                 (Cpu2ToCpu1_t *)&Cpu2ToCpu1Data, g_cpu2_fault_flags);
+
+    /* Step 3: Static bypass transfer/retransfer sequencer -- runs after
      * Seq_Step() so it reads this tick's g_seq_state, not last tick's. */
     BypassSeq_Step(&g_stsw, &s_cpu1_1ms_shadow, (Cpu2ToCpu1_t *)&Cpu2ToCpu1Data,
                    g_seq_state);

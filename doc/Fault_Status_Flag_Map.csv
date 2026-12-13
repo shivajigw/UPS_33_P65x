@@ -1,0 +1,87 @@
+Flag_Group,Word,Bit,Mask,Symbol,Meaning,State
+CPU1 Status,status_flags,0,0x00000001,CPU1_STATUS_INV_RUNNING,Inverter PWM/controller running,Active
+CPU1 Status,status_flags,1,0x00000002,CPU1_STATUS_RECT_RUNNING,Rectifier PWM/controller running,Active
+CPU1 Status,status_flags,2,0x00000004,CPU1_STATUS_BB_RUNNING,Buck-boost PWM/controller running,Active
+CPU1 Status,status_flags,3,0x00000008,CPU1_STATUS_DCBAL_RUNNING,DC balancer PWM/controller running,Active
+CPU1 Status,status_flags,4,0x00000010,CPU1_STATUS_STSW_CLOSED,Static switch/bypass path closed,Active
+CPU1 Status,status_flags,5,0x00000020,CPU1_STATUS_BYPASS_SYNC,Inverter synchronized to bypass,Active
+CPU1 Status,status_flags,6,0x00000040,CPU1_STATUS_GRID_LOCKED,Rectifier/grid PLL locked,Active
+CPU1 Status,status_flags,7,0x00000080,CPU1_STATUS_BATT_CHARGING,Battery charging mode active,Active
+CPU1 Status,status_flags,8,0x00000100,CPU1_STATUS_BATT_DISCHARGING,Battery discharging/support mode active,Active
+CPU1 Status,status_flags,9,0x00000200,CPU1_STATUS_DC_BUS_OK,Live DC bus OK at configured level; no programmed qualification delay,Active live
+CPU1 Status,status_flags,10,0x00000400,CPU1_STATUS_CBC_ACTIVE,Cycle-by-cycle current limit active,Active
+CPU1 Status,status_flags,11,0x00000800,CPU1_STATUS_BYP_ON,Bypass voltage healthy,Active
+CPU1 Status,status_flags,12,0x00001000,CPU1_STATUS_INV_OL_ALARM,Inverter overload pre-trip alarm,Active
+CPU1 Status,status_flags,13,0x00002000,CPU1_STATUS_INV_OT_ALARM,Inverter IGBT over-temperature alarm,Active
+CPU1 Status,status_flags,14,0x00004000,CPU1_STATUS_STSW_OT_ALARM,Static switch over-temperature alarm,Active
+CPU1 Status,status_flags,15,0x00008000,CPU1_STATUS_BYP_UV,Bypass undervoltage,Active
+CPU1 Status,status_flags,16,0x00010000,CPU1_STATUS_BYP_OV,Bypass overvoltage,Active
+CPU1 Status,status_flags,17,0x00020000,CPU1_STATUS_OUT_UV,Output undervoltage latched/status,Active
+CPU1 Status,status_flags,18,0x00040000,CPU1_STATUS_OUT_OV,Output overvoltage latched/status,Active
+CPU1 Status,status_flags,19,0x00080000,CPU1_STATUS_REV_PWR,Reverse active power detected,Active
+CPU1 Status,status_flags,20,0x00100000,CPU1_STATUS_BYP_FREQ,Bypass frequency out of range,Active
+CPU1 Status,status_flags,21,0x00200000,CPU1_STATUS_BYP_FAIL,Bypass source unavailable,Active
+CPU1 Status,status_flags,22,0x00400000,CPU1_STATUS_GRID_PHASE_REV,D3 grid phase sequence reversed,Active
+CPU1 Status,status_flags,23,0x00800000,CPU1_STATUS_DC_EARTH_FAULT,D6 DC earth fault framework; no hardware input yet,Framework
+CPU1 Status,status_flags,24,0x01000000,CPU1_STATUS_INV_DC_UV_TRIP,Inverter-only live self-recovering DC-bus undervoltage indication; not latched,Active live
+CPU1 Status,status_flags,25-31,0xFE000000,RESERVED,Reserved for future status bits,Reserved
+CPU1 Fault,fault_flags,0,0x00000001,CPU1_FAULT_DC_OV_FAST,Fast DC bus overvoltage,Active
+CPU1 Fault,fault_flags,1,0x00000002,CPU1_FAULT_DC_OV_SLOW,Slow DC bus overvoltage,Active
+CPU1 Fault,fault_flags,2,0x00000004,CPU1_FAULT_DC_UV,DC UV moved to inverter-only status bit 24,Retired
+CPU1 Fault,fault_flags,3,0x00000008,CPU1_FAULT_INV_OC,Inverter software overcurrent,Active
+CPU1 Fault,fault_flags,4,0x00000010,CPU1_FAULT_RECT_OC,Rectifier software overcurrent,Active
+CPU1 Fault,fault_flags,5,0x00000020,CPU1_FAULT_BB_OC,Buck-boost overcurrent,Active
+CPU1 Fault,fault_flags,6,0x00000040,CPU1_FAULT_DCBAL_OC,DC balancer overcurrent,Active
+CPU1 Fault,fault_flags,7,0x00000080,CPU1_FAULT_DSAT_INV_U,Inverter U-phase DSAT,Active
+CPU1 Fault,fault_flags,8,0x00000100,CPU1_FAULT_DSAT_INV_V,Inverter V-phase DSAT,Active
+CPU1 Fault,fault_flags,9,0x00000200,CPU1_FAULT_DSAT_INV_W,Inverter W-phase DSAT,Active
+CPU1 Fault,fault_flags,10,0x00000400,CPU1_FAULT_DSAT_RECT_R,Rectifier R-phase DSAT,Active
+CPU1 Fault,fault_flags,11,0x00000800,CPU1_FAULT_DSAT_RECT_Y,Rectifier Y-phase DSAT,Active
+CPU1 Fault,fault_flags,12,0x00001000,CPU1_FAULT_DSAT_RECT_B,Rectifier B-phase DSAT,Active
+CPU1 Fault,fault_flags,13,0x00002000,CPU1_FAULT_DSAT_BB,Buck-boost DSAT,Active
+CPU1 Fault,fault_flags,14,0x00004000,CPU1_FAULT_DSAT_DCBAL,DC balancer DSAT,Active
+CPU1 Fault,fault_flags,15,0x00008000,CPU1_FAULT_CBC_EXCESSIVE,CBC now latches the owning stage overcurrent bit,Retired
+CPU1 Fault,fault_flags,16,0x00010000,RESERVED,Retired CLA watchdog bit,Reserved
+CPU1 Fault,fault_flags,17,0x00020000,CPU1_FAULT_CPU2_COMMS_LOSS,CPU2 communication loss,Active
+CPU1 Fault,fault_flags,18,0x00040000,CPU1_FAULT_PRECHARGE_FAIL,Defined but unused; precharge timeout is trip-reason bit 1,Defined but unused
+CPU1 Fault,fault_flags,19,0x00080000,CPU1_FAULT_EPO,Emergency power off,Active
+CPU1 Fault,fault_flags,20,0x00100000,CPU1_FAULT_WOUND_OT_RECT,Rectifier winding over-temperature,Active
+CPU1 Fault,fault_flags,21,0x00200000,CPU1_FAULT_FAN_FAIL_1,Fan 1 failure,Active
+CPU1 Fault,fault_flags,22,0x00400000,CPU1_FAULT_FAN_FAIL_BB,Buck-boost fan failure,Active
+CPU1 Fault,fault_flags,23,0x00800000,CPU1_FAULT_OUT_UV,Output undervoltage trip,Active
+CPU1 Fault,fault_flags,24,0x01000000,CPU1_FAULT_OUT_OV,Output overvoltage trip,Active
+CPU1 Fault,fault_flags,25,0x02000000,CPU1_FAULT_INV_OL,Inverter overload trip,Active
+CPU1 Fault,fault_flags,26,0x04000000,CPU1_FAULT_INV_OT,Inverter IGBT over-temperature trip,Active
+CPU1 Fault,fault_flags,27,0x08000000,CPU1_FAULT_STSW_OT,Static switch over-temperature trip,Active
+CPU1 Fault,fault_flags,28,0x10000000,CPU1_FAULT_RECT_REV_PWR,Rectifier reverse power trip,Active
+CPU1 Fault,fault_flags,29,0x20000000,CPU1_FAULT_RECT_OL,Rectifier overload trip,Active
+CPU1 Fault,fault_flags,30,0x40000000,CPU1_FAULT_RECT_OT,Rectifier over-temperature trip,Active
+CPU1 Fault,fault_flags,31,0x80000000,CPU1_FAULT_RECT_CUR_IMBAL,Rectifier current imbalance trip,Active
+CPU1 Extended Fault,fault_flags_ext,0,0x00000001,CPU1_FAULT2_WOUND_OT_BB,Buck-boost winding over-temperature,Active
+CPU1 Extended Fault,fault_flags_ext,1,0x00000002,CPU1_FAULT2_WOUND_OT_INV,Inverter winding over-temperature,Active
+CPU1 Extended Fault,fault_flags_ext,2,0x00000004,CPU1_FAULT2_WOUND_OT_DCBAL,DC-balancer winding over-temperature,Active
+CPU1 Extended Fault,fault_flags_ext,3-31,0xFFFFFFF8,RESERVED,Reserved for future extended fault bits,Reserved
+CPU1 Extended Status,status_flags_ext,0-31,0xFFFFFFFF,RESERVED,No extended status bits currently allocated,Reserved
+CPU2 Fault,g_cpu2_fault_flags,0,0x00000001,CPU2_FAULT_INPUT_OV,Rectifier input overvoltage,Active
+CPU2 Fault,g_cpu2_fault_flags,1,0x00000002,CPU2_FAULT_INPUT_UV,Rectifier input undervoltage,Active
+CPU2 Fault,g_cpu2_fault_flags,2,0x00000004,CPU2_FAULT_OUTPUT_OV,Inverter output overvoltage,Active
+CPU2 Fault,g_cpu2_fault_flags,3,0x00000008,CPU2_FAULT_OUTPUT_UV,Inverter output undervoltage; CPU2 checks after PWM enable and output average exceeds 10 V using configured UV confirmation delay,Active latched
+CPU2 Fault,g_cpu2_fault_flags,4,0x00000010,CPU2_FAULT_OVERLOAD,Inverter overload,Active
+CPU2 Fault,g_cpu2_fault_flags,5,0x00000020,CPU2_FAULT_OVER_TEMP,System over-temperature,Active
+CPU2 Fault,g_cpu2_fault_flags,6,0x00000040,CPU2_FAULT_BATT_OV,Buck-boost battery overvoltage,Active
+CPU2 Fault,g_cpu2_fault_flags,7,0x00000080,CPU2_FAULT_BATT_UV,Buck-boost battery undervoltage,Active
+CPU2 Fault,g_cpu2_fault_flags,8,0x00000100,CPU2_FAULT_CPU1_COMMS,System CPU1 communication fault,Active
+CPU2 Fault,g_cpu2_fault_flags,9,0x00000200,CPU2_FAULT_DC_OV,DC OV is owned by CPU1 per-capacitor protection,Defined but unused
+CPU2 Fault,g_cpu2_fault_flags,10,0x00000400,CPU2_FAULT_DC_UV,Defined but unused; inverter DC UV is CPU1 live status bit 24,Defined but unused
+CPU2 Fault,g_cpu2_fault_flags,11,0x00000800,CPU2_FAULT_RECT_OT,Rectifier over-temperature,Active
+CPU2 Fault,g_cpu2_fault_flags,12,0x00001000,CPU2_FAULT_INV_OT,Inverter over-temperature,Active
+CPU2 Fault,g_cpu2_fault_flags,13,0x00002000,CPU2_FAULT_BB_OT,Buck-boost over-temperature,Active
+CPU2 Fault,g_cpu2_fault_flags,14,0x00004000,CPU2_FAULT_DCBAL_OT,DC-balancer over-temperature,Active
+CPU2 Fault,g_cpu2_fault_flags,15-31,0xFFFF8000,RESERVED,Reserved for future CPU2 fault bits,Reserved
+HMI Trip Reason,trip_reason_flags,0,0x00000001,RESERVED,Inverter DC UV moved to CPU1 live status bit 24,Reserved
+HMI Trip Reason,trip_reason_flags,1,0x00000002,HMI_TRIP_REASON_RECT_PRECHARGE,Rectifier precharge timeout,Active latched
+HMI Trip Reason,trip_reason_flags,2,0x00000004,HMI_TRIP_REASON_BB_BATT_OV,Buck-boost battery overvoltage,Active latched
+HMI Trip Reason,trip_reason_flags,3,0x00000008,HMI_TRIP_REASON_BB_BATT_UV,Buck-boost battery undervoltage,Active latched
+HMI Trip Reason,trip_reason_flags,4,0x00000010,HMI_TRIP_REASON_XFER_TO_INV_TIMEOUT,Transfer to inverter timeout,Active latched
+HMI Trip Reason,trip_reason_flags,5,0x00000020,HMI_TRIP_REASON_SEQ_INVALID_STATE,Invalid main-sequencer state,Active latched
+HMI Trip Reason,trip_reason_flags,6-31,0xFFFFFFC0,RESERVED,Reserved for future trip reasons,Reserved

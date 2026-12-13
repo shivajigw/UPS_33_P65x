@@ -14,6 +14,7 @@
  * SPITXBUF (C28x has no native uint8_t).
  *
  * FRAM address map:
+ *   0x0800 - 0x0801 : Last accepted UPS run request (0=OFF, 1=ON)
  *   0x0000 – 0x0003 : Header (map magic + format word)
  *   0x0004 – 0x04A1 : Compact parameter image (591 × 2 = 1182 bytes)
  *   0x1000 – 0x15FF : Fault log ring buffer (32 × 48 bytes = 1536 bytes)
@@ -68,6 +69,7 @@ uint16_t g_fram_load_status = 0U;    /* 1=valid, 2=spi fail, 3=format fail, 5=bl
 #define FRAM_ADDR_HEADER        0x0000U  /* Map magic word                      */
 #define FRAM_ADDR_FORMAT        0x0002U  /* Parameter-map format marker          */
 #define FRAM_ADDR_PARAMS        0x0004U  /* Compact parameter register image     */
+#define FRAM_ADDR_RUN_COMMAND   0x0800U  /* Last accepted ON/OFF request          */
 #define FRAM_ADDR_FAULT_LOG     0x1000U  /* Fault log ring: 32×48 = 1536 B     */
 
 #define FRAM_MAGIC              0xA65CU  /* Parameter-map sentinel               */
@@ -258,6 +260,28 @@ static uint16_t FRAM_WriteVerifiedWord(uint16_t addr, uint16_t value)
     return 0U;
 }
 
+/* Persist only the requested run state. Loading this value never starts the
+ * power stages automatically; an explicit HMI/monitor ON command is required
+ * after every CPU reset. */
+uint16_t FRAM_SaveRunCommandState(uint16_t run_on)
+{
+    return FRAM_WriteVerifiedWord(FRAM_ADDR_RUN_COMMAND,
+                                  (run_on != 0U) ? 1U : 0U);
+}
+
+uint16_t FRAM_LoadRunCommandState(void)
+{
+    uint16_t value = FRAM_ReadWord(FRAM_ADDR_RUN_COMMAND);
+
+    if(value > 1U)
+    {
+        value = 0U;
+        (void)FRAM_WriteVerifiedWord(FRAM_ADDR_RUN_COMMAND, value);
+    }
+
+    return value;
+}
+
 /* ============================================================================
  * FRAM_SetDefaults
  * Factory defaults for g_mb_params. Called on first boot (blank FRAM).
@@ -310,7 +334,7 @@ static void FRAM_SetDefaults(void)
     g_mb_inv_user.out_uv_delay      = 100U;
     g_mb_inv_user.out_ov_delay      = 100U;
     g_mb_inv_user.out_ok_voltage    = 2300U;
-    g_mb_inv_user.out_ok_delay      = 100U;
+    g_mb_inv_user.out_ok_delay      = 1000U;
     g_mb_inv_user.out_voltage_ref   = 2300U;
     g_mb_inv_user.bypass_uv         = 1800U;
     g_mb_inv_user.bypass_ov         = 2800U;
@@ -334,10 +358,16 @@ static void FRAM_SetDefaults(void)
         c->inv_i_u_cal  = 1000U; c->inv_i_v_cal  = 1000U; c->inv_i_w_cal  = 1000U;
         c->bypass_v_r_cal = 1000U; c->bypass_v_y_cal = 1000U; c->bypass_v_b_cal = 1000U;
         c->dc_v_pos_cal = 1000U; c->dc_v_neg_cal = 1000U;
-        c->out_v_max    = 3000U; c->out_i_max    = 1500U;
-        c->inv_v_max    = 3000U; c->inv_i_max    = 2000U;
-        c->bypass_v_max = 3000U;
-        c->dc_v_pos_max = 9000U; c->dc_v_neg_max = 9000U;
+        /* Full-scale defaults match this board's validated transducer scale
+         * (system_params.h's OUTPUT/INV/BYPASS_VOLT_FULLSCALE_V,
+         * OUTPUT_CURR_FULLSCALE_A, INV_BRIDGE_CURR_FULLSCALE_A,
+         * DCBUS_POS/NEG_FULLSCALE_V), not ref's generic placeholder values --
+         * a mismatch here silently overrides CPU1's compiled fallback via
+         * Cpu2ToCpu1Data once this calibration path goes live. */
+        c->out_v_max    = 8000U; c->out_i_max    = 3000U;
+        c->inv_v_max    = 8000U; c->inv_i_max    = 3000U;
+        c->bypass_v_max = 8000U;
+        c->dc_v_pos_max = 6300U; c->dc_v_neg_max = 6300U;
     }
 
     /* --- Inv Alarm -------------------------------------------------------- */
@@ -440,9 +470,12 @@ static void FRAM_SetDefaults(void)
         c->rect_bridge_i_b_cal = 1000U;
         c->boost1_bridge_i_cal = 1000U;
         c->boost2_bridge_i_cal = 1000U;
-        c->input_i_max  = 1500U; c->input_v_max  = 3000U; c->input_kw_max = 400U;
+        /* Same reasoning as the inv cal block above -- match this board's
+         * validated compiled fallback (system_params.h), not ref's generic
+         * placeholder values. */
+        c->input_i_max  = 3000U; c->input_v_max  = 8000U; c->input_kw_max = 400U;
         c->batt_v_max   = 7000U;
-        c->dc_v_pos_max = 9000U; c->dc_v_neg_max = 9000U;
+        c->dc_v_pos_max = 6300U; c->dc_v_neg_max = 6300U;
     }
 
     /* --- Rect Alarm ------------------------------------------------------- */
@@ -454,6 +487,9 @@ static void FRAM_SetDefaults(void)
     g_mb_rect_alarm.dc_ov_level           = 4250U;
     g_mb_rect_alarm.dc_ov_delay           = 50U;
     g_mb_rect_alarm.walk_in_time          = 5000U;
+    g_mb_inv_harm.harm_mu = 100U;  /* Common learning rate 0.100 */
+    g_mb_rect_harm.harm_mu = 100U;
+    g_mb_rect_alarm.overload_102_time = 36000U; /* 3600 seconds */
     g_mb_rect_alarm.overload_125_time     = 100U;
     g_mb_rect_alarm.overload_150_time     = 10U;
     g_mb_rect_alarm.ot_trip_level         = 900U;
@@ -468,21 +504,44 @@ static void FRAM_SetDefaults(void)
     /* --- Rect PID defaults ------------------------------------------------ */
     {
         MbRectPid_t *p = &g_mb_rect_pid;
-        /* UPS_Rect_P65x per-unit PI defaults (raw values are x0.001). */
-        p->ip_i_pos_iq.kp = 600; p->ip_i_pos_iq.ki = 10;
+        /* UPS_Rect_P65x per-unit PI defaults (raw values are x0.001).
+         * ki is DOUBLED vs ref's own tuned value -- rectifier_ctrl.c's
+         * Rectifier_Init() runs these loops at half ref's update rate (1x
+         * Fsw vs ref's 2x), so ki must double to preserve ref's tuned
+         * integral bandwidth (see that function's comment for the full
+         * derivation). kp/out_min/out_max are not Ts-dependent and are
+         * ref's values unchanged. These FRAM defaults previously still had
+         * ref's un-doubled ki (an under-tuned, slow-to-converge DC bus/
+         * current loop) because the fix was applied only to
+         * rectifier_ctrl.c's compiled fallback and never mirrored here --
+         * any nonzero Modbus/FRAM value unconditionally overrides that
+         * compiled default via Rectifier_ApplyParams(), so the stale value
+         * was silently winning every boot. */
+        p->ip_i_pos_iq.kp = 600; p->ip_i_pos_iq.ki = 20;
         p->ip_i_pos_iq.kd = 0;   p->ip_i_pos_iq.out_max = 800; p->ip_i_pos_iq.out_min = -800;
-        p->ip_i_pos_id.kp = 600; p->ip_i_pos_id.ki = 10;
+        p->ip_i_pos_id.kp = 600; p->ip_i_pos_id.ki = 20;
         p->ip_i_pos_id.kd = 0;   p->ip_i_pos_id.out_max = 600; p->ip_i_pos_id.out_min = -600;
-        p->ip_i_neg_iq.kp = 300; p->ip_i_neg_iq.ki = 3;
+        p->ip_i_neg_iq.kp = 300; p->ip_i_neg_iq.ki = 6;
         p->ip_i_neg_iq.kd = 0;   p->ip_i_neg_iq.out_max = 400; p->ip_i_neg_iq.out_min = -400;
-        p->ip_i_neg_id.kp = 300; p->ip_i_neg_id.ki = 3;
+        p->ip_i_neg_id.kp = 300; p->ip_i_neg_id.ki = 6;
         p->ip_i_neg_id.kd = 0;   p->ip_i_neg_id.out_max = 400; p->ip_i_neg_id.out_min = -400;
-        p->dc_v.kp   = 1300; p->dc_v.ki   = 4;
+        p->dc_v.kp   = 1300; p->dc_v.ki   = 20;
         p->dc_v.kd   = 0;    p->dc_v.out_max   = 970; p->dc_v.out_min   = -970;
-        p->batt_v.kp = 800; p->batt_v.ki = 10;
+        /* ki doubled same as the loops above (buckboost_ctrl.c's
+         * BuckBoost_Init() runs at the same halved call rate as the
+         * rectifier). batt_i.out_max was 970 (0.97), matching neither ref's
+         * GI_BI_PI_MAX (1.0) nor any derived value -- corrected to 1000. */
+        p->batt_v.kp = 800; p->batt_v.ki = 20;
         p->batt_v.kd = 0;   p->batt_v.out_max = 950; p->batt_v.out_min = 0;
-        p->batt_i.kp = 600; p->batt_i.ki = 50;
-        p->batt_i.kd = 0;   p->batt_i.out_max = 970; p->batt_i.out_min = 0;
+        p->batt_i.kp = 600; p->batt_i.ki = 100;
+        p->batt_i.kd = 0;   p->batt_i.out_max = 1000; p->batt_i.out_min = 0;
+        /* Boost/discharge DC-bus voltage loop -- added this session (register
+         * map grew 35->40 words). Matches BuckBoost_Init()'s compiled
+         * fallback (kp=0.9/ki=0.04/out_min=-0.2/out_max=0.8) so the loop is
+         * never actually zero at boot -- see the gap-fill below for existing
+         * FRAM images that predate this field. */
+        p->boost_v.kp = 900; p->boost_v.ki = 40;
+        p->boost_v.kd = 0;   p->boost_v.out_max = 800; p->boost_v.out_min = -200;
     }
 
     /* --- Rect Expert ------------------------------------------------------ */
@@ -616,6 +675,37 @@ void FRAM_LoadParams(void)
         FRAM_BackupParams();
         g_fram_load_status = 5U;
         return;
+    }
+
+    /* Formerly reserved slots may be zero in existing FRAM images.
+     * Keep valid saved settings; restore defaults for unset/invalid values. */
+    if(g_mb_inv_harm.harm_mu == 0U || g_mb_inv_harm.harm_mu >= 1000U)
+        g_mb_inv_harm.harm_mu = 100U;
+    if(g_mb_rect_harm.harm_mu == 0U || g_mb_rect_harm.harm_mu >= 1000U)
+        g_mb_rect_harm.harm_mu = 100U;
+    if(g_mb_rect_alarm.overload_102_time == 0U)
+        g_mb_rect_alarm.overload_102_time = 36000U;
+
+    /* Buck-boost PID loops: a loop is only treated as "unset" when BOTH kp
+     * and ki read back as exactly zero -- a deliberately-configured single
+     * zero gain (e.g. ki=0 for pure-P tuning) must survive untouched. This
+     * mirrors the harm_mu/overload_102_time gap-fill above and is what lets
+     * BuckBoost_ApplyParams() assign these fields unconditionally instead of
+     * guarding every tick with ">0.0f". */
+    if(g_mb_rect_pid.batt_i.kp == 0 && g_mb_rect_pid.batt_i.ki == 0)
+    {
+        g_mb_rect_pid.batt_i.kp = 600; g_mb_rect_pid.batt_i.ki = 100;
+        g_mb_rect_pid.batt_i.out_max = 1000; g_mb_rect_pid.batt_i.out_min = 0;
+    }
+    if(g_mb_rect_pid.batt_v.kp == 0 && g_mb_rect_pid.batt_v.ki == 0)
+    {
+        g_mb_rect_pid.batt_v.kp = 800; g_mb_rect_pid.batt_v.ki = 20;
+        g_mb_rect_pid.batt_v.out_max = 950; g_mb_rect_pid.batt_v.out_min = 0;
+    }
+    if(g_mb_rect_pid.boost_v.kp == 0 && g_mb_rect_pid.boost_v.ki == 0)
+    {
+        g_mb_rect_pid.boost_v.kp = 900; g_mb_rect_pid.boost_v.ki = 40;
+        g_mb_rect_pid.boost_v.out_max = 800; g_mb_rect_pid.boost_v.out_min = -200;
     }
 
     g_fram_last_stored_crc = 0U;

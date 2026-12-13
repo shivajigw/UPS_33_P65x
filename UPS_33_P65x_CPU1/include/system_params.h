@@ -296,6 +296,11 @@ typedef enum
  * PWM_SetRectifierTiming() for the same bug in the runtime recompute.    */
 #define DEADTIME_INV_CNT        ((DEADTIME_INVERTER_NS  * CPU_FREQ_MHZ) / 1000U)
 #define DEADTIME_RECT_CNT       ((DEADTIME_RECTIFIER_NS * CPU_FREQ_MHZ) / 1000U)
+/* Buck-boost (EPWM15/16) no longer uses hardware dead-band -- A/B are
+ * independently AQCSFRC-forced, not a complementary pair (see
+ * EPWM_ConfigBuckBoost(), pwm_setup.c). This constant is now only reused by
+ * BuckBoost_DriveBuck()/DriveBoost() (buckboost_ctrl.c) as a small software
+ * guard clamping duty away from exactly 0/1, not as real inserted dead time. */
 #define DEADTIME_BB_CNT         ((DEADTIME_BUCKBOOST_NS * CPU_FREQ_MHZ) / 1000U)
 #define DEADTIME_DCBAL_CNT      ((DEADTIME_DCBAL_NS     * CPU_FREQ_MHZ) / 1000U)
 
@@ -316,10 +321,20 @@ typedef enum
 #define GRID_EXPORT_VFF_GAIN    1.0f
 
 /* --- Rectifier active damping (LCL resonance suppression) ------------------- */
-/* ginvc: bridge current feedback gain (A⁻¹). Negative sign inverts injection. */
-/* Value absorbs the fullscale normalisation (200 A bridge → ≈0.3 pu gain).   */
-/* Typical starting point: −0.003. Increase magnitude if oscillation persists. */
-#define RECT_DAMPING_GAIN       (-0.003f)
+/* Stored POSITIVE, matching ref's GINVC (RecAdvSetting.c: GINVC = G_RecC*
+ * 0.01f, always >=0 in practice) -- the negation happens only at the point
+ * of injection (Rectifier_Step(), matching ref's gHall=-GINVC), not here.
+ *
+ * Rectifier_Step() now divides p->ibridge_A by bridge_curr_fullscale_A
+ * before multiplying by ginvc, matching ref's own pu-based formula
+ * (gHall*iRec_A_sensed_pu, iRec_A_sensed_pu already pu) -- this constant
+ * used to be a hand-tuned compensation for that missing division (0.003
+ * raw-amps-scale ~ 0.003*300 = 0.9 pu-scale), which is no longer needed
+ * now that the division is explicit. 0.05 here is a conservative,
+ * NOT-bench-verified starting point in the now-correct pu scale (ref's own
+ * ceiling is just under 1.0) -- re-tune on the bench for this unit's
+ * actual LCL resonance, don't trust this number as final. */
+#define RECT_DAMPING_GAIN       (0.05f)
 
 /* --- Rectifier current walk-in ramp ---------------------------------------- */
 /* Step size per Fsw tick to ramp id_walkin_limit from 0 to OC_INPUT_TRIP_A.  */
@@ -333,8 +348,15 @@ typedef enum
 /* buck→boost (engage discharge): short confirm — battery support wanted fast  */
 /* boost→buck (stop discharge):   longer confirm — avoid dropping support too  */
 /*   early on transient bus recovery.                                          */
-#define BB_BUCK_TO_BOOST_DEBOUNCE_MS   100U    /* 100 ms to enable discharge   */
-#define BB_BOOST_TO_BUCK_DEBOUNCE_MS   200U    /* 200 ms to stop discharge     */
+/* One Fsw sample confirms the bus has sagged -- react as fast as possible,
+ * faster even than ref's own 2ms. Compared directly as a tick count (not
+ * converted via ts_sw) since "1" already means "1 tick" at any Fsw. */
+#define BB_BUCK_TO_BOOST_DEBOUNCE_TICKS  1U
+/* ~5s real time, converted via ts_sw at runtime (BuckBoost_CheckTransition())
+ * -- deliberately conservative, matching ref's anti-chatter margin; also
+ * gives the rectifier's own 1s-settle + 1.5s-ramp walk-in time to finish
+ * before battery charging resumes. */
+#define BB_BOOST_TO_BUCK_DEBOUNCE_S      5.0f
 
 /*============================================================================
  * CONTACTOR / PROTECTION GPIO ASSIGNMENTS
@@ -342,6 +364,10 @@ typedef enum
  *===========================================================================*/
 #define RECT_SS_CON_GPIO        85U      /* Soft-start contactor (active-low)  */
 #define RECT_MAIN_CON_GPIO      86U      /* Main input contactor (active-low)  */
+/* TEMPORARY DEBUG: keep CPU1's CPU2-heartbeat recovery path from reclaiming
+ * GPIO85/GPIO86 while diagnosing CPU2 precharge ownership. Set to 0 for
+ * normal fail-safe operation. */
+#define DISABLE_CPU1_RECT_CONTACTOR_RECLAIM  1U
 #define PROT_EPO_GPIO           91U      /* Emergency power-off input (act-hi) */
 #define PROT_WOUND_OT_GPIO      76U      /* Rectifier winding OT (active-low)  */
 #define INV_WOUND_OT_GPIO       77U      /* Inverter winding OT (active-low)   */
@@ -392,8 +418,19 @@ typedef enum
 #define RECT_PWM_DELAY_MS           2000UL
 
 /* Protection input debounce times (ms)                                        */
-#define RECT_EPO_DEBOUNCE_MS        100UL    /* EPO – immediate-ish, 100 ms   */
-#define RECT_WOUND_OT_DEBOUNCE_MS   10UL     /* Winding OT thermostat — fast clean digital output */
+/* Ref (UPS_Rect_P65x) has no debounce on EPO at all -- treated as an
+ * instant safety stop. Deliberately deviating per explicit request: 1 s,
+ * same noise-immunity margin as the winding-OT debounce above. */
+#define RECT_EPO_DEBOUNCE_MS        1000UL
+/* Matches ref (UPS_Rect_P65x check_overtemperature(), sm_rec.c) exactly:
+ * that function runs at 100ms/call (explicit "//100ms" comment there) and
+ * debounces winding OT at >=10 counts -- a real 1000ms (1s) debounce, same
+ * as the adjacent BB heatsink-temp check's "1 sec delay" comment. Our
+ * equivalent counter here increments once per 1ms (Prot_CheckSlowInputs()),
+ * so matching ref's real debounce time means 1000, not 10 -- the previous
+ * value gave only a 10ms debounce, 100x faster than ref and easily
+ * triggered by a brief GPIO/electrical noise glitch. */
+#define RECT_WOUND_OT_DEBOUNCE_MS   1000UL
 
 /*============================================================================
  * HARMONIC COMPENSATION ORDERS (inverter output)

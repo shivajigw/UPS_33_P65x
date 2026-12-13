@@ -138,10 +138,35 @@ typedef enum
     DAC_DIAG_VBYPASS_R_V        = 21U, /* +/-500 V */
     DAC_DIAG_SYNC_ERROR_RAD     = 22U, /* +/-pi rad */
     DAC_DIAG_INV_BRIDGE_I_U_A   = 23U, /* +/-200 A */
-    DAC_DIAG_RECT_BRIDGE_I_R_A  = 24U  /* +/-200 A */
+    DAC_DIAG_RECT_BRIDGE_I_R_A  = 24U, /* +/-200 A */
+    DAC_DIAG_RECT_IQ_A          = 25U, /* +/-200 A -- q-axis current feedback,
+                                         * to check polarity on a scope same
+                                         * way as DAC_DIAG_RECT_ID_A (d-axis) */
+    /* Raw PI_Step() outputs (PICtrl_t.output), +/-1.0 modulation-index pu --
+     * distinct from the reference/feedback/error channels above, which
+     * show what feeds INTO a PI, not what comes OUT of it; and distinct
+     * from DAC_DIAG_RECT_MOD_R/DAC_DIAG_INV_MOD_U, which show the FINAL
+     * modulation after feedforward/damping/midpoint/harmonic terms are
+     * also combined in. Added to isolate a PI's own contribution from
+     * everything added to it downstream. */
+    DAC_DIAG_RECT_ID_PI_OUT         = 26U, /* +/-1.0 -- rectifier id_pi.output  */
+    DAC_DIAG_RECT_IQ_PI_OUT         = 27U, /* +/-1.0 -- rectifier iq_pi.output  */
+    DAC_DIAG_RECT_VDC_PI_OUT        = 28U, /* +/-1.0 -- rectifier vdc_pi.output */
+    /* Inverter: gi_id_pi/gi_iq_pi (grid-export current loop) and
+     * gv_pos_id_pi/gv_pos_iq_pi/gv_neg_id_pi/gv_neg_iq_pi (standalone
+     * voltage loop, pos/neg sequence) are the only inverter PI controllers
+     * actually invoked in Inverter_Step() -- vu_pi/vv_pi/vw_pi/iu_pi/
+     * iv_pi/iw_pi are dead code (never called), so no channel was added
+     * for those. */
+    DAC_DIAG_INV_GI_ID_PI_OUT       = 29U, /* +/-1.0 -- inverter gi_id_pi.output */
+    DAC_DIAG_INV_GI_IQ_PI_OUT       = 30U, /* +/-1.0 -- inverter gi_iq_pi.output */
+    DAC_DIAG_INV_GV_POS_ID_PI_OUT   = 31U, /* +/-1.0 -- inverter gv_pos_id_pi.output */
+    DAC_DIAG_INV_GV_POS_IQ_PI_OUT   = 32U, /* +/-1.0 -- inverter gv_pos_iq_pi.output */
+    DAC_DIAG_INV_GV_NEG_ID_PI_OUT   = 33U, /* +/-1.0 -- inverter gv_neg_id_pi.output */
+    DAC_DIAG_INV_GV_NEG_IQ_PI_OUT   = 34U  /* +/-1.0 -- inverter gv_neg_iq_pi.output */
 } DacDiagSelect_t;
 
-#define DAC_DIAG_SELECT_MAX DAC_DIAG_RECT_BRIDGE_I_R_A
+#define DAC_DIAG_SELECT_MAX DAC_DIAG_INV_GV_NEG_IQ_PI_OUT
 
 /* Diagnostic DAC selectors (holding registers 1034/1035).
  * Bipolar outputs are centred at midscale; unipolar outputs use 0..fullscale. */
@@ -322,7 +347,7 @@ typedef struct
     uint16_t out_uv_delay;           /* Output UV trip delay (ms, def 100)     */
     uint16_t out_ov_delay;           /* Output OV trip delay (ms, def 100)     */
     uint16_t out_ok_voltage;         /* Output OK level (V × 10, def 2300)    */
-    uint16_t out_ok_delay;           /* Output OK confirm delay (ms, def 100) */
+    uint16_t out_ok_delay;           /* Output OK confirm delay (ms, def 1000)*/
     uint16_t out_voltage_ref;        /* Output voltage reference (V × 10)     */
     uint16_t bypass_uv;              /* Bypass UV level (V × 10, def 1800)    */
     uint16_t bypass_ov;              /* Bypass OV level (V × 10, def 2800)    */
@@ -548,8 +573,8 @@ typedef struct
     uint16_t async_transfer_delay;   /* Async (fast) transfer delay (ms)       */
     uint16_t res5;
     uint16_t res6;
-    uint16_t dac_a_select;           /* DACA diagnostic selector (0..24)      */
-    uint16_t dac_c_select;           /* DACC diagnostic selector (0..24)      */
+    uint16_t dac_a_select;           /* DACA diagnostic selector (0..34)      */
+    uint16_t dac_c_select;           /* DACC diagnostic selector (0..34)      */
 } MbInvExpert_t;
 
 /*============================================================================
@@ -783,7 +808,11 @@ typedef struct
     int16_t  active_pwr_ref;         /* Active power ref (kW × 10, signed)    */
     uint16_t peak_curr_limit;        /* Rectifier peak current limit (A × 10) */
     uint16_t boost_peak_curr_limit;  /* Boost peak current limit (A × 10)     */
-    uint16_t dc_voltage_ref;         /* DC bus voltage reference (V × 10)     */
+    /* Signed (V × 10): ref's RecAdvSetting.c reads this straight from a
+     * plain `int DCVoltRef` with no lower-bound/sign check at all (only an
+     * upper clamp on the derived pu value), so a negative DC bus reference
+     * is a deliberately allowed value there, not an oversight. */
+    int16_t  dc_voltage_ref;         /* DC bus voltage reference (V × 10, signed) */
     uint16_t boost_voltage_ref;      /* Boost output voltage reference (V×10) */
     uint16_t buck_to_boost_v;        /* DC voltage: BUCK → BOOST switch (V×10)*/
     uint16_t boost_to_buck_v;        /* DC voltage: BOOST → BUCK switch (V×10)*/

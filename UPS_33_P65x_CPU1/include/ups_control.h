@@ -16,6 +16,8 @@
 #include "system_params.h"
 #include "ipc_shared.h"     /* Cpu2ToCpu1_t — needed for ApplyParams/UpdateAdvParams */
 #include "spll_3ph_srf.h"   /* SPLL_3PH_SRF — TI library, matches UPS_Rect_P65x's PLL */
+#include "power_meas_sine_analyzer.h" /* POWER_MEAS_SINE_ANALYZER — one-cycle RMS,
+                                       * same library CPU2's metering.c uses */
 
 /*============================================================================
  * CPU2's SequencerState_t, mirrored for CPU1's own use decoding the relayed
@@ -131,9 +133,31 @@ typedef struct
     SPLL_3PH_SRF spll_lib;      /* TI library state (loop filter, VCO)        */
     float   spll_angle;         /* Estimated grid angle (rad, 0..2π) = spll_lib.theta[1] */
     float   spll_freq_hz;       /* Estimated grid frequency (Hz) = spll_lib.fo */
+    /* EMA of spll_freq_hz, used ONLY for the grid_locked window check and
+     * Rectifier_DetectGridNominal()'s 50/60 Hz classification -- ref never
+     * gates any decision on its own PLL's raw frequency output at all (its
+     * Sync_ok checks filtered_pll_q only, no frequency window; its
+     * displayed/trip-checked frequency, gridFreq_sensed_Hz, comes from an
+     * entirely separate slow zero-crossing sine-analyzer, not the SPLL).
+     * spll_freq_hz itself (raw, unfiltered) is noisy tick-to-tick even when
+     * the lock is genuinely good (confirmed on the bench: filtered_pll_q
+     * stayed under the 0.003 lock threshold while raw spll_freq_hz swung
+     * ~15 Hz between reads) -- this window check is a port-specific
+     * addition (ref doesn't need one), but it still needs a stable input,
+     * matching ref's general pattern of filtering before any threshold
+     * check (filtered_pll_q, acFreqAvg). */
+    float   spll_freq_hz_filt;
     float   spll_omega;         /* Angular frequency (rad/s) = spll_freq_hz × 2π */
     float   spll_sin;           /* sin(angle) for dq transform                */
     float   spll_cos;           /* cos(angle) for dq transform                */
+    /* Modulation-angle sync correction: sin/cos of (spll_angle ± SYNC_ANGLE),
+     * matching UPS_Rect_P65x's sine_new/cosine_new (isr.h's New_Angle). Used
+     * ONLY for the final inverse-Park that generates mod_r/y/b -- every
+     * other DQ transform (feedback, harmonics) stays on the raw spll_sin/
+     * spll_cos above, exactly like ref keeps sine/cosine separate from
+     * sine_new/cosine_new. */
+    float   mod_sin;
+    float   mod_cos;
     /* Lock confirmation (ref's SW1.Sync_ok) -- ADDITIONAL to input_ok/
      * grid_locked (the existing frequency-window check), not a replacement. */
     float    filtered_pll_q;    /* EMA of vin_dq_V.q (ref's filtered_pll_q)   */
@@ -149,13 +173,33 @@ typedef struct
     VecDQ_t   vin_dq_V;         /* Park-transformed input voltage             */
     VecDQ_t   iin_dq_A;         /* Park-transformed input current             */
     VecDQ_t   vin_dq_neg_V;     /* Negative-sequence input voltage            */
-    VecDQ_t   iin_dq_neg_A;     /* Negative-sequence input current            */
     VecDQ_t   iin_dq_ref_A;     /* Current reference from voltage loop        */
+    /* Park-transformed bridge current -- the actual current-loop feedback.
+     * Ref's isr.h: filtered_iInput_pos_d/q (what gi_id_out/gi_iq_out run
+     * against) is assigned FROM iRec_dq0_pos/neg (bridge current), not
+     * iInput_dq0_pos/neg, despite the "iInput" name -- ref's own
+     * "//iRec_dq0_pos" comment confirms this is deliberate. Named
+     * ibridge_* here (not iin_*) so this port doesn't repeat that
+     * confusing naming. */
+    VecDQ_t   ibridge_dq_A;
+    VecDQ_t   ibridge_dq_neg_A;
 
     /* --- DC Bus voltage outer loop --------------------------------------- */
     float   vdc_ref_V;          /* DC bus reference (Modbus-settable, 700–900V)*/
     float   vdc_meas_V;         /* Measured DC bus total voltage (V)          */
     PICtrl_t vdc_pi;            /* DC bus voltage PI controller               */
+    /* Ref's DC_Vref/Rectifier_ON (sm_rec.c/isr.h): a SEPARATE, slower stage
+     * beyond "PWM is released" (p->enabled/REC_PWM_ON). While !enabled,
+     * DC_Vref snaps to the live sensed bus voltage every tick (no stale
+     * reference). Once enabled, DC_Vref ramps from there toward vdc_ref_V
+     * over ~3 s (ref's own comment, "~3 sec") -- vdc_err/the PI run against
+     * THIS ramping value, not the raw target directly. rect_fully_on only
+     * becomes 1 once the ramp completes, matching ref's Rectifier_ON=1.
+     * Ref gates the midpoint-balance injection, the harmonic ADALINE reset,
+     * and the dV/dt feedforward specifically on Rectifier_ON, not on
+     * REC_PWM_ON -- i.e. on THIS flag, not on p->enabled. */
+    float    vdc_ref_walkin_V;
+    uint16_t rect_fully_on;
 
     /* --- Variable DC bus mode ------------------------------------------- */
     uint16_t vdc_variable_mode; /* 0=fixed, 1=variable as per input voltage   */
@@ -194,15 +238,41 @@ typedef struct
     float   id_neg_ref_A;       /* negative-sequence d-axis current ref       */
     float   iq_neg_ref_A;       /* negative-sequence q-axis current ref       */
     float   id_walkin_limit_A;  /* Walk-in ramp limit (A), increases to max   */
-    float   iin_filt_d;         /* EMAVG-filtered d-axis current (A)          */
-    float   iin_filt_q;         /* EMAVG-filtered q-axis current (A)          */
-    float   iin_neg_filt_d;     /* EMAVG-filtered negative d current (A)      */
-    float   iin_neg_filt_q;     /* EMAVG-filtered negative q current (A)      */
+    /* EMAVG-filtered bridge current (A) -- current-loop feedback, see
+     * ibridge_dq_A/ibridge_dq_neg_A above. Positive-sequence uses ref's 0.9
+     * coefficient (same as this port's old iin_filt_d/q); negative-sequence
+     * uses ref's 0.995 (15 ms filter) -- this port had been using 0.99 for
+     * both, matching only the positive-sequence case. */
+    float   ibridge_filt_d;
+    float   ibridge_filt_q;
+    float   ibridge_neg_filt_d;
+    float   ibridge_neg_filt_q;
 
     /* --- Active damping (LCL filter) ------------------------------------- */
-    /* Bridge current feedback added to per-phase modulation to damp LCL     */
-    /* resonance. ginvc < 0: typical −0.003 (A⁻¹); tune to ≈ R_damp/Vdc.  */
-    float   ginvc;              /* Active damping gain (A⁻¹, negative)        */
+    /* Bridge current feedback (normalized to pu by bridge_curr_fullscale_A
+     * in Rectifier_Step(), matching ref's already-pu iRec_A_sensed_pu)
+     * subtracted from per-phase modulation to damp LCL resonance. Stored
+     * POSITIVE (ref's GINVC, RecAdvSetting.c: "GINVC = Repu.Rexps.G_RecC*
+     * 0.01f"), Modbus-settable via rect_g_recc ("G_RecC"); negated only at
+     * the point of injection in Rectifier_Step() (matching ref's
+     * gHall=-GINVC there) -- not here, keeping the one deliberate sign
+     * deviation from ref (ibridge_A's CT-polarity compensation) isolated
+     * to the ADC read, nowhere else. Falls back to the compiled
+     * RECT_DAMPING_GAIN default (Rectifier_Init()) until a nonzero Modbus
+     * value is applied. */
+    float   ginvc;              /* Active damping gain (pu, positive)         */
+
+    /* --- NPC midpoint (DC bus pos/neg) balance ---------------------------
+     * Matches ref's dedicated gv_mid_control PI (isr.h's duty_0_pu), a
+     * common-mode voltage injected identically into all 3 phase modulation
+     * indices -- NOT the Q-axis current bias this port previously used
+     * (zero_seq_gain above, still present/unchanged -- a different,
+     * non-ref mechanism; left alone pending separate review). dc_mid_err_pu
+     * is ref's Delta_V_Mid_sensed_pu_AVG: a 20 ms EMAVG (0.996 old/0.004
+     * new) of (vdc_pos-vdc_neg)/dc_v_fullscale_V. */
+    PICtrl_t mid_pi;             /* NPC midpoint-balance PI (ref's gv_mid_control) */
+    float    dc_mid_err_pu_filt; /* 20 ms EMAVG of (vdc_pos-vdc_neg)/fullscale  */
+    float    duty_0_pu;          /* mid_pi output -- common-mode injection      */
 
     /* --- Modulation (output to PWM module) -------------------------------- */
     VecDQ_t  mod_dq;            /* Modulation in dq frame                     */
@@ -212,8 +282,21 @@ typedef struct
     float    mod_r;             /* Modulation index R phase                   */
     float    mod_y;             /* Modulation index Y phase                   */
     float    mod_b;             /* Modulation index B phase                   */
+    /* Ref's vc_A_Prev/vc_B_Prev/vc_C_Prev -- one-tick memory for the gPL
+     * lead/extrapolation filter below (ref's duty_A_pu = vc_A*gPL -
+     * vc_A_Prev*(gPL-1), compensating the one-sample computation/PWM-update
+     * delay). Stores the PRE-extrapolation per-phase value (after damping
+     * and midpoint injection, before the gPL step), matching ref exactly. */
+    float    vc_r_prev;
+    float    vc_y_prev;
+    float    vc_b_prev;
 
     /* --- Feed-forward and decoupling ------------------------------------- */
+    /* Ref's filtered_vInput_pos_d/q (isr.h: 4 ms EMAVG, 0.98 old/0.02 new,
+     * of vInput_dq0_pos.d/q) -- feeds ff_vd_V/ff_vq_V below. Previously used
+     * the raw, unfiltered vin_dq_V.d/q directly. */
+    float   filtered_vin_pos_d_V;
+    float   filtered_vin_pos_q_V;
     float   ff_vd_V;            /* d-axis voltage feed-forward                */
     float   ff_vq_V;            /* q-axis voltage feed-forward                */
     float   vff_gain;           /* Feed-forward gain (ramped toward vff_target) */
@@ -225,8 +308,11 @@ typedef struct
     float   rect_q_ref_pu;      /* B3: Reactive power ref, ramped (pu)        */
     float   rect_q_ref_target_pu; /* B3: Target reactive power ref (pu)       */
     float   dc_ff_gain;         /* B9: Inverter current feedforward gain      */
-    float   harm_gain;          /* Harmonic correction gain                   */
-    float   ctrl_gain;          /* Current-loop controller gain trim          */
+    /* Stored NEGATIVE, matching ref's GHC = -(G_HC*0.01f) (RecAdvSetting.c)
+     * -- see Rectifier_Init()/Rectifier_ApplyParams() for why this (and
+     * ginvc above) store ref's own sign conventions directly rather than
+     * negating at the point of use. */
+    float   harm_gain;          /* Harmonic correction gain (negative)        */
     float   zero_seq_gain;      /* DC midpoint balance bias gain              */
     float   curr_ref_limit_A;   /* Current reference clamp (A)                */
     float   rated_current_A;    /* Rated input current (A)                    */
@@ -236,6 +322,19 @@ typedef struct
     uint16_t rev_pwr_trip_ms;   /* Reverse power confirmation delay (ms)      */
     uint16_t walkin_time_ms;    /* Current walk-in time (ms)                  */
     uint16_t oc_delay_ms;       /* Rectifier OC confirm delay (ms)            */
+    /* Bridge current transducer full-scale (A) -- Modbus-settable since
+     * transducer ratings vary by system/board revision; used for both the
+     * CMPSS OC threshold calc and the ADC-to-amps conversion for this
+     * bridge current, so both stay consistent with each other. */
+    float   bridge_curr_fullscale_A;
+    /* Input and DC-bus voltage transducer full-scale (V) -- same reasoning
+     * as bridge_curr_fullscale_A above. dc_v_fullscale_V is the single
+     * shared DC bus (pos/neg) full-scale, read by rectifier, buck-boost,
+     * and DC-balancer alike -- matches ref's own DcVPosMax (ref's two
+     * separate boards each have their own copy; this one board has one
+     * physical DC bus, so one field here covers it for everyone). */
+    float   input_v_fullscale_V;
+    float   dc_v_fullscale_V;
 
     /* --- ADALINE harmonic current compensation (abc frame) --------------- */
     /* Reduces input current THD by estimating and injecting harmonic refs.  */
@@ -243,6 +342,13 @@ typedef struct
     AdalineHarm_t harm_y[HARM_NUM_ORDERS]; /* Y-phase ADALINE harmonic ctrl  */
     AdalineHarm_t harm_b[HARM_NUM_ORDERS]; /* B-phase ADALINE harmonic ctrl  */
     uint16_t harm_enable;       /* Bitfield: bit N enables order              */
+    /* Computed by Rectifier_AdaptiveStep() (now called BEFORE Rectifier_
+     * Step() in main_cpu1.c), added into the modulation by Rectifier_Step()
+     * before the gPL filter/PWM write -- see Rectifier_AdaptiveStep()'s own
+     * comment for why this is no longer applied directly to mod_r/y/b. */
+    float    harm_corr_r;
+    float    harm_corr_y;
+    float    harm_corr_b;
     /* test_mode: 0=normal, 1=forced bench start (ref UPS_Rect_P65x
      * TEST_MODE) -- forces input_ok=1 regardless of measured input
      * voltage/UV/OV/fast-mains-fail (Rectifier_Step()), and suppresses the
@@ -344,7 +450,18 @@ typedef struct
 
     /* --- References ------------------------------------------------------- */
     Vec3ph_t  vout_ref_V;       /* Output voltage reference (V peak, sinusoidal)*/
+    /* vout_ref_amp_V ramps toward vout_ref_amp_target_V (bidirectional, up
+     * or down) at VOUT_REF_RAMP_RATE_V_PER_MS in Inverter_RampStep() --
+     * Inverter_ApplyParams() only moves the target, never the live value
+     * directly, so a Modbus-commanded reference change (e.g. parallel
+     * modules tracking a common reference adjusted via HMI) always ramps
+     * smoothly in and out instead of stepping instantly. Independent of
+     * vout_ss_pu above, which handles the separate zero-to-full walk-in on
+     * enable -- this ramp keeps running continuously regardless of enable
+     * state, so the target is already correct the moment vout_ss_pu's own
+     * walk-in reaches 1.0. */
     float     vout_ref_amp_V;   /* Amplitude of output voltage reference (V)  */
+    float     vout_ref_amp_target_V; /* Target set by Inverter_ApplyParams()  */
     float     vout_freq_hz;     /* Output frequency reference (Hz)            */
     float     vout_angle;       /* Output voltage angle (rad)                 */
     float     vout_sin;         /* sin(vout_angle) for synthesis              */
@@ -398,6 +515,9 @@ typedef struct
     float      bypass_vtrack_V; /* Amplitude trim during bypass tracking      */
     float      retransfer_v_diff_V; /* RMS/peak match window for transfer     */
     float      sync_phase_rad;  /* Desired phase offset to bypass             */
+    /* sync_lock_rad: an extra safety margin on top of ref's PLL-lock-only
+     * criterion (ref/UPS_Inv_P65x has no equivalent settable band) -- kept
+     * and wired in deliberately per operator request, not a ref port. */
     float      sync_lock_rad;   /* Phase lock band for bypass sync            */
     uint16_t   retransfer_ovlp_ms; /* Retransfer overlap delay               */
     uint16_t   transfer_delay_ms;  /* Minimum sync hold before transfer      */
@@ -412,7 +532,6 @@ typedef struct
     float     bypass_freq_hz;   /* Bypass frequency (Hz)                      */
     float     sync_error_rad;   /* Phase error: vout_angle − bypass_angle     */
     SogiPll_t bypass_pll;       /* Continuous bypass SOGI PLL + island mode   */
-    PICtrl_t  sync_pi;          /* Sync phase-lock PI (adjusts vout_freq)     */
     uint16_t  bypass_sync_req;  /* 1 = sync to bypass requested               */
     uint16_t  bypass_synced;    /* 1 = phase locked to bypass                 */
 
@@ -424,15 +543,21 @@ typedef struct
                                       * GPIO103/ECAP4 (monitor-only, see
                                       * parallel_sync.c)                      */
 
-    /* --- Decaying-peak voltage tracking (updated each Inverter_Step call) -- */
-    /* Exponential decay: peak = max(|vsample|, α×peak), α = 0.998            */
-    /* These are safe to read in the 1ms tick for UV/OV comparisons.          */
-    float     vout_peak_u_V;    /* Output peak tracking – U phase (V)         */
-    float     vout_peak_v_V;    /* Output peak tracking – V phase (V)         */
-    float     vout_peak_w_V;    /* Output peak tracking – W phase (V)         */
-    float     vbyp_peak_r_V;    /* Bypass peak tracking – R phase (V)         */
-    float     vbyp_peak_y_V;    /* Bypass peak tracking – Y phase (V)         */
-    float     vbyp_peak_b_V;    /* Bypass peak tracking – B phase (V)         */
+    /* --- One-cycle RMS voltage measurement (updated each Inverter_Step
+     * call, one phase per tick, round-robin -- see Inverter_Step()) via
+     * POWER_MEAS_SINE_ANALYZER, same library CPU2's metering.c uses for
+     * display. Matches ref exactly -- UPS_Inv_P65x's Output_Volt/
+     * Bypass_Volt UV/OV and the transfer sync-matching diff are all
+     * genuine one-cycle RMS (vInvRms, vOutputRms, vBypassRms), never
+     * a decaying peak hold. Read .vRms at each consumer (Prot_CheckOutputVoltage,
+     * Prot_CheckBypassVoltage, Inverter_BypassTrackStep,
+     * Inverter_BypassSyncStep). Prot_CheckOutputVoltage() deliberately
+     * uses sa_vinv (bridge-side), not sa_vout (load-side), in both modes
+     * -- explicit instruction, overriding ref's TEST_MODE==3 switch to
+     * the load-side sensor. */
+    POWER_MEAS_SINE_ANALYZER sa_vout[3];  /* Output (load-side) RMS, U/V/W   */
+    POWER_MEAS_SINE_ANALYZER sa_vbyp[3];  /* Bypass RMS, R/Y/B               */
+    POWER_MEAS_SINE_ANALYZER sa_vinv[3];  /* Inverter bridge RMS, U/V/W      */
 
     /* --- Modulation output (to PWM module) -------------------------------- */
     float     mod_u;            /* Modulation index U (−1..+1)                */
@@ -449,16 +574,43 @@ typedef struct
     int16_t   phase_rev_count;       /* Signed confirm/clear counter            */
 
     /* --- A5: Per-phase IIR-filtered voltage sync differences (V) ------------ */
-    /* α = 0.98 (≈25 ms TC at 16 kHz). Computed in Inverter_BypassSyncStep;
-     * used by BypassTransferStep instead of raw decaying-peak deltas.          */
-    float     sync_filt_diff_u_V;    /* |vout_peak_u − vbyp_peak_r| × 0.707    */
-    float     sync_filt_diff_v_V;    /* |vout_peak_v − vbyp_peak_y| × 0.707    */
-    float     sync_filt_diff_w_V;    /* |vout_peak_w − vbyp_peak_b| × 0.707    */
+    /* α = 0.98 (≈25 ms TC at 16 kHz), raw instantaneous per-phase sample
+     * diffs (NOT RMS, NOT peak) -- matches ref's check_volt_difference()
+     * (UPS_Inv_P65x sm_inv.c:459-474) exactly. Computed in
+     * Inverter_BypassSyncStep(); used by bypass_sequencer.c (CPU2) to gate
+     * transfer (sync_filt_diff_*) vs retransfer (sync_retxfer_diff_*)
+     * separately -- two different signal pairs, see that function. */
+    float     sync_filt_diff_u_V;    /* |vout_V.a − vbypass_r_V| (transfer)     */
+    float     sync_filt_diff_v_V;    /* |vout_V.b − vbypass_y_V|                */
+    float     sync_filt_diff_w_V;    /* |vout_V.c − vbypass_b_V|                */
+    /* Retransfer check: |Voutput + Vinv| (PLUS -- vout_V is ADC-inverted,
+     * vinv_V is not; see Inverter_BypassSyncStep() for the confirmed
+     * mapping to this port's own adc_setup.c convention). */
+    float     sync_retxfer_diff_u_V; /* |vout_V.a + vinv_V.a| (retransfer)      */
+    float     sync_retxfer_diff_v_V; /* |vout_V.b + vinv_V.b|                   */
+    float     sync_retxfer_diff_w_V; /* |vout_V.c + vinv_V.c|                   */
 
     /* --- A8: VFF gain soft ramp-in ----------------------------------------- */
     /* Inverter_ApplyParams sets vff_target; Inverter_Step ramps vff_gain toward
      * it at 0.0001 pu/sample. Inverter_Enable() resets vff_gain to 0.         */
     float     vff_target;            /* Target VFF gain (set by params)         */
+
+    /* --- A10: Closed-loop voltage reference soft-start ---------------------
+     * vff_gain alone (above) ramps only the feed-forward TERM -- the voltage
+     * PI's own reference (ref_pu, in Inverter_Step()'s closed-loop branch)
+     * was previously the FULL target the instant the inverter is enabled.
+     * With near-zero real output voltage and a full-amplitude target error,
+     * the PI integrator winds up and its output saturates, driving actual
+     * output voltage to rise fast regardless of vff_gain's own slow ramp --
+     * vff_gain alone doesn't actually produce a controlled slow rise. Ramps
+     * 0->1.0 at VOUT_SS_RAMP_RATE_PER_MS in Inverter_RampStep() (~5 s,
+     * matching ref's actual OP_V_SS_pu walk-in rate -- see that constant's
+     * own comment for how the real rate was derived), and multiplies the
+     * reference amplitude the PI tracks (ref_amp/ref_pu/op_ref_pu) so the PI
+     * is always chasing a target close to the real output -- never
+     * saturating -- exactly matching ref's own mechanism (a ramped
+     * reference, not a ramped feed-forward). Reset to 0 on Inverter_Enable(). */
+    float     vout_ss_pu;
 
     /* --- A9: Reactive power reference ramp ---------------------------------- */
     /* q_ref_target_pu set by params; q_ref_pu ramps at 0.00001 pu/sample.
@@ -477,6 +629,28 @@ typedef struct
      * test_mode value. See Inverter_ApplyParams()/Inverter_Step(). */
     uint16_t  test_mode;
     uint16_t  open_loop;
+    /* Bridge current transducer full-scale (A) -- Modbus-settable since
+     * transducer ratings vary by system/board revision; used for both the
+     * CMPSS OC threshold calc and the ADC-to-amps conversion for this
+     * bridge current, so both stay consistent with each other. */
+    float     bridge_curr_fullscale_A;
+    /* Output/inverter/bypass voltage transducer full-scale (V) -- same
+     * reasoning as bridge_curr_fullscale_A above. */
+    float     output_v_fullscale_V;
+    float     inv_v_fullscale_V;
+    float     bypass_v_fullscale_V;
+
+    /* --- Fast grid-fail anti-islanding trip (test_mode==3 only) ----------
+     * Matches ref's check_fast_grid_fail() (UPS_Inv_P65x sm_inv.c:371-398),
+     * called every ISR tick only in grid-export mode. Fast rectified-
+     * average + IIR filter on the load-side (grid/PCC) samples -- NOT RMS,
+     * NOT a decaying peak hold; a separate, much quicker detector layered
+     * on top of the normal (slower) output UV/OV check, for anti-
+     * islanding. See Inverter_Step(). */
+    float     filt_rect_v_pu;      /* Fast IIR-filtered rectified avg (pu), init 0.5 */
+    uint32_t  fast_grid_fail_count;/* Debounce counter (ticks)                */
+    uint16_t  fast_grid_fail;      /* 1 = confirmed fast grid-loss (replaces
+                                     * ref's SW1.Fast_Output_Fail)            */
 } InverterCtrl_t;
 
 /*============================================================================
@@ -485,32 +659,42 @@ typedef struct
  * Modes: CHARGE (CC/CV), DISCHARGE (current control to support DC bus).
  * Battery test: programmable depth of discharge.
  *===========================================================================*/
+/* No separate CC/CV split: ref (UPS_Rect_P65x) has no such distinction
+ * either -- check_batt_charge_mode()/run_control_loops() run ONE
+ * continuous cascade (current loop output scales the voltage loop's
+ * reference, voltage loop output is always the duty) for the entire
+ * charge cycle, with Float/Boost (BbChargePhase_t below) as the only
+ * charge sub-state. See BuckBoost_Step()'s BB_MODE_CHARGE case. */
 typedef enum
 {
     BB_MODE_IDLE         = 0,
-    BB_MODE_CHARGE_CC    = 1,   /* Constant current charging                  */
-    BB_MODE_CHARGE_CV    = 2,   /* Constant voltage charging (Boost or Float) */
-    BB_MODE_DISCHARGE    = 3,   /* Discharging to support DC bus              */
-    BB_MODE_TEST         = 4,   /* Battery test (controlled discharge)        */
-    BB_MODE_FAULT        = 5
+    BB_MODE_CHARGE       = 1,   /* Charging (buck) -- current-limited voltage
+                                 * regulation, Float or Boost target         */
+    BB_MODE_DISCHARGE    = 2,   /* Discharging to support DC bus              */
+    BATT_DISCHARGE_TEST_MODE = 3, /* Battery test (controlled discharge)      */
+    BB_MODE_FAULT        = 4
 } BbMode_t;
 
-/* C1: Charge sub-phase within BB_MODE_CHARGE_CC and BB_MODE_CHARGE_CV */
+/* C1: Charge sub-phase within BB_MODE_CHARGE -- the only charge sub-state,
+ * matching ref's batt_charge_mode (BATT_CHARGE_FLOAT/BATT_CHARGE_BOOST).
+ * FLOAT=0 so a zero-initialised BuckBoostCtrl_t starts there, same as
+ * ref's default. */
 typedef enum
 {
-    BB_CHARGE_PHASE_CC    = 0,  /* Bulk constant current                       */
-    BB_CHARGE_PHASE_BOOST = 1,  /* Absorption/Boost CV — high voltage          */
-    BB_CHARGE_PHASE_FLOAT = 2   /* Maintenance Float CV — lower voltage        */
+    BB_CHARGE_PHASE_FLOAT = 0,  /* Maintenance Float -- lower voltage          */
+    BB_CHARGE_PHASE_BOOST = 1   /* Absorption/Boost -- high voltage            */
 } BbChargePhase_t;
 
-/* Hardware drive state for the buck/boost half-bridge (EPWM15/16).
- * EPWMA is the permanent compare-driven master; EPWMB is always its
- * hardware dead-band complement -- never reconfigured between modes.
- * Switching BUCK<->BOOST passes through DEAD (both outputs forced low)
- * for one tick so the discontinuous duty-cycle jump never has both
- * roles active at once. See EPWM_ConfigBuckBoost() (pwm_setup.c) and
- * BuckBoost_Step() (buckboost_ctrl.c). Ported from
- * UPS_Rect_P65x_BB_Refractor's BB_HW_State/HAL_BB_PWMDuty(). */
+/* Hardware drive state for the buck/boost legs (EPWM15/16). EPWMA (buck)
+ * and EPWMB (boost) are two independently compare-driven switches, NOT a
+ * hardware dead-band complementary pair -- whichever direction isn't
+ * active is fully AQCSFRC-forced off, matching ref's (UPS_Rect_P65x)
+ * actual HAL_BuckPWMDuty()/HAL_BoostPWMDuty() scheme. Switching
+ * BUCK<->BOOST passes through DEAD (both outputs forced low via trip-
+ * zone OST) for one tick so the discontinuous duty-cycle jump never has
+ * both roles active at once. See EPWM_ConfigBuckBoost() (pwm_setup.c) and
+ * BuckBoost_Step()/BuckBoost_DriveBuck()/BuckBoost_DriveBoost()
+ * (buckboost_ctrl.c). */
 typedef enum
 {
     BB_HW_STATE_DEAD  = 0,
@@ -524,13 +708,31 @@ typedef struct
     float   ibatt_A;            /* Battery current (A, + = charging)          */
     float   vbatt_V;            /* Battery voltage (V)                        */
     float   ibridge_bb_A;       /* Buck-Boost bridge current (A) CMPSS-5      */
+    /* Ripple-filtered magnitude of ibridge_bb_A, used as the discharge/
+     * booster cascade's inner current-loop feedback instead of ibatt_A --
+     * see discharge_ibatt_pi's error calc in BuckBoost_Step(). The charger
+     * cascade keeps using ibatt_A (battery terminal current) unchanged. */
+    float   ibridge_bb_filt_A;
     float   vdc_total_V;        /* DC bus total voltage (from ADC shadow)     */
 
     /* --- Mode and references --------------------------------------------- */
     BbMode_t mode;
     BbHwState_t hw_state;        /* DEAD/BUCK/BOOST -- see BbHwState_t above  */
     BbChargePhase_t charge_phase; /* C1: charge sub-phase (CC/Boost/Float)    */
-    float   ibatt_ref_A;        /* Battery current reference (A)              */
+    float   ibatt_ref_A;        /* CHARGE target (A) -- externally set via
+                                 * Modbus/main_cpu1.c, feeds the walk-in
+                                 * ramp. Not written by DISCHARGE/TEST
+                                 * anymore (see discharge_ibatt_ref_A) now
+                                 * that both cascades run unconditionally
+                                 * every tick -- they used to share this
+                                 * field, which would have let whichever
+                                 * block ran later each tick clobber the
+                                 * other's meaning of it.                   */
+    float   discharge_ibatt_ref_A; /* DISCHARGE/TEST's own current reference
+                                 * (A) -- computed internally (from
+                                 * boost_vdc_pi in normal discharge, or the
+                                 * fixed test rate in TEST), never set
+                                 * externally.                               */
     float   vbatt_ref_V;        /* Battery voltage reference target (V)       */
     float   vbatt_ref_ramp_V;   /* C1: soft-ramped vbatt_ref (tracks target)  */
     float   vdc_ref_V;          /* DC bus reference (V) for discharge PI      */
@@ -550,8 +752,19 @@ typedef struct
     float   batt_share_droop_gain; /* B5: Battery share droop (V/A); reduces vbatt_ref in CV mode */
     float   boost_ff_gain;      /* B6: Boost duty feedforward gain (inv current) */
     uint16_t support_active;    /* Hysteresis latch for discharge support     */
-    uint16_t buck_to_boost_count; /* F3: Debounce counter — ticks below buck_to_boost_v_V */
-    uint16_t boost_to_buck_count; /* F3: Debounce counter — ticks above boost_to_buck_v_V */
+    /* Self-clearing, direction-specific trip levels -- matches ref's
+     * independent FW1.Charger_Trip/FW1.Booster_Trip (sm_rec.c), re-evaluated
+     * every tick, never touching p->mode. Force only that direction's duty
+     * to zero (see the duty-select block) so a battery OV/UV condition that
+     * is only meaningful for one direction can never block the other --
+     * unlike the old shared BB_MODE_FAULT, which conflated the two. */
+    uint16_t charge_trip;
+    uint16_t discharge_trip;
+    uint32_t buck_to_boost_count; /* F3: Debounce counter — ticks below buck_to_boost_v_V */
+    /* uint32_t: at max Fsw (20kHz, ts_sw=50us) the ~5s disengage debounce
+     * (BB_BOOST_TO_BUCK_DEBOUNCE_S) needs ~100000 ticks -- would overflow
+     * uint16_t and wrap before ever reaching threshold. */
+    uint32_t boost_to_buck_count; /* F3: Debounce counter — ticks above boost_to_buck_v_V */
 
     /* --- C1: Float/Boost state machine ----------------------------------- */
     uint32_t boost_timer_ticks;     /* Elapsed ticks in Boost CV phase        */
@@ -586,9 +799,26 @@ typedef struct
     uint16_t batt_pre_alarm;        /* 1 = pre-alarm active                   */
 
     /* --- PI controllers -------------------------------------------------- */
-    PICtrl_t ibatt_pi;          /* Battery current PI (inner loop)            */
-    PICtrl_t vbatt_pi;          /* Battery voltage PI (outer, CV mode)        */
-    PICtrl_t vdc_pi;            /* DC bus current demand PI (discharge mode)  */
+    PICtrl_t ibatt_pi;          /* Battery current PI, CHARGE cascade (inner
+                                 * loop -- output is a 0..1 scale factor on
+                                 * vbatt_pi's reference, not duty itself)     */
+    PICtrl_t vbatt_pi;          /* Battery voltage PI (outer, CHARGE mode)    */
+    PICtrl_t boost_vdc_pi;      /* DC bus voltage PI, DISCHARGE cascade
+                                 * (outer loop -- output is a current
+                                 * demand fed to discharge_ibatt_pi below).
+                                 * Named distinctly from RectifierCtrl_t's own
+                                 * vdc_pi (a different loop, different struct) */
+    /* Independent inner current PI for DISCHARGE -- deliberately NOT shared
+     * with ibatt_pi (CHARGE's inner loop) so both cascades can run
+     * unconditionally every tick, matching ref's run_control_loops()
+     * (gi_iBatt/gv_vBatt and gv_vBoost all compute every tick regardless of
+     * Charger_On_Flag/Booster_On_Flag; only the final PWM write is gated).
+     * Ref itself has no inner current loop on the boost side at all (bare
+     * gv_vBoost_out -> duty) -- this is a deliberate improvement over ref
+     * (active battery-discharge-current limiting instead of relying only
+     * on the hardware CMPSS trip), kept when this needed decoupling from
+     * ibatt_pi to allow continuous operation. Same gains as ibatt_pi. */
+    PICtrl_t discharge_ibatt_pi;
 
     /* --- Modulation output ----------------------------------------------- */
     float   duty;               /* Duty cycle (0..1) for EPWM15-16            */
@@ -597,9 +827,15 @@ typedef struct
 
     /* --- State flags ------------------------------------------------------ */
     uint16_t enabled;
-    uint16_t charge_complete;   /* Battery fully charged                      */
     uint16_t test_complete;     /* Battery test completed                     */
-    uint16_t _pad[1];
+    /* Bridge current transducer full-scale (A) -- Modbus-settable since
+     * transducer ratings vary by system/board revision; used for both the
+     * CMPSS OC threshold calc and the ADC-to-amps conversion for this
+     * bridge current, so both stay consistent with each other. */
+    float    bridge_curr_fullscale_A;
+    /* Battery voltage transducer full-scale (V) -- same reasoning as
+     * bridge_curr_fullscale_A above. */
+    float    batt_v_fullscale_V;
 } BuckBoostCtrl_t;
 
 /*============================================================================
@@ -699,6 +935,7 @@ typedef struct
     /* --- Derived temperatures used by fan logic ---------------------------- */
     float    temp_max_igbt_C;   /* Max across Rect R/Y/B, Inv U/V/W, BB, STSW */
     float    temp_max_all_C;    /* Max across all 16 channels (for HMI/fault)  */
+    uint16_t temp_max_all_ch;   /* Channel index (TempMuxCh_t) that gave the max */
 
     /* --- Load input -------------------------------------------------------- */
     float    iout_max_A;        /* Peak output phase current (A)               */
@@ -739,6 +976,7 @@ void DAC_DiagSetup(void);
 void DAC_DiagUpdate(void);
 void CMPSS_Setup(void);
 void CMPSS_SetOcThreshold(uint32_t base, float trip_limit_A, float fullscale_A);
+void CMPSS_SetLowOcThreshold(uint32_t base, float trip_limit_A, float fullscale_A);
 void ADC_UpdateShadowFromResults(void);
 void ADC_AutoOffsetService(void);
 
@@ -811,7 +1049,7 @@ void Inverter_ApplyParams(InverterCtrl_t *p, const volatile Cpu2ToCpu1_t *par);
 
 /* --- buckboost_ctrl.c ---------------------------------------------------- */
 void BuckBoost_Init(BuckBoostCtrl_t *p);
-/* Rescale ibatt/vbatt/vdc_pi.ki for a newly-applied Fsw -- call once, right
+/* Rescale ibatt/vbatt/boost_vdc_pi.ki for a newly-applied Fsw -- call once, right
  * after PWM_SetRectifierTiming() changes it (main_cpu1.c). See the
  * function's own header comment in buckboost_ctrl.c. */
 void BuckBoost_RescaleGains(BuckBoostCtrl_t *p);
@@ -838,6 +1076,12 @@ void Prot_Init(void);
 void Prot_CheckDsat(void);         /* Poll DSAT GPIOs; trip affected stage    */
 void Prot_CheckOcSoft(void);       /* Software OC confirm in ISR_EPWM1        */
 void Prot_CheckCbcExcessive(void); /* Route excessive CBC to owning stage     */
+/* Live per-stage CBC event counts (Prot_CheckCbcExcessive()'s own
+ * s_cbc_inv_count/s_cbc_rect_count/s_cbc_bb_count) for telemetry relay --
+ * these were previously internal-only, with no visibility on HMI/Monitor
+ * beyond the single combined CPU1_STATUS_CBC_ACTIVE boolean. */
+void Prot_GetCbcCounts(uint16_t *inv_count, uint16_t *rect_count,
+                       uint16_t *bb_count);
 void Prot_CheckDcOvFast(void);     /* Fast DC OV in ISR_EPWM1 (was CLA)      */
 void Prot_CheckDcOvSlow(void);     /* Slow DC OV in ISR_EPWM1                */
 void Prot_CheckInverterDcUv(void); /* Inverter-only DC UV, self-recovering, ISR_EPWM1 */
@@ -849,9 +1093,10 @@ void Prot_Reset(void);             /* Clear global or stage-local latches     */
 void Prot_CheckSlowInputs(void);
 /* Apply updated protection thresholds from CPU2 (call on IPC_FLAG_CPU2_PARAM_UPDATE) */
 void Prot_UpdateAdvParams(const volatile Cpu2ToCpu1_t *par);
-/* Output UV/OV check – call every 1 ms. Compares vout_peak from InverterCtrl_t.
- * Calls Prot_TripAll(CPU1_FAULT_OUT_UV/OV) on confirmed trip.
- * UV detection gated by 10 s startup inhibit after inverter enable. */
+/* Output UV/OV check – call every 1 ms. Compares sa_vinv[].vRms (one-cycle
+ * RMS) from InverterCtrl_t. Standalone OV calls Prot_TripAll(CPU1_FAULT_OUT_OV);
+ * UV is latched locally instead (see function body). UV detection gated by
+ * 10 s startup inhibit after inverter enable (standalone mode only). */
 void Prot_CheckOutputVoltage(void);
 /* Bypass UV/OV check – call every 1 ms. Sets CPU1_STATUS_BYP_ON/UV/OV in
  * Cpu1ToCpu2Data.status_flags. Does NOT trip; CPU2 sequencer acts on status. */

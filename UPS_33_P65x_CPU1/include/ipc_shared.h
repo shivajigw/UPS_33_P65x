@@ -82,6 +82,10 @@ typedef struct
     float   ibridge_rect_r_A;   /* Rectifier bridge current R (A)             */
     float   ibridge_rect_y_A;   /* Rectifier bridge current Y (A)             */
     float   ibridge_rect_b_A;   /* Rectifier bridge current B (A)             */
+    /* Buck-boost bridge/inductor current -- a single combined sensor
+     * (ADCB4/CMPSS-5), distinct from ibatt_A (battery terminal current).
+     * Only one physical channel exists on this board -- no ibridge_bb2_A. */
+    float   ibridge_bb_A;       /* Buck-boost bridge current (A)              */
 
     /* --- Control references (for metering/display) ----------------------- */
     float   vdc_ref_V;          /* Active DC bus reference (V)                */
@@ -93,6 +97,15 @@ typedef struct
     float   grid_freq_hz;       /* Measured grid frequency (Hz) from SPLL     */
     float   grid_angle_rad;     /* Grid angle from SPLL (0..2π)               */
     float   grid_freq_nom_hz;   /* Auto-detected grid nominal (50.0/60.0 Hz)  */
+    /* Live ISR_EPWM1 call rate (Hz) = PWM_GetIsrRateHz() -- 2*Fsw in double-
+     * update mode, 1*Fsw in single-update. This is also CPU2's telemetry/
+     * metering ISR rate exactly (Meter_Sample10k() is driven once per this
+     * same ISR via IPC_FLAG_CPU1_TELEMETRY) -- relayed so metering.c's sine
+     * analyzers can be reconfigured to the real rate instead of assuming a
+     * fixed compiled constant, which goes wrong the moment Fsw is changed
+     * from its compiled default (e.g. via the Modbus-settable sw_freq_rect
+     * register). */
+    float   isr_rate_hz;
     float   bb_duty;            /* Buck-boost duty cycle (0..1)               */
     /* Rectifier input-voltage/frequency window qualified (RectifierCtrl_t's
      * own input_ok) -- the precharge sequencer (now CPU2-side, sequencer.c's
@@ -113,6 +126,25 @@ typedef struct
     float    sync_filt_diff_v_V;
     float    sync_filt_diff_w_V;
     uint16_t bypass_phase_reversed;
+    /* Retransfer check: |Voutput + Vinv| (ADC-inverted vout, non-inverted
+     * vinv -- see Inverter_BypassSyncStep()) -- separate signal pair from
+     * sync_filt_diff_* (the transfer check, |Voutput - Vbypass|). Matches
+     * ref's check_volt_difference() computing both (sm_inv.c:459-474);
+     * bypass_sequencer.c (CPU2) now gates BYPASS_STATE_RETRANSFER_TRACK on
+     * this instead of reusing the transfer diff. */
+    float    sync_retxfer_diff_u_V;
+    float    sync_retxfer_diff_v_V;
+    float    sync_retxfer_diff_w_V;
+
+    /* --- Temperature MUX channels (°C) -- relayed from g_fan.temp_C[]/
+     * temp_max_all_C/temp_max_all_ch (fan_ctrl.c) so CPU2 can populate
+     * its own g_meter.temp_c[]/temp_max_c/temp_max_ch (metering.c) -- those
+     * already feed the existing Modbus temp_ch[16]/temp_max/temp_max_ch
+     * registers (modbus_regs.h 48-63/22-23) and the HMI, but were never
+     * actually written before this, so both always read back 0. */
+    float    temp_c[16];
+    float    temp_max_all_C;
+    uint16_t temp_max_all_ch;
 
     /* --- Status flags (bitfield) ----------------------------------------- */
     uint32_t status_flags;      /* See CPU1_STATUS_* defines below            */
@@ -174,6 +206,30 @@ typedef struct
     uint16_t bb_gpio38_level;      /* BB_BLOCK GPIO38 output readback       */
     uint16_t cpu1_fw_marker;       /* Confirms matching CPU1 diagnostic FW  */
 
+    /* --- Live per-stage CBC event counts (Prot_CheckCbcExcessive()'s own
+     * s_cbc_inv_count/s_cbc_rect_count/s_cbc_bb_count, via
+     * Prot_GetCbcCounts()) -- previously only visible as the single
+     * combined CPU1_STATUS_CBC_ACTIVE boolean, with no per-stage count or
+     * visibility into how close any stage is to its oc_delay_ms-derived
+     * trip threshold. Decay to 0 every 500 ms regardless of trip state
+     * (see that function's own header comment), so a steady nonzero
+     * reading means events are actively recurring, not a one-time latch. */
+    uint16_t cbc_inv_count;
+    uint16_t cbc_rect_count;
+    uint16_t cbc_bb_count;
+
+    /* --- State-machine diagnostics for HMI/Modbus ---------------------- */
+    uint16_t bb_mode;              /* BbMode_t: IDLE/CC/CV/DISCHARGE/TEST/FAULT */
+    uint16_t bb_hw_state;          /* BbHwState_t: DEAD/BUCK/BOOST          */
+    uint16_t bb_charge_phase;      /* BbChargePhase_t: CC/BOOST/FLOAT       */
+    uint16_t protection_state;     /* ProtState_t: IDLE/ARMED/TRIPPED/LOCKOUT */
+    uint16_t parallel_sync_state;  /* 0=FREQ_ACQUIRE, 1=PHASE_LOCK          */
+    uint16_t parallel_sync_flags;  /* b0=locked, b1=cable, b2=carrier valid */
+
+    /* Latched causes for shutdown paths that are intentionally not members
+     * of fault_flags/fault_flags_ext. Cleared only by fault reset. */
+    uint32_t trip_reason_flags;    /* See HMI_TRIP_REASON_* defines below    */
+
     /* --- Sequence counter (for loss-of-comms detection) ------------------ */
     uint32_t tx_count;          /* Incremented each CPU1 1ms task             */
 } Cpu1ToCpu2_t;
@@ -195,6 +251,12 @@ typedef struct
 #define CPU1_STATUS_INV_OL_ALARM    (1UL << 12) /* Inverter overload alarm (pre-trip)*/
 #define CPU1_STATUS_INV_OT_ALARM    (1UL << 13) /* Inverter IGBT OT alarm       */
 #define CPU1_STATUS_STSW_OT_ALARM   (1UL << 14) /* Static switch OT alarm       */
+/* Buck-boost IGBT/heatsink OT alarm (pre-trip warning) -- bit 25, one of
+ * the free bits noted below; kept apart from the 11-19 "extended status"
+ * run since those were already allocated contiguously. Was bit 24 until
+ * found colliding with CPU1_STATUS_INV_DC_UV_TRIP below (both independently
+ * set/cleared in protection_cpu1.c) -- relocated here. */
+#define CPU1_STATUS_BB_OT_ALARM     (1UL << 25)
 #define CPU1_STATUS_BYP_UV          (1UL << 15) /* Bypass undervoltage          */
 #define CPU1_STATUS_BYP_OV          (1UL << 16) /* Bypass overvoltage           */
 #define CPU1_STATUS_OUT_UV          (1UL << 17) /* Output undervoltage (latched)*/
@@ -212,6 +274,23 @@ typedef struct
  * Prot_TripAll() via cmd_emergency_stop, which this is explicitly meant to
  * avoid. */
 #define CPU1_STATUS_INV_DC_UV_TRIP  (1UL << 24)
+
+/* Live mirror of g_bb.mode == DISCHARGE/BATT_DISCHARGE_TEST_MODE, rebuilt
+ * fresh every BuildCpu1StatusFlags() call -- unlike CPU1_STATUS_BATT_
+ * CHARGING/DISCHARGING above (bits 7/8), this is NOT gated on a current
+ * threshold. Lets CPU2's sequencer know the real, locally-decided buck<->
+ * boost direction (sequencer.c's Batt_OV/Batt_UV fault-relevance selector). */
+#define CPU1_STATUS_BB_DISCHARGE_MODE (1UL << 26)
+
+/* Latched HMI trip reasons. These supplement, rather than replace, the CPU1
+ * and CPU2 fault words. They cover state-machine and self-recovering trips
+ * that otherwise leave no persistent cause for a slowly-polled HMI. */
+/* Bit 0 reserved: inverter DC UV is live/self-recovering status bit 24. */
+#define HMI_TRIP_REASON_RECT_PRECHARGE     (1UL << 1)
+#define HMI_TRIP_REASON_BB_BATT_OV         (1UL << 2)
+#define HMI_TRIP_REASON_BB_BATT_UV         (1UL << 3)
+#define HMI_TRIP_REASON_XFER_TO_INV_TIMEOUT (1UL << 4)
+#define HMI_TRIP_REASON_SEQ_INVALID_STATE  (1UL << 5)
 
 /* CPU1 Fault Flags (fault_flags bitfield) */
 #define CPU1_FAULT_DC_OV_FAST       (1UL << 0)
@@ -298,9 +377,24 @@ typedef struct
 #define CPU1_FAULT2_WOUND_OT_BB     (1UL << 0)   /* Buck-boost winding OT       */
 #define CPU1_FAULT2_WOUND_OT_INV    (1UL << 1)   /* Inverter winding OT          */
 #define CPU1_FAULT2_WOUND_OT_DCBAL  (1UL << 2)   /* DC-balancer winding OT        */
+/* Buck-boost IGBT/heatsink OT -- matches UPS_Rect_P65x's FW1.BB_OT_Trip
+ * (Max_BB_Temp = max(BB_HS_Temp1, BB_HS_Temp2) vs BB_OT_TRIP_LEVEL, 1s
+ * debounce), distinct from CPU1_FAULT2_WOUND_OT_BB (the choke/winding NTC
+ * comparator input). The sensor data (TMUX_BB_IGBT_TEMP1/2, g_fan.temp_C[])
+ * was already being measured for fan-speed control, but nothing compared
+ * it against a trip threshold or latched a fault -- this was a real,
+ * previously-missing protection gap, not a deliberate omission. See
+ * Prot_CheckOvertemp() (protection_cpu1.c). */
+#define CPU1_FAULT2_BB_OT           (1UL << 3)
 #define CPU1_FAULT2_STAGE_LOCAL_MASK (CPU1_FAULT2_WOUND_OT_BB | \
                                       CPU1_FAULT2_WOUND_OT_INV | \
-                                      CPU1_FAULT2_WOUND_OT_DCBAL)
+                                      CPU1_FAULT2_WOUND_OT_DCBAL | \
+                                      CPU1_FAULT2_BB_OT)
+/* Both buck-boost-local extended faults -- use this (not the single
+ * CPU1_FAULT2_WOUND_OT_BB bit) everywhere BB enable/re-enable is gated on
+ * the extended fault word, so the new BB_OT trip is honored everywhere
+ * the winding-OT trip already was. */
+#define CPU1_FAULT2_BB_LOCAL_MASK   (CPU1_FAULT2_WOUND_OT_BB | CPU1_FAULT2_BB_OT)
 
 /* CPU1 Extended Status Flags (status_flags_ext bitfield) -- reserved for the
  * next status-side need; status_flags above still has bits 24-31 free. */
@@ -375,6 +469,11 @@ typedef struct
     float   inv_dc_voltage_ref_V;   /* Inverter-side DC voltage reference (V) */
     float   inv_rated_current_A;    /* Inverter rated current (A)             */
     float   inv_peak_curr_limit_A;  /* Inverter peak current limit (A)        */
+    float   inv_bridge_curr_fullscale_A; /* Inv bridge current xducer FS (A)  */
+    float   inv_v_fullscale_V;      /* Inv bridge voltage xducer FS (V)       */
+    float   output_v_fullscale_V;   /* Output voltage xducer FS (V)           */
+    float   output_i_fullscale_A;   /* Output current xducer FS (A)           */
+    float   bypass_v_fullscale_V;   /* Bypass voltage xducer FS (V)           */
     float   inv_voltage_ref_V;      /* Inverter output voltage reference (V)  */
     float   dc_v_pos_cal;           /* Positive DC-rail calibration multiplier*/
     float   dc_v_neg_cal;           /* Negative DC-rail calibration multiplier*/
@@ -383,7 +482,7 @@ typedef struct
     float   inv_offset_phase3;
     float   inv_offset_gain;        /* Phase offset injection gain            */
     float   inv_retransfer_v_diff_V;/* Retransfer max voltage difference (V)  */
-    float   inv_sync_freq_diff_hz;  /* Max synchronisation frequency diff (Hz)*/
+    float   inv_sync_freq_diff_hz;  /* RESERVED -- fed the removed sync_pi   */
     float   inv_sync_phase_deg;     /* Sync phase target (deg)                */
     float   inv_sync_lock_range_deg;/* Sync phase lock band (deg)             */
     float   inv_line_drop_comp;     /* Line drop compensation gain            */
@@ -463,6 +562,12 @@ typedef struct
     float   rect_g_iz;              /* Zero-sequence current gain             */
     float   rect_peak_curr_limit_A; /* Rectifier peak current limit (A)       */
     float   boost_peak_curr_limit_A;/* Booster peak current limit (A)         */
+    float   rect_bridge_curr_fullscale_A;  /* Rect bridge current xducer FS (A) */
+    float   boost_bridge_curr_fullscale_A; /* BB bridge current xducer FS (A)   */
+    float   input_v_fullscale_V;    /* Input voltage xducer FS (V)            */
+    float   input_i_fullscale_A;    /* Input current xducer FS (A)            */
+    float   batt_v_fullscale_V;     /* Battery voltage xducer FS (V)          */
+    float   dc_v_fullscale_V;       /* DC bus (pos/neg) xducer FS (V)         */
     float   rect_dc_voltage_ref_V;  /* Rectifier DC bus reference (V)         */
     float   boost_voltage_ref_V;    /* Booster output voltage reference (V)   */
     float   buck_to_boost_v_V;      /* Buck→boost mode switch threshold (V)   */
@@ -477,6 +582,14 @@ typedef struct
     /* test_mode: 0=normal, 1=forced bench start. See RectifierCtrl_t's own
      * comment (ups_control.h) and Rectifier_Step()/BuckBoost_Step(). */
     uint16_t rect_test_mode;
+    /* Does NOT force any BB mode -- normal operation already charges the
+     * battery (buck) whenever the rectifier is running, which is all a
+     * buck bench test needs. Only disables non-latched, battery-voltage-
+     * based trips (the OV check in BuckBoost_Step()) so a bench test
+     * without a real battery connected doesn't spuriously fault. Lets
+     * pulses and the buck output voltage be checked directly (e.g. while
+     * slowly ramping the input DC voltage). */
+    uint16_t bb_buck_test_mode;
     /* Global open-loop bench command, relayed separately so the rectifier
      * does not silently remain in closed-loop while the inverter obeys it. */
     uint16_t rect_open_loop;
@@ -526,6 +639,13 @@ typedef struct
     float   batt_i_kd;
     float   batt_i_out_min;
     float   batt_i_out_max;
+    /* Boost/discharge DC-bus voltage loop (buck-boost's boost_vdc_pi) --
+     * previously compile-time-only, no Modbus path existed for it. */
+    float   boost_v_kp;
+    float   boost_v_ki;
+    float   boost_v_kd;
+    float   boost_v_out_min;
+    float   boost_v_out_max;
 
     /* =========================================================================
      * RECTIFIER PROTECTION THRESHOLDS  (from Rect Alarm group)
@@ -534,6 +654,7 @@ typedef struct
     float   rect_ot_trip_level_C;   /* Rectifier OT trip temperature (°C)     */
     float   rect_ot_alarm_level_C;  /* Rectifier OT alarm temperature (°C)    */
     float   boost_ot_trip_level_C;  /* Booster OT trip temperature (°C)       */
+    float   boost_ot_alarm_level_C; /* Booster OT alarm temperature (°C)      */
     float   rect_overload_125_time_s;
     float   rect_overload_150_time_s;
     float   rect_overload_102_time_s;  /* D2: Rectifier 102–110% band trip time (s) */

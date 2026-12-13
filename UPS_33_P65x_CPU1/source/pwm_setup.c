@@ -25,17 +25,18 @@
  *   EPWM11 (GPIO69/70): Inverter V   T2/T4          pin 134/135
  *   EPWM12 (GPIO22/23): Inverter W   T1/T3          pin 11/21
  *   EPWM13 (GPIO24/25): Inverter W   T2/T4          pin 159/153
- *   EPWM15 (GPIO28/29): Buck/Boost leg 1  A=master,B=complement  pin 74/73
- *   EPWM16 (GPIO52/55): Buck/Boost leg 2  A=master,B=complement  pin 96/100
- *     Bidirectional synchronous half-bridge: A is the permanent
- *     compare-driven master, B is always its hardware dead-band
- *     complement (never reconfigured). BuckBoost_Step() writes duty for
- *     buck or (1-duty) for boost to the SAME compare-A register, so one
- *     leg serves both directions -- ported from UPS_Rect_P65x_BB_Refractor's
- *     HAL_BB_PWMDuty(), which superseded that project's own earlier
- *     two-independent-channel scheme. A mandatory one-tick DEAD state
- *     (BB_HW_STATE_DEAD, both outputs forced low via the trip-zone OST
- *     force) guards every buck<->boost handover. See
+ *   EPWM15 (GPIO28/29): Buck/Boost leg 1  A=buck,B=boost  pin 74/73
+ *   EPWM16 (GPIO52/55): Buck/Boost leg 2  A=buck,B=boost  pin 96/100,
+ *     phase-shifted 180 degrees from EPWM15 for ripple-cancelling
+ *     interleaving.
+ *     Two independently compare-driven switches, NOT a dead-band
+ *     complementary pair: A (buck) and B (boost) are each independently
+ *     AQCSFRC-forced off when their direction isn't active, matching ref's
+ *     (UPS_Rect_P65x) actual HAL_BuckPWMDuty()/HAL_BoostPWMDuty() scheme.
+ *     BuckBoost_DriveBuck()/BuckBoost_DriveBoost() (buckboost_ctrl.c) write
+ *     duty directly to CMPA or CMPB respectively. A mandatory one-tick DEAD
+ *     state (BB_HW_STATE_DEAD, both outputs forced low via the trip-zone
+ *     OST force) guards every buck<->boost handover. See
  *     EPWM_ConfigBuckBoost() and BbHwState_t (ups_control.h).
  *   EPWM17 (GPIO67/68): DC Balancer  T1/T2          pin 132/133
  *   EPWM18 (GPIO104/105): Fan Speed PWM             pin 147/106
@@ -67,40 +68,33 @@ static void PWM_SetupXBAR(void)
 {
     /* Match the AHF philosophy: keep CBC stage-local and reserve a separate
      * trip line for global fast DC-OV. */
-    XBAR_disableEPWMMux(XBAR_TRIP1, 0xFFFFFFFFUL);
-    XBAR_disableEPWMMux(XBAR_TRIP2, 0xFFFFFFFFUL);
-    XBAR_disableEPWMMux(XBAR_TRIP3, 0xFFFFFFFFUL);
-    XBAR_disableEPWMMux(XBAR_TRIP4, 0xFFFFFFFFUL);
-    XBAR_disableEPWMMux(XBAR_TRIP5, 0xFFFFFFFFUL);
-    XBAR_disableEPWMMux(XBAR_TRIP6, 0xFFFFFFFFUL);
-    XBAR_disableEPWMMux(XBAR_TRIP7, 0xFFFFFFFFUL);
-    XBAR_disableEPWMMux(XBAR_TRIP8, 0xFFFFFFFFUL);
-    XBAR_disableEPWMMux(XBAR_TRIP9, 0xFFFFFFFFUL);
+    XBAR_disableEPWMMux(XBAR_TRIP1, 0xFFFFFFFFFFFFFFFFULL);
+    XBAR_disableEPWMMux(XBAR_TRIP2, 0xFFFFFFFFFFFFFFFFULL);
+    XBAR_disableEPWMMux(XBAR_TRIP3, 0xFFFFFFFFFFFFFFFFULL);
+    XBAR_disableEPWMMux(XBAR_TRIP4, 0xFFFFFFFFFFFFFFFFULL);
+    XBAR_disableEPWMMux(XBAR_TRIP5, 0xFFFFFFFFFFFFFFFFULL);
+    XBAR_disableEPWMMux(XBAR_TRIP6, 0xFFFFFFFFFFFFFFFFULL);
+    XBAR_disableEPWMMux(XBAR_TRIP7, 0xFFFFFFFFFFFFFFFFULL);
+    XBAR_disableEPWMMux(XBAR_TRIP8, 0xFFFFFFFFFFFFFFFFULL);
+    XBAR_disableEPWMMux(XBAR_TRIP9, 0xFFFFFFFFFFFFFFFFULL);
 
-    /* TRIP1: all rectifier phases, both current directions. */
+    /* TRIP1: Rectifier R phase OC only, both current directions. CMPSS2/
+     * CMPSS10 (Y/B's own sense) used to be ganged in here too, left over
+     * from before the per-phase isolation split below (TRIP6/TRIP7) --
+     * removed, since that made R trip on Y's or B's current reading, not
+     * just its own. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX14_CMPSS8_CTRIPH);
     XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX15_CMPSS8_CTRIPL);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX02_CMPSS2_CTRIPH);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX03_CMPSS2_CTRIPL);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX60_CMPSS10_CTRIPH);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP1, XBAR_EPWM_MUX61_CMPSS10_CTRIPL);
 #if !BENCH_DISABLE_ALL_FAULTS
-    XBAR_enableEPWMMux(XBAR_TRIP1, XBAR_MUX14 | XBAR_MUX15 |
-                                   XBAR_MUX02 | XBAR_MUX03 |
-                                   XBAR_MUX60 | XBAR_MUX61);
+    XBAR_enableEPWMMux(XBAR_TRIP1, XBAR_MUX14 | XBAR_MUX15);
 #endif
 
-    /* TRIP2: all inverter phases, both current directions. */
+    /* TRIP2: Inverter U phase OC only, both current directions. Same
+     * cleanup as TRIP1 -- CMPSS7/CMPSS11 (V/W's own sense) removed. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX58_CMPSS9_CTRIPH);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX59_CMPSS9_CTRIPL);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX12_CMPSS7_CTRIPH);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX13_CMPSS7_CTRIPL);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX62_CMPSS11_CTRIPH);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX63_CMPSS11_CTRIPL);
+    XBAR_setEPWMMuxConfig(XBAR_TRIP2, XBAR_EPWM_MUX07_CMPSS4_CTRIPL);
 #if !BENCH_DISABLE_ALL_FAULTS
-    XBAR_enableEPWMMux(XBAR_TRIP2, XBAR_MUX58 | XBAR_MUX59 |
-                                   XBAR_MUX12 | XBAR_MUX13 |
-                                   XBAR_MUX62 | XBAR_MUX63);
+    XBAR_enableEPWMMux(XBAR_TRIP2, XBAR_MUX58 | XBAR_MUX07);
 #endif
 
     /* TRIP3: Buck-boost bridge OC, both current directions. */
@@ -110,11 +104,10 @@ static void PWM_SetupXBAR(void)
     XBAR_enableEPWMMux(XBAR_TRIP3, XBAR_MUX08 | XBAR_MUX09);
 #endif
 
-    /* TRIP4: DC balancer bridge OC, both current directions. */
+    /* TRIP4: DC balancer positive OC only. CMPSS4 low belongs to inverter U. */
     XBAR_setEPWMMuxConfig(XBAR_TRIP4, XBAR_EPWM_MUX06_CMPSS4_CTRIPH);
-    XBAR_setEPWMMuxConfig(XBAR_TRIP4, XBAR_EPWM_MUX07_CMPSS4_CTRIPL);
 #if !BENCH_DISABLE_ALL_FAULTS
-    XBAR_enableEPWMMux(XBAR_TRIP4, XBAR_MUX06 | XBAR_MUX07);
+    XBAR_enableEPWMMux(XBAR_TRIP4, XBAR_MUX06);
 #endif
 
     /* TRIP6: Rectifier Y phase OC, both current directions. */
@@ -284,7 +277,11 @@ static void EPWM_ConfigPowerLeg(uint32_t base, uint16_t period, uint16_t dt_cnt,
     EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_CBC6);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZA, EPWM_TZ_ACTION_LOW);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZB, EPWM_TZ_ACTION_LOW);
-    EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO);
+    /* UPS_Rect_P65x uses CNTR_ZERO alone; UPS_Inv_P65x uses
+     * CNTR_ZERO_PERIOD (clears at both counter extremes, not just the
+     * bottom) -- per explicit instruction, using the inverter's setting
+     * uniformly for every leg here (rect and inv), not split per stage. */
+    EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO_PERIOD);
     EPWM_forceTripZoneEvent(base, EPWM_TZ_FORCE_EVENT_OST);
 
     EPWM_setActionQualifierContSWForceShadowMode(base,
@@ -350,21 +347,27 @@ static void EPWM_ConfigDcBalancer(uint32_t base, uint16_t period,
 /*============================================================================
  * INTERNAL HELPER: configure one buck-boost EPWM module.
  *
- * Real dead-band complementary leg -- channel A is the permanent
- * compare-driven master; channel B is always its hardware dead-band
- * complement, never reconfigured between modes. BuckBoost_Step() drives
- * bidirectional buck/boost by choosing which value to write to compare-A
- * (duty for buck, 1-duty for boost) so the SAME physical half-bridge
- * serves both directions with dead-time protection always in place --
- * ported from UPS_Rect_P65x_BB_Refractor's HAL_BB_PWMDuty() (device_init.h),
- * which explicitly superseded that project's own earlier two-independent-
- * channel scheme (kept there only as "#if 0 BB_OLD_SEPARATE_MODE").
+ * Independent dual-compare leg, matching ref's (UPS_Rect_P65x) actual
+ * HAL_BuckPWMDuty()/HAL_BoostPWMDuty() scheme -- NOT a hardware dead-band
+ * complementary pair. Channel A (buck) and channel B (boost) are each
+ * independently compare-driven (CMPA/CMPB) and independently forced off via
+ * AQCSFRC when their direction isn't active -- same pattern already used by
+ * EPWM_ConfigDcBalancer() in this file. An earlier version of this function
+ * used hardware dead-band (B as A's complement, ported from the archived,
+ * never-validated UPS_Rect_P65x_BB_Refractor variant) on the theory that the
+ * idle leg was doing synchronous rectification -- confirmed false for this
+ * board (no sync-rect MOSFET on the idle side), so that idle-leg switching
+ * was pure wasted IGBT/choke loss with no offsetting benefit. Reverted to
+ * ref's independent scheme.
  *
  * Both channels default to continuous-force LOW here (BB_HW_STATE_DEAD);
  * BuckBoost_Step() releases the force once a direction is committed, and
- * re-asserts it for one tick on every buck<->boost handover.
+ * re-asserts OST (trip-zone, which sits downstream of AQCSFRC and masks it
+ * regardless of the AQCSFRC pattern left over from the previous direction)
+ * for one tick on every buck<->boost handover.
  *===========================================================================*/
-static void EPWM_ConfigBuckBoost(uint32_t base, uint16_t period, uint16_t dt_cnt,
+static void EPWM_ConfigBuckBoost(uint32_t base, uint16_t period,
+                                 uint16_t phase_shift_ticks,
                                  EPWM_DigitalCompareTripInput cbc_tripin)
 {
     EPWM_setPeriodLoadMode(base, EPWM_PERIOD_SHADOW_LOAD);
@@ -373,42 +376,48 @@ static void EPWM_ConfigBuckBoost(uint32_t base, uint16_t period, uint16_t dt_cnt
     EPWM_setTimeBaseCounterMode(base, EPWM_COUNTER_MODE_UP_DOWN);
     EPWM_setClockPrescaler(base, EPWM_CLOCK_DIVIDER_1, EPWM_HSCLOCK_DIVIDER_1);
     EPWM_setSyncInPulseSource(base, EPWM_SYNC_IN_PULSE_SRC_SYNCOUT_EPWM1);
-    EPWM_setPhaseShift(base, 0U);
+    /* 180-degree interleaving between EPWM15 (0 ticks) and EPWM16 (period
+     * ticks = half the full up-down switching cycle) -- restores ref's
+     * two-leg ripple-cancellation interleaving; this board's boost choke is
+     * physically designed assuming the doubled effective switching
+     * frequency that gives. */
+    EPWM_setPhaseShift(base, phase_shift_ticks);
     EPWM_enablePhaseShiftLoad(base);
 
     EPWM_setCounterCompareValue(base, EPWM_COUNTER_COMPARE_A, 0U);
     EPWM_setCounterCompareShadowLoadMode(base, EPWM_COUNTER_COMPARE_A,
         EPWM_COMP_LOAD_ON_CNTR_ZERO_PERIOD);
+    EPWM_setCounterCompareValue(base, EPWM_COUNTER_COMPARE_B, 0U);
+    EPWM_setCounterCompareShadowLoadMode(base, EPWM_COUNTER_COMPARE_B,
+        EPWM_COMP_LOAD_ON_CNTR_ZERO_PERIOD);
 
-    /* Channel A: compare-driven master. */
+    /* Channel A (buck) and channel B (boost): independently compare-driven,
+     * no dead-band relationship between them. */
     EPWM_setActionQualifierAction(base, EPWM_AQ_OUTPUT_A,
         EPWM_AQ_OUTPUT_HIGH, EPWM_AQ_OUTPUT_ON_TIMEBASE_DOWN_CMPA);
     EPWM_setActionQualifierAction(base, EPWM_AQ_OUTPUT_A,
         EPWM_AQ_OUTPUT_LOW, EPWM_AQ_OUTPUT_ON_TIMEBASE_UP_CMPA);
+    EPWM_setActionQualifierAction(base, EPWM_AQ_OUTPUT_B,
+        EPWM_AQ_OUTPUT_HIGH, EPWM_AQ_OUTPUT_ON_TIMEBASE_DOWN_CMPB);
+    EPWM_setActionQualifierAction(base, EPWM_AQ_OUTPUT_B,
+        EPWM_AQ_OUTPUT_LOW, EPWM_AQ_OUTPUT_ON_TIMEBASE_UP_CMPB);
 
-    /* Channel B: dead-band-derived complement of A -- same mechanism as
-     * every other leg in this project (EPWM_ConfigPowerLeg()). */
-    EPWM_setDeadBandControlShadowLoadMode(base, EPWM_DB_LOAD_ON_CNTR_ZERO);
-    EPWM_setRisingEdgeDelayCountShadowLoadMode(base, EPWM_RED_LOAD_ON_CNTR_PERIOD);
-    EPWM_setFallingEdgeDelayCountShadowLoadMode(base, EPWM_FED_LOAD_ON_CNTR_ZERO);
-    EPWM_setRisingEdgeDeadBandDelayInput(base, EPWM_DB_INPUT_EPWMA);
-    EPWM_setFallingEdgeDeadBandDelayInput(base, EPWM_DB_INPUT_EPWMA);
-    EPWM_setDeadBandDelayMode(base, EPWM_DB_RED, true);
-    EPWM_setDeadBandDelayMode(base, EPWM_DB_FED, true);
-    EPWM_setDeadBandDelayPolarity(base, EPWM_DB_RED, EPWM_DB_POLARITY_ACTIVE_HIGH);
-    EPWM_setDeadBandDelayPolarity(base, EPWM_DB_FED, EPWM_DB_POLARITY_ACTIVE_LOW);
-    EPWM_setRisingEdgeDelayCount(base, dt_cnt);
-    EPWM_setFallingEdgeDelayCount(base, dt_cnt);
-    EPWM_setDeadBandCounterClock(base, EPWM_DB_COUNTER_CLOCK_FULL_CYCLE);
+    /* AQCSFRC changes (buck<->boost<->dead handover) land cleanly at a
+     * period boundary, matching ref's HAL_setupPWMinUpDownCountActiveHigh-
+     * Mode(). Start both channels forced off (safe state); BuckBoost_Step()
+     * drives the correct pattern per BB_HW_STATE_*. */
+    EPWM_setActionQualifierContSWForceShadowMode(base,
+        EPWM_AQ_SW_SH_LOAD_ON_CNTR_ZERO_PERIOD);
+    EPWM_setActionQualifierContSWForceAction(base, EPWM_AQ_OUTPUT_A,
+        EPWM_AQ_SW_OUTPUT_LOW);
+    EPWM_setActionQualifierContSWForceAction(base, EPWM_AQ_OUTPUT_B,
+        EPWM_AQ_SW_OUTPUT_LOW);
 
     /* Trip zone: CMPSS-5 OC (both halves, see adc_setup.c CMPSS_Setup()).
      * This is also the mechanism BuckBoost_Step() uses for BB_HW_STATE_DEAD
      * (EPWM_TZ_FORCE_EVENT_OST / EPWM_clearTripZoneFlag(...OST)) -- trip-
-     * zone action sits downstream of dead-band and forces TZA+TZB low
-     * directly, unlike continuous AQ software force: with dead-band
-     * deriving B entirely from A's signal (EPWM_DB_INPUT_EPWMA on both
-     * edges, as below), forcing only A low via AQCSFRC would make B --
-     * A's hardware complement -- go *high*, not low. The
+     * zone action sits downstream of AQCSFRC and forces TZA+TZB low
+     * directly regardless of whatever AQCSFRC pattern is currently set. The
      * EPWM_forceTripZoneEvent() call at the end of this function starts
      * the module in that same forced-safe state, matching every other
      * leg (EPWM_ConfigPowerLeg()) and BB_HW_STATE_DEAD's default. */
@@ -429,6 +438,7 @@ static void EPWM_ConfigBuckBoost(uint32_t base, uint16_t period, uint16_t dt_cnt
      * doesn't keep outputting a frozen duty cycle on real hardware while
      * halted at a breakpoint. Present in both UPS_Inv_P65x/UPS_Rect_P65x's
      * HAL_setupPWMforTrip(); was missing here. */
+    EPWM_enableTripZoneSignals(base, EPWM_TZ_SIGNAL_CBC6);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZA, EPWM_TZ_ACTION_LOW);
     EPWM_setTripZoneAction(base, EPWM_TZ_ACTION_EVENT_TZB, EPWM_TZ_ACTION_LOW);
     EPWM_selectCycleByCycleTripZoneClearEvent(base, EPWM_TZ_CBC_PULSE_CLR_CNTR_ZERO);
@@ -443,7 +453,6 @@ void PWM_Setup(void)
     uint16_t period = (uint16_t)PWM_PERIOD_CNT_DEFAULT;  /* 12500 @ 8 kHz   */
     uint16_t dt_inv  = (uint16_t)DEADTIME_INV_CNT;
     uint16_t dt_rect = (uint16_t)DEADTIME_RECT_CNT;
-    uint16_t dt_bb   = (uint16_t)DEADTIME_BB_CNT;
     uint16_t dt_dcbal= (uint16_t)DEADTIME_DCBAL_CNT;
 
     /* Match the working AHF_P65x assumption: EPWMCLK = SYSCLK = 200 MHz. */
@@ -526,15 +535,17 @@ void PWM_Setup(void)
                         EPWM_DC_TRIP_TRIPIN9);
 
     /* -------------------------------------------------------------------
-     * BUCK-BOOST  –  3-level DC-DC. Dead-band complementary leg (A=master,
-     * B=hardware complement) driven bidirectionally -- see
-     * EPWM_ConfigBuckBoost() and BuckBoost_Step()'s BB_HW_STATE_* machine.
+     * BUCK-BOOST  –  3-level DC-DC. Two independently-driven interleaved
+     * legs (A=buck, B=boost on each module, no dead-band relationship) --
+     * see EPWM_ConfigBuckBoost() and BuckBoost_Step()'s BB_HW_STATE_*
+     * machine. EPWM16 is phase-shifted 180 degrees from EPWM15 for ripple-
+     * cancelling interleaving.
      * ------------------------------------------------------------------ */
-    /* EPWM15: Buck/Boost leg 1 -- A(GPIO28 pin74) master, B(GPIO29 pin73) complement */
-    EPWM_ConfigBuckBoost(EPWM15_BASE, period, dt_bb, EPWM_DC_TRIP_TRIPIN3);
+    /* EPWM15: Buck/Boost leg 1 -- A(GPIO28 pin74) buck, B(GPIO29 pin73) boost */
+    EPWM_ConfigBuckBoost(EPWM15_BASE, period, 0U, EPWM_DC_TRIP_TRIPIN3);
 
-    /* EPWM16: Buck/Boost leg 2 -- A(GPIO52 pin96) master, B(GPIO55 pin100) complement */
-    EPWM_ConfigBuckBoost(EPWM16_BASE, period, dt_bb, EPWM_DC_TRIP_TRIPIN3);
+    /* EPWM16: Buck/Boost leg 2 -- A(GPIO52 pin96) buck, B(GPIO55 pin100) boost */
+    EPWM_ConfigBuckBoost(EPWM16_BASE, period, period, EPWM_DC_TRIP_TRIPIN3);
 
     /* -------------------------------------------------------------------
      * DC BALANCER

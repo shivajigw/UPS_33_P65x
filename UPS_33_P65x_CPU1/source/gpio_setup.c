@@ -199,13 +199,13 @@ void GPIO_Setup(void)
      * CONTACTOR / SWITCH CONTROL OUTPUTS  (active-high unless noted)
      * ======================================================================= */
     GPIO_setPinConfig(GPIO_86_GPIO86); GPIO_setDirectionMode(86U, GPIO_DIR_MODE_OUT);
-    GPIO_writePin(86U, 0U);  /* pin 156 – DO Input Contactor Control          */
+    GPIO_writePin(86U, 1U);  /* pin 156 - input contactor OFF (active-low)    */
 
     GPIO_setPinConfig(GPIO_62_GPIO62); GPIO_setDirectionMode(62U, GPIO_DIR_MODE_OUT);
     GPIO_writePin(62U, 0U);  /* pin 108 – DO Output Contactor Control         */
 
     GPIO_setPinConfig(GPIO_85_GPIO85); GPIO_setDirectionMode(85U, GPIO_DIR_MODE_OUT);
-    GPIO_writePin(85U, 0U);  /* pin 155 – DO Soft-start Contactor Control     */
+    GPIO_writePin(85U, 1U);  /* pin 155 - soft-start contactor OFF (active-low) */
 
     GPIO_setPinConfig(GPIO_48_GPIO48); GPIO_setDirectionMode(48U, GPIO_DIR_MODE_OUT);
     GPIO_writePin(48U, 0U);  /* pin 90  – DO Output STSW Control              */
@@ -268,7 +268,12 @@ void GPIO_Setup(void)
     GPIO_writePin(INV_BLOCK, 0U);   /* pin 1 - inverter PWM gate disabled */
 
     GPIO_setPinConfig(GPIO_38_GPIO38); GPIO_setDirectionMode(BB_BLOCK, GPIO_DIR_MODE_OUT);
-    GPIO_writePin(BB_BLOCK, 1U);    /* pin 85  - DO BB Block */
+    /* Same polarity as RECT_BLOCK/INV_BLOCK above: high enables the
+     * external PWM gate, low blocks it -- was previously the opposite
+     * convention here (low=enable), which meant the gate driver's own
+     * hardware interpretation of "enable" never matched what firmware
+     * thought it was asserting. */
+    GPIO_writePin(BB_BLOCK, 0U);    /* pin 85 - buck-boost PWM gate disabled */
 
     GPIO_setPinConfig(GPIO_30_GPIO30); GPIO_setDirectionMode(DCBAL_BLOCK, GPIO_DIR_MODE_OUT);
     GPIO_writePin(DCBAL_BLOCK, 1U); /* pin 79  - DO DCBal Block */
@@ -357,6 +362,12 @@ void GPIO_Setup_CPU2(void)
                                           SYSCTL_CPUSEL_CPU2);
     SysCtl_selectCPUForPeripheralInstance(SYSCTL_CPUSEL_SCIB,
                                           SYSCTL_CPUSEL_CPU2);
+    SysCtl_selectCPUForPeripheralInstance(SYSCTL_CPUSEL_CANA,
+                                          SYSCTL_CPUSEL_CPU2);
+    SysCtl_selectCPUForPeripheralInstance(SYSCTL_CPUSEL_MCANA,
+                                          SYSCTL_CPUSEL_CPU2);
+    SysCtl_selectCPUForPeripheralInstance(SYSCTL_CPUSEL_USBA,
+                                          SYSCTL_CPUSEL_CPU2);
     HWREG(DEVCFG_BASE + SYSCTL_O_CPUSEL5) |= SYSCTL_CPUSEL5_SCI_B;
     SysCtl_setPeripheralAccessControl(SYSCTL_ACCESS_SPIA,
                                       SYSCTL_ACCESS_CPUX,
@@ -365,6 +376,15 @@ void GPIO_Setup_CPU2(void)
                                       SYSCTL_ACCESS_CPUX,
                                       SYSCTL_ACCESS_FULL);
     SysCtl_setPeripheralAccessControl(SYSCTL_ACCESS_SCIB,
+                                      SYSCTL_ACCESS_CPUX,
+                                      SYSCTL_ACCESS_FULL);
+    SysCtl_setPeripheralAccessControl(SYSCTL_ACCESS_CANA,
+                                      SYSCTL_ACCESS_CPUX,
+                                      SYSCTL_ACCESS_FULL);
+    SysCtl_setPeripheralAccessControl(SYSCTL_ACCESS_MCANA,
+                                      SYSCTL_ACCESS_CPUX,
+                                      SYSCTL_ACCESS_FULL);
+    SysCtl_setPeripheralAccessControl(SYSCTL_ACCESS_USBA,
                                       SYSCTL_ACCESS_CPUX,
                                       SYSCTL_ACCESS_FULL);
 
@@ -416,6 +436,13 @@ void GPIO_Setup_CPU2(void)
     /* CAN FD Parallel: GPIO36(RX pin83), GPIO37(TX pin84) */
     GPIO_setControllerCore(36U,  GPIO_CORE_CPU2);
     GPIO_setControllerCore(37U,  GPIO_CORE_CPU2);
+
+    /* CPU2-owned power-stage control outputs. */
+    GPIO_setControllerCore(85U,  GPIO_CORE_CPU2);  /* rectifier SS */
+    GPIO_setControllerCore(86U,  GPIO_CORE_CPU2);  /* rectifier main */
+    GPIO_setControllerCore(34U,  GPIO_CORE_CPU2);  /* output contactor */
+    GPIO_setControllerCore(17U,  GPIO_CORE_CPU2);  /* bypass STSW 1 */
+    GPIO_setControllerCore(48U,  GPIO_CORE_CPU2);  /* bypass STSW 2 */
 
     /* GPIO72: CPU2 1 ms main ISR (ISR_CPU2_TIMER0) timing output */
     GPIO_setPinConfig(GPIO_72_GPIO72);

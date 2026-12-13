@@ -31,7 +31,9 @@
  * NTC conversion
  * ──────────────
  * NTC 5 kΩ @ 25 °C, B = 3470 K; 3.0 V supply, 1 kΩ pull-up.
- * Lookup table + linear interpolation (14 points, −10 °C to 120 °C).
+ * Analytic β-equation (matches AHF_P65x's NTC_ADC_to_Celsius() -- same
+ * part/divider), not a lookup table: avoids interpolation error and keeps
+ * extrapolating past the old table's -10/120°C clamp range.
  * IIR low-pass filter applied after conversion: α = 0.95 (τ ≈ 16 channels ×
  * ~62.5 µs × α/(1−α) ≈ 1 ms × 19 ≈ 19 ms per channel -- was ~600 ms before
  * the scan rate moved to ISR_EPWM1).
@@ -68,59 +70,37 @@
 #include "../include/system_params.h"
 #include "../include/ups_control.h"
 #include <string.h>
-
-/*============================================================================
- * NTC 5 kΩ LOOKUP TABLE
- * Source: β-equation (B=3470 K, R25=5 kΩ, Rpullup=1 kΩ, Vsupply=3.0 V)
- * verified against UPS_Inv_P65x hardware measurements.
- *
- * s_ntc_adc[i]  : 12-bit ADC count (ascending order = descending temperature)
- * s_ntc_temp[i] : Temperature × 10 in °C (i.e. 200 → 20.0 °C)
- * 14 breakpoints cover −10 °C to 120 °C.
- *===========================================================================*/
-static const uint16_t s_ntc_adc[14] = {
-     869U, 1133U, 1351U, 1597U, 1870U, 2157U, 2457U,
-    2758U, 3044U, 3304U, 3508U, 3687U, 3822U, 3918U
-};
-static const int16_t s_ntc_temp_c10[14] = {
-    1200, 1100, 1000, 900, 800, 700, 600,
-     500,  400,  300, 200, 100,   0, -100   /* °C × 10 */
-};
-#define NTC_TABLE_SIZE  14U
+#include <math.h>
 
 /*============================================================================
  * NTC_RawToTempC()
- * Convert 12-bit ADC count (ADCB11) to temperature in °C using the lookup
- * table and linear interpolation.  Returns clamped values for out-of-range.
+ * Convert 12-bit ADC count (ADCB11) to temperature in °C via the analytic
+ * β-equation -- matches AHF_P65x's NTC_ADC_to_Celsius() exactly (same part:
+ * NTC 5 kΩ @ 25°C, β=3470 K, 1 kΩ pull-up, 3.0 V divider supply -- same
+ * NTC_B_CONST/NTC_R25_OHM/NTC_T25_K/NTC_PULLUP_OHM/NTC_VSUPPLY_V constants
+ * already in system_params.h). Replaces the previous 14-point lookup table
+ * + linear interpolation: avoids interpolation error, and -- unlike the
+ * table's flat clamp at the endpoints -- keeps extrapolating smoothly past
+ * -10/120°C so a genuine extreme-overtemperature fault keeps tracking the
+ * real (if drifting) value instead of flatlining at the table edge.
+ *
+ * Open-circuit/disconnected-sensor detection: AHF's -99.0f sentinel fires
+ * when adc_v >= NTC_VSUPPLY_V (3.0 V), which can't happen on a 3.3 V ADC
+ * reference reading a divider fed from a 3.0 V rail unless the NTC leg is
+ * open (pulled to the 3.3 V ADC rail by the pull-up with no divider
+ * current) -- kept here unchanged.
  *===========================================================================*/
 static float NTC_RawToTempC(uint16_t raw)
 {
-    /* Table entries are sorted by ADC count (ascending).
-     * Higher count → lower temperature (larger NTC resistance → higher Vout). */
-    if(raw <= s_ntc_adc[0])
-    {
-        return 120.0f;   /* Hotter than table range — clamp at maximum         */
-    }
-    if(raw >= s_ntc_adc[NTC_TABLE_SIZE - 1U])
-    {
-        return -10.0f;   /* Colder than table range — clamp at minimum         */
-    }
+    float adc_v = (float)raw * ADC_SCALE_NTC_V;
+    float ntc_ohm, ln_ratio, temp_k;
 
-    /* Binary search for bracketing interval */
-    uint16_t lo = 0U;
-    uint16_t hi = NTC_TABLE_SIZE - 2U;
-    while(lo < hi)
-    {
-        uint16_t mid = (lo + hi + 1U) / 2U;
-        if(s_ntc_adc[mid] <= raw) { lo = mid; }
-        else                       { hi = mid - 1U; }
-    }
-    /* lo is now the lower bracket index: s_ntc_adc[lo] <= raw < s_ntc_adc[lo+1] */
-    float x0 = (float)s_ntc_adc[lo];
-    float x1 = (float)s_ntc_adc[lo + 1U];
-    float y0 = (float)s_ntc_temp_c10[lo]       * 0.1f;   /* °C */
-    float y1 = (float)s_ntc_temp_c10[lo + 1U]  * 0.1f;
-    return y0 + (y1 - y0) * (((float)raw - x0) / (x1 - x0));
+    if(adc_v >= NTC_VSUPPLY_V) { return -99.0f; } /* Open circuit / disconnected */
+
+    ntc_ohm  = adc_v * NTC_PULLUP_OHM / (NTC_VSUPPLY_V - adc_v);
+    ln_ratio = logf(ntc_ohm / NTC_R25_OHM);
+    temp_k   = 1.0f / (1.0f / NTC_T25_K + ln_ratio / NTC_B_CONST);
+    return temp_k - 273.15f;
 }
 
 /*============================================================================
@@ -230,13 +210,17 @@ void FanCtrl_UpdateDuty(FanCtrl_t *p)
     if(p->temp_C[TMUX_STSW_TEMP2]     > tmax) { tmax = p->temp_C[TMUX_STSW_TEMP2]; }
     p->temp_max_igbt_C = tmax;
 
-    /* Overall max (all 16 channels, for HMI display and fault logging)        */
-    float tmax_all = tmax;
-    for(ch = 0U; ch < (uint16_t)TMUX_NUM_CHANNELS; ch++)
+    /* Overall max (all 16 channels, for HMI display and fault logging) --
+     * also track which channel it came from (temp_max_all_ch), for the
+     * Modbus temp_max_ch register / Monitor dashboard. */
+    float tmax_all = p->temp_C[0];
+    uint16_t tmax_all_ch = 0U;
+    for(ch = 1U; ch < (uint16_t)TMUX_NUM_CHANNELS; ch++)
     {
-        if(p->temp_C[ch] > tmax_all) { tmax_all = p->temp_C[ch]; }
+        if(p->temp_C[ch] > tmax_all) { tmax_all = p->temp_C[ch]; tmax_all_ch = ch; }
     }
-    p->temp_max_all_C = tmax_all;
+    p->temp_max_all_C  = tmax_all;
+    p->temp_max_all_ch = tmax_all_ch;
 
     /* ---------------------------------------------------------------------- *
      * Step 2: Compute load percentage                                          *

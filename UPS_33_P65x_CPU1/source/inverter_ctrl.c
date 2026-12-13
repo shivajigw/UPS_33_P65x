@@ -52,6 +52,23 @@ extern RectifierCtrl_t g_rect;
 #define TWO_PI_F (2.0f * PI_F)
 #define INV_SQRT3_F 0.57735027f
 
+/* POWER_MEAS_SINE_ANALYZER config, shared by Inverter_Init() (seed) and
+ * Inverter_Step() (reconfigure-on-rate-change) -- same values CPU2's
+ * metering.c uses for its own analyzer instances (METER_SA_THRESHOLD_V/
+ * METER_MAX_FREQ_HZ/METER_MIN_FREQ_HZ). */
+#define INV_SA_THRESHOLD_V  2.0f
+#define INV_SA_MAX_FREQ_HZ  70.0f
+#define INV_SA_MIN_FREQ_HZ  40.0f
+
+/* check_fast_grid_fail() (UPS_Inv_P65x sm_inv.c:371-398) constants --
+ * FAST_GRID_FAIL_LEVEL is unitless (pu); FAST_GRID_FAIL_DELAY_S is the
+ * real-world ~5 ms target behind ref's own "50 ticks @ ~100us" (its
+ * comment), converted to this port's own tick count from the live ISR
+ * period rather than copying the raw tick count (ref's period doesn't
+ * match this port's, which also varies with Fsw/update-mode). */
+#define FAST_GRID_FAIL_LEVEL   0.17f
+#define FAST_GRID_FAIL_DELAY_S 0.005f
+
 #define SOGI_K_F                 1.41421356f
 #define SOGI_FLL_GAMMA_F         2000.0f
 #define SOGI_FLL_GAMMA_S2_F      5.0f
@@ -471,11 +488,41 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
 {
     memset(p, 0, sizeof(InverterCtrl_t));
 
-    p->vout_ref_amp_V = vout_ref_amp_V;
+    p->vout_ref_amp_V        = vout_ref_amp_V;
+    p->vout_ref_amp_target_V = vout_ref_amp_V;  /* no ramp needed at boot */
     p->vout_freq_hz   = freq_hz;
 
     /* Initial sample period at default switching frequency (updated each ISR) */
     p->Ts = 1.0f / (2.0f * (float)SW_FREQ_DEFAULT_HZ);  /* 1/(2×8kHz)=62.5µs */
+
+    /* Matches ref's own initializer (sm_inv.c:147,
+     * filtered_three_phase_rectified_voltage = 0.5f) -- starting the fast
+     * grid-fail filter mid-scale, not at 0, avoids a spurious trip on the
+     * very first tick before real samples arrive. */
+    p->filt_rect_v_pu = 0.5f;
+
+    /* RMS voltage analyzers (sa_vout/sa_vbyp/sa_vinv) -- memset() above
+     * only zeroes accumulator state, not a valid config (nSamplesMin/Max/
+     * emaFilterMultiplier must come from POWER_MEAS_SINE_ANALYZER_config(),
+     * same as CPU2's Meter_Init()). Seeded here at the default rate;
+     * Inverter_Step()'s own rate-change check reconfigures immediately on
+     * its first call if the live rate differs. */
+    {
+        float init_rate_hz = (1.0f / p->Ts) / 3.0f;
+        uint16_t j;
+        for(j = 0U; j < 3U; j++)
+        {
+            POWER_MEAS_SINE_ANALYZER_reset(&p->sa_vout[j]);
+            POWER_MEAS_SINE_ANALYZER_config(&p->sa_vout[j], init_rate_hz,
+                INV_SA_THRESHOLD_V, INV_SA_MAX_FREQ_HZ, INV_SA_MIN_FREQ_HZ);
+            POWER_MEAS_SINE_ANALYZER_reset(&p->sa_vbyp[j]);
+            POWER_MEAS_SINE_ANALYZER_config(&p->sa_vbyp[j], init_rate_hz,
+                INV_SA_THRESHOLD_V, INV_SA_MAX_FREQ_HZ, INV_SA_MIN_FREQ_HZ);
+            POWER_MEAS_SINE_ANALYZER_reset(&p->sa_vinv[j]);
+            POWER_MEAS_SINE_ANALYZER_config(&p->sa_vinv[j], init_rate_hz,
+                INV_SA_THRESHOLD_V, INV_SA_MAX_FREQ_HZ, INV_SA_MIN_FREQ_HZ);
+        }
+    }
 
     /* Voltage outer loop PI per phase: BW ~200 Hz.
      * ki depends on Ts — here initialised at default Fsw; adapt if Fsw changes. */
@@ -521,47 +568,50 @@ void Inverter_Init(InverterCtrl_t *p, float vout_ref_amp_V, float freq_hz)
 
     /* ADALINE harmonic compensator slots (active: 3,5,7,11,13).
      * μ is frequency-independent — no retuning needed when Fsw changes.
-     * Lower orders get higher learning rates (they carry more energy).
+     * All orders default to mu=0.1; Modbus supplies a common override.
      * lim_vals: per-order weight clamp, matching UPS_Inv_P65x's
      * harmonic_controller() call-site limits for orders 3,5,7 (0.2,0.2,0.1);
      * orders 9/11/13 aren't in ref (9 is disabled here anyway, 11/13 are
      * this port's own extension) so they reuse the 7th-order limit as a
      * conservative floor.                                                   */
     uint16_t orders[HARM_NUM_ORDERS]   = {3U, 5U, 7U, 9U, 11U, 13U};
-    float    mu_vals[HARM_NUM_ORDERS]  = {0.3f, 0.25f, 0.2f, 0.15f, 0.1f, 0.08f};
     float    lim_vals[HARM_NUM_ORDERS] = {0.2f, 0.2f, 0.1f, 0.1f, 0.1f, 0.1f};
     uint32_t i;
     for(i = 0U; i < HARM_NUM_ORDERS; i++)
     {
-        p->harm_u[i].order = orders[i];  p->harm_u[i].mu = mu_vals[i];  p->harm_u[i].lim = lim_vals[i];
+        p->harm_u[i].order = orders[i];  p->harm_u[i].mu = 0.1f;  p->harm_u[i].lim = lim_vals[i];
         p->harm_u[i].W_sin = 0.0f;       p->harm_u[i].W_cos = 0.0f;
-        p->harm_v[i].order = orders[i];  p->harm_v[i].mu = mu_vals[i];  p->harm_v[i].lim = lim_vals[i];
+        p->harm_v[i].order = orders[i];  p->harm_v[i].mu = 0.1f;  p->harm_v[i].lim = lim_vals[i];
         p->harm_v[i].W_sin = 0.0f;       p->harm_v[i].W_cos = 0.0f;
-        p->harm_w[i].order = orders[i];  p->harm_w[i].mu = mu_vals[i];  p->harm_w[i].lim = lim_vals[i];
+        p->harm_w[i].order = orders[i];  p->harm_w[i].mu = 0.1f;  p->harm_w[i].lim = lim_vals[i];
         p->harm_w[i].W_sin = 0.0f;       p->harm_w[i].W_cos = 0.0f;
     }
     p->harm_enable = HARM_ENABLE_MASK_DEFAULT;
 
     p->vff_gain            = 0.0f;
     p->harm_gain           = 1.0f;
+    /* Compiled fallback matches the previous fixed INV_BRIDGE_CURR_FULLSCALE_A
+     * constant -- unchanged behavior until recalibrated via Modbus for this
+     * board's actual current transducer rating. */
+    p->bridge_curr_fullscale_A = INV_BRIDGE_CURR_FULLSCALE_A;
+    p->output_v_fullscale_V = OUTPUT_VOLT_FULLSCALE_V;
+    p->inv_v_fullscale_V    = INV_VOLT_FULLSCALE_V;
+    p->bypass_v_fullscale_V = BYPASS_VOLT_FULLSCALE_V;
     p->iff_gain            = 0.0f;
     p->iz_gain             = 0.0f;
     p->invc_gain           = 0.0f;
-    p->share_delta_gain    = 0.0f;
+    /* Ref's GDELTAI (parallel current-sharing feedforward) has a fixed
+     * nonzero default, unlike iff/iz/invc/line_drop above which ref itself
+     * leaves at 0 pending a persisted register (isr.c:75, GDELTAI=1.0f). */
+    p->share_delta_gain    = 1.0f;
     p->line_drop_gain      = 0.0f;
     p->bypass_vtrack_V     = 0.0f;
     p->retransfer_v_diff_V = 15.0f;
     p->sync_phase_rad      = 0.0f;
-    p->sync_lock_rad       = 0.05f;
+    p->sync_lock_rad       = 0.05f;   /* ~3 deg default margin */
     p->retransfer_ovlp_ms  = 20U;
     p->transfer_delay_ms   = 50U;
     p->async_xfer_delay_ms = 0U;
-
-    /* Bypass sync PI: output is a frequency correction ΔHz (added to nominal) */
-    p->sync_pi.kp     = 0.5f;
-    p->sync_pi.ki     = 0.05f;
-    p->sync_pi.out_min = -2.0f;   /* Maximum −2 Hz pull */
-    p->sync_pi.out_max =  2.0f;   /* Maximum +2 Hz push */
 
     p->gv_pos_id_pi.kp = kp_v;
     p->gv_pos_id_pi.ki = ki_v;
@@ -601,7 +651,6 @@ void Inverter_RescaleGains(InverterCtrl_t *p)
     p->gv_pos_id_pi.ki *= ratio;  p->gv_pos_iq_pi.ki *= ratio;
     p->gv_neg_id_pi.ki *= ratio;  p->gv_neg_iq_pi.ki *= ratio;
     p->gi_id_pi.ki *= ratio;  p->gi_iq_pi.ki *= ratio;
-    p->sync_pi.ki *= ratio;
     p->bypass_pll.pi.ki     *= ratio;
     p->bypass_pll.slew_rate *= ratio;
 }
@@ -671,32 +720,108 @@ void Inverter_Step(InverterCtrl_t *p)
     p->vout_freq_hz   = p->bypass_freq_hz;
 
     /* -------------------------------------------------------------------
-     * Step 1b: Exponential decaying-peak tracking for voltage protection.
-     * peak = max(|v|, α × peak_prev),  α = 0.998
-     * At 16 kHz, α^n ≈ e^(−n/500) → decays roughly 200 ms from peak to
-     * 1/e.  Safe to compare in the 1 ms ISR without zero-crossing errors.
-     * Bypass peak tracking is done here too so a single loop covers all.
+     * Step 1b: One-cycle RMS voltage measurement for protection/transfer
+     * sync, via TI's POWER_MEAS_SINE_ANALYZER (same library CPU2's
+     * metering.c already uses for display) -- matches ref exactly
+     * (UPS_Inv_P65x's Output_Volt/Bypass_Volt/transfer-sync diff are all
+     * genuine one-cycle RMS: vInvRms, vOutputRms, vBypassRms, never a
+     * decaying peak hold). Replaces the old PEAK_DECAY_ALPHA scheme, which
+     * had no ref counterpart at all.
+     *
+     * Phase calls are staggered one-per-tick (s_rms_phase round-robin),
+     * same reasoning as metering.c's own 3-way stagger ("lighten the
+     * ISR") -- analyzer_rate_hz is this ISR's real call rate / 3 to match.
+     * Re-`_config()`'d whenever that rate changes (Fsw/update-mode), same
+     * as metering.c's own reconfigure-on-rate-change logic. */
+    {
+        static uint16_t s_rms_phase = 0U;
+        static float    s_last_isr_rate_hz = 0.0f;
+        float isr_rate_hz = 1.0f / p->Ts;
+        uint16_t ph = s_rms_phase;
+
+        if(fabsf(isr_rate_hz - s_last_isr_rate_hz) > 1.0f)
+        {
+            float analyzer_rate_hz = isr_rate_hz / 3.0f;
+            uint16_t j;
+            for(j = 0U; j < 3U; j++)
+            {
+                POWER_MEAS_SINE_ANALYZER_config(&p->sa_vout[j], analyzer_rate_hz,
+                    INV_SA_THRESHOLD_V, INV_SA_MAX_FREQ_HZ, INV_SA_MIN_FREQ_HZ);
+                POWER_MEAS_SINE_ANALYZER_config(&p->sa_vinv[j], analyzer_rate_hz,
+                    INV_SA_THRESHOLD_V, INV_SA_MAX_FREQ_HZ, INV_SA_MIN_FREQ_HZ);
+                POWER_MEAS_SINE_ANALYZER_config(&p->sa_vbyp[j], analyzer_rate_hz,
+                    INV_SA_THRESHOLD_V, INV_SA_MAX_FREQ_HZ, INV_SA_MIN_FREQ_HZ);
+            }
+            s_last_isr_rate_hz = isr_rate_hz;
+        }
+
+        if(ph == 0U)      { p->sa_vout[0].v = p->vout_V.a; }
+        else if(ph == 1U) { p->sa_vout[1].v = p->vout_V.b; }
+        else              { p->sa_vout[2].v = p->vout_V.c; }
+        POWER_MEAS_SINE_ANALYZER_run(&p->sa_vout[ph]);
+
+        if(ph == 0U)      { p->sa_vinv[0].v = p->vinv_V.a; }
+        else if(ph == 1U) { p->sa_vinv[1].v = p->vinv_V.b; }
+        else              { p->sa_vinv[2].v = p->vinv_V.c; }
+        POWER_MEAS_SINE_ANALYZER_run(&p->sa_vinv[ph]);
+
+        if(ph == 0U)      { p->sa_vbyp[0].v = g_adc_shadow.vbypass_r_V; }
+        else if(ph == 1U) { p->sa_vbyp[1].v = g_adc_shadow.vbypass_y_V; }
+        else              { p->sa_vbyp[2].v = g_adc_shadow.vbypass_b_V; }
+        POWER_MEAS_SINE_ANALYZER_run(&p->sa_vbyp[ph]);
+
+        s_rms_phase = (ph >= 2U) ? 0U : (ph + 1U);
+    }
+
+    /* -------------------------------------------------------------------
+     * Step 1c: Fast grid-fail anti-islanding trip -- test_mode==3 only.
+     * Matches ref's check_fast_grid_fail() (sm_inv.c:371-398), called
+     * unconditionally every ISR tick only in grid-export mode (sm_inv.c's
+     * check_sm(): `if(TEST_MODE==3) check_fast_grid_fail(); else
+     * SW1.Fast_Output_Fail=0;`). Senses the grid/load-side samples
+     * (vout_V, same source as sa_vout above) directly -- a fast rectified
+     * three-phase average with a quick IIR filter (0.98/0.02), NOT RMS
+     * and NOT the old decaying peak hold; deliberately much faster than
+     * the normal UV/OV debounce, since losing grid sync needs a quick
+     * trip for anti-islanding.
+     *
+     * Deviation from ref, noted rather than silently matched: ref only
+     * clears SW1.Fast_Output_Fail once its slower Output_Volt.OK_Flag is
+     * also true (sm_inv.c:394) -- but that OK_Flag there is on the SAME
+     * load-side source as this fast filter. This port's own slower check
+     * (Prot_CheckOutputVoltage()) deliberately uses the bridge side
+     * (sa_vinv) in both modes, so there is no matching load-side OK
+     * state to gate on here. Clearing on this filter's own recovery
+     * (filt_rect_v_pu >= FAST_GRID_FAIL_LEVEL) instead keeps this check
+     * self-contained without pulling in a mismatched signal.
      * ------------------------------------------------------------------ */
-#define PEAK_DECAY_ALPHA    0.998f
-    float vabs;
-    vabs = fabsf(p->vout_V.a);
-    p->vout_peak_u_V = (vabs > PEAK_DECAY_ALPHA * p->vout_peak_u_V) ?
-                        vabs : PEAK_DECAY_ALPHA * p->vout_peak_u_V;
-    vabs = fabsf(p->vout_V.b);
-    p->vout_peak_v_V = (vabs > PEAK_DECAY_ALPHA * p->vout_peak_v_V) ?
-                        vabs : PEAK_DECAY_ALPHA * p->vout_peak_v_V;
-    vabs = fabsf(p->vout_V.c);
-    p->vout_peak_w_V = (vabs > PEAK_DECAY_ALPHA * p->vout_peak_w_V) ?
-                        vabs : PEAK_DECAY_ALPHA * p->vout_peak_w_V;
-    vabs = fabsf(g_adc_shadow.vbypass_r_V);
-    p->vbyp_peak_r_V = (vabs > PEAK_DECAY_ALPHA * p->vbyp_peak_r_V) ?
-                        vabs : PEAK_DECAY_ALPHA * p->vbyp_peak_r_V;
-    vabs = fabsf(g_adc_shadow.vbypass_y_V);
-    p->vbyp_peak_y_V = (vabs > PEAK_DECAY_ALPHA * p->vbyp_peak_y_V) ?
-                        vabs : PEAK_DECAY_ALPHA * p->vbyp_peak_y_V;
-    vabs = fabsf(g_adc_shadow.vbypass_b_V);
-    p->vbyp_peak_b_V = (vabs > PEAK_DECAY_ALPHA * p->vbyp_peak_b_V) ?
-                        vabs : PEAK_DECAY_ALPHA * p->vbyp_peak_b_V;
+    if(p->test_mode == 3U)
+    {
+        float rect_avg_pu = (fabsf(p->vout_V.a) + fabsf(p->vout_V.b) +
+                              fabsf(p->vout_V.c)) / (3.0f * p->output_v_fullscale_V);
+        p->filt_rect_v_pu += 0.02f * (rect_avg_pu - p->filt_rect_v_pu);
+
+        if(p->filt_rect_v_pu < FAST_GRID_FAIL_LEVEL)
+        {
+            uint32_t fail_delay_ticks = (uint32_t)(FAST_GRID_FAIL_DELAY_S / p->Ts);
+            if(fail_delay_ticks == 0UL) { fail_delay_ticks = 1UL; }
+            if(++p->fast_grid_fail_count >= fail_delay_ticks)
+            {
+                p->fast_grid_fail_count = 0UL;
+                p->fast_grid_fail = 1U;
+            }
+        }
+        else
+        {
+            p->fast_grid_fail_count = 0UL;
+            p->fast_grid_fail       = 0U;
+        }
+    }
+    else if(p->fast_grid_fail != 0U)
+    {
+        p->fast_grid_fail_count = 0UL;
+        p->fast_grid_fail       = 0U;
+    }
 
     /* -------------------------------------------------------------------
      * Step 2: Generate output voltage references (sinusoidal)
@@ -711,7 +836,10 @@ void Inverter_Step(InverterCtrl_t *p)
     p->vout_cos = cosf(p->vout_angle);
 
     {
-        float ref_amp = p->vout_ref_amp_V + p->bypass_vtrack_V;
+        /* A10: vout_ss_pu ramps the base target only -- bypass_vtrack_V is
+         * a separate small trim correction for pre-transfer amplitude
+         * matching, not part of the startup walk-in. */
+        float ref_amp = (p->vout_ref_amp_V * p->vout_ss_pu) + p->bypass_vtrack_V;
         if(ref_amp < 0.0f) { ref_amp = 0.0f; }
         /* Reference d-axis convention: phase A is cos(theta), with the
          * remaining phases shifted by +/-120 degrees. */
@@ -750,10 +878,16 @@ void Inverter_Step(InverterCtrl_t *p)
 
     /* UPS_Inv-style positive/negative sequence dq voltage control */
     {
-        float ref_amp = p->vout_ref_amp_V + p->bypass_vtrack_V;
+        /* A10: ramped base target, same vout_ss_pu scaling as the
+         * diagnostic ref_amp above -- feeds both the PI's own reference
+         * (ref_pu) and the feed-forward term's base (op_ref_pu), matching
+         * ref's single ramped OP_V_SS_pu feeding both its PI error and its
+         * own feed-forward (GVFF) the same way. */
+        float ss_vout_ref_amp_V = p->vout_ref_amp_V * p->vout_ss_pu;
+        float ref_amp = ss_vout_ref_amp_V + p->bypass_vtrack_V;
         if(ref_amp < 1.0f) { ref_amp = 1.0f; }
-        float op_ref_pu = p->vout_ref_amp_V / (float)INV_VOLT_FULLSCALE_V;
-        float ref_pu = ref_amp / (float)INV_VOLT_FULLSCALE_V;
+        float op_ref_pu = ss_vout_ref_amp_V / p->inv_v_fullscale_V;
+        float ref_pu = ref_amp / p->inv_v_fullscale_V;
         float zero_cmd = 0.0f;
         Vec3ph_t mod_abc;
 
@@ -776,11 +910,11 @@ void Inverter_Step(InverterCtrl_t *p)
 
             p->vcmd_pos_dq.d = PI_Step(&p->gi_id_pi,
                                (id_ref_A - p->filt_iout_pos_d) / (float)OUTPUT_CURR_FULLSCALE_A)
-                               - (p->filt_vout_pos_d / (float)INV_VOLT_FULLSCALE_V) *
+                               - (p->filt_vout_pos_d / p->inv_v_fullscale_V) *
                                  (float)GRID_EXPORT_VFF_GAIN;
             p->vcmd_pos_dq.q = PI_Step(&p->gi_iq_pi,
                                (iq_ref_A - p->filt_iout_pos_q) / (float)OUTPUT_CURR_FULLSCALE_A)
-                               - (p->filt_vout_pos_q / (float)INV_VOLT_FULLSCALE_V) *
+                               - (p->filt_vout_pos_q / p->inv_v_fullscale_V) *
                                  (float)GRID_EXPORT_VFF_GAIN;
             p->vcmd_neg_dq.d = 0.0f;
             p->vcmd_neg_dq.q = 0.0f;
@@ -791,7 +925,7 @@ void Inverter_Step(InverterCtrl_t *p)
              * peak voltage divided by VINV_MAX_SENSE_VOLTS and multiplied
              * by the reference's fixed 2.15 modulator gain.  Instantaneous
              * DC-rail feedback is deliberately excluded from open loop. */
-            float mod_target = (ref_amp / (float)INV_VOLT_FULLSCALE_V) * 2.15f;
+            float mod_target = (ref_amp / p->inv_v_fullscale_V) * 2.15f;
             if(mod_target > 0.95f) { mod_target = 0.95f; }
             if(mod_target < 0.0f)  { mod_target = 0.0f; }
 
@@ -842,13 +976,13 @@ void Inverter_Step(InverterCtrl_t *p)
             if(delta_neg.q < -0.03f) delta_neg.q = -0.03f;
 
             p->vcmd_pos_dq.d = PI_Step(&p->gv_pos_id_pi,
-                ref_pu + delta_pos.d + p->vinv_dq_pos_V.d / (float)INV_VOLT_FULLSCALE_V);
+                ref_pu + delta_pos.d + p->vinv_dq_pos_V.d / p->inv_v_fullscale_V);
             p->vcmd_pos_dq.q = PI_Step(&p->gv_pos_iq_pi,
-                p->q_ref_pu + delta_pos.q + p->vinv_dq_pos_V.q / (float)INV_VOLT_FULLSCALE_V);
+                p->q_ref_pu + delta_pos.q + p->vinv_dq_pos_V.q / p->inv_v_fullscale_V);
             p->vcmd_neg_dq.d = PI_Step(&p->gv_neg_id_pi,
-                delta_neg.d + p->filt_vinv_neg_d / (float)INV_VOLT_FULLSCALE_V);
+                delta_neg.d + p->filt_vinv_neg_d / p->inv_v_fullscale_V);
             p->vcmd_neg_dq.q = PI_Step(&p->gv_neg_iq_pi,
-                delta_neg.q + p->filt_vinv_neg_q / (float)INV_VOLT_FULLSCALE_V);
+                delta_neg.q + p->filt_vinv_neg_q / p->inv_v_fullscale_V);
         }
 
         if(p->test_mode != 3U)
@@ -995,9 +1129,9 @@ void Inverter_Step(InverterCtrl_t *p)
 void Inverter_AdaptiveStep(InverterCtrl_t *p)
 {
     /* Use inverter phase voltage error like UPS_Inv harmonic path. */
-    float eu = p->vinv_V.a / (float)INV_VOLT_FULLSCALE_V;
-    float ev = p->vinv_V.b / (float)INV_VOLT_FULLSCALE_V;
-    float ew = p->vinv_V.c / (float)INV_VOLT_FULLSCALE_V;
+    float eu = p->vinv_V.a / p->inv_v_fullscale_V;
+    float ev = p->vinv_V.b / p->inv_v_fullscale_V;
+    float ew = p->vinv_V.c / p->inv_v_fullscale_V;
 
     float harm_u = 0.0f, harm_v = 0.0f, harm_w = 0.0f;
 
@@ -1055,6 +1189,7 @@ void Inverter_Enable(InverterCtrl_t *p)
     p->enabled  = 1U;
     p->open_loop_mod_amp = 0.0f;
     p->vff_gain = 0.0f;   /* A8: restart soft ramp each enable */
+    p->vout_ss_pu = 0.0f; /* A10: restart voltage-reference soft-start ramp */
     p->q_ref_pu = 0.0f;   /* A9: restart Q ramp each enable    */
     p->active_pwr_ref_kW     = 0.0f;  /* Restart grid-export power ramps  */
     p->reactive_pwr_ref_kvar = 0.0f;  /* each enable, same as q_ref_pu    */
@@ -1093,7 +1228,6 @@ void Inverter_Disable(InverterCtrl_t *p)
     p->vc_prev.a = 0.0f;
     p->vc_prev.b = 0.0f;
     p->vc_prev.c = 0.0f;
-    p->sync_pi.integrator = 0.0f;
     SogiPll_Init(&p->bypass_pll, TWO_PI_F * GRID_FREQ_NOM_HZ, p->Ts);
 }
 
@@ -1121,9 +1255,9 @@ void Inverter_BypassTrackStep(InverterCtrl_t *p, uint16_t track_enable)
 
     if(track_enable)
     {
-        float signed_diff = ((p->vout_peak_u_V - p->vbyp_peak_r_V) +
-                             (p->vout_peak_v_V - p->vbyp_peak_y_V) +
-                             (p->vout_peak_w_V - p->vbyp_peak_b_V)) / 3.0f;
+        float signed_diff = ((p->sa_vout[0].vRms - p->sa_vbyp[0].vRms) +
+                             (p->sa_vout[1].vRms - p->sa_vbyp[1].vRms) +
+                             (p->sa_vout[2].vRms - p->sa_vbyp[2].vRms)) / 3.0f;
         if(signed_diff < 0.0f)
         {
             p->bypass_vtrack_V += track_step_V;
@@ -1168,8 +1302,47 @@ void Inverter_BypassTrackStep(InverterCtrl_t *p, uint16_t track_enable)
 #define Q_REF_RAMP_RATE_PER_MS      0.00016f  /* 0.00001 pu/call @ 16 kHz  */
 #define PWR_REF_RAMP_RATE_KW_PER_MS  0.016f   /* 0.001 kW/call @ 16 kHz    */
 #define PWR_REF_RAMP_RATE_KVAR_PER_MS 0.016f  /* 0.001 kvar/call @ 16 kHz  */
+/* A10: reaches 1.0 in ~5 s -- matches ref's actual OP_V_SS_pu walk-in rate
+ * (see ups_control.h's vout_ss_pu comment): ref's 0.0001-pu step runs in
+ * check_inv_trip(), which only fires on 1 of a 5-slot round-robin
+ * (time_slot==2) at ref's own ~100us ISR base rate -- i.e. once every
+ * 500us, not every ISR tick -- giving 0.0001/500us = 0.2/s, ~5 s to reach
+ * 1.0, not the ~1 s a naive every-tick reading would suggest. Always
+ * ramps toward 1.0, never retreats (unlike vff_gain/q_ref_pu, which track
+ * a settable target) -- there's no "target" here, just always walk in to
+ * full scale once enabled, matching ref exactly. */
+#define VOUT_SS_RAMP_RATE_PER_MS    0.0002f
+/* A11: bidirectional reference-tracking ramp, same ~5 s full-fullscale
+ * rate as A10 above (both are ref's same OP_Vref_pu/Set_OP_Vref_pu
+ * mechanism, just one targeting 1.0 fixed and the other a live target) --
+ * lets vout_ref_amp_V smoothly follow vout_ref_amp_target_V (up OR down)
+ * whenever the Modbus-commanded reference changes while already running,
+ * e.g. parallel modules tracking a common reference adjusted via HMI.
+ * Runs unconditionally, independent of enable state or vout_ss_pu's own
+ * walk-in. */
+#define VOUT_REF_RAMP_RATE_V_PER_MS(p) ((p)->inv_v_fullscale_V * 0.0002f)
 void Inverter_RampStep(InverterCtrl_t *p)
 {
+    if(p->vout_ss_pu < 1.0f)
+    {
+        p->vout_ss_pu += VOUT_SS_RAMP_RATE_PER_MS;
+        if(p->vout_ss_pu > 1.0f) { p->vout_ss_pu = 1.0f; }
+    }
+
+    {
+        float rate = VOUT_REF_RAMP_RATE_V_PER_MS(p);
+        if(p->vout_ref_amp_V < p->vout_ref_amp_target_V)
+        {
+            p->vout_ref_amp_V += rate;
+            if(p->vout_ref_amp_V > p->vout_ref_amp_target_V) { p->vout_ref_amp_V = p->vout_ref_amp_target_V; }
+        }
+        else if(p->vout_ref_amp_V > p->vout_ref_amp_target_V)
+        {
+            p->vout_ref_amp_V -= rate;
+            if(p->vout_ref_amp_V < p->vout_ref_amp_target_V) { p->vout_ref_amp_V = p->vout_ref_amp_target_V; }
+        }
+    }
+
     if(p->vff_gain < p->vff_target)
     {
         p->vff_gain += VFF_RAMP_RATE_PER_MS;
@@ -1217,45 +1390,93 @@ void Inverter_RampStep(InverterCtrl_t *p)
 /* ============================================================================
  * Inverter_BypassSyncStep()  –  Called in ISR_EPWM1 when bypass_sync_req=1
  *
- * Tracks bypass voltage angle using a single-phase SPLL on the R-phase bypass
- * voltage (ADCA6), then drives a frequency-correction PI to pull the inverter
- * output angle toward the bypass angle.  When the phase error stays within
- * ±0.05 rad (≈3°) for 50 ms (SYNC_LOCK_TICKS × Ts), bypass_synced is set.
+ * Tracks bypass voltage angle using a single-phase SPLL (bypass_pll) on the
+ * R-phase bypass voltage (ADCA6). Matches UPS_Inv_P65x exactly: ref applies
+ * NO phase-correction loop on top of the PLL at all -- its SOGI-PLL's own
+ * tracked angle (pll.theta) is used directly as the output angle
+ * (isr.h:1713, angleSPLL_radians = pll.theta), and the bypass-sync "ready"
+ * flag (SW1.Sync_ok, sm_inv.c:668-687) is gated purely on the PLL's own
+ * internal lock flag (pll.locked, a vq_error threshold inside the SOGI-PLL
+ * itself) with an asymmetric debounce: 1 s of continuous lock to set, 100 ms
+ * of continuous unlock to clear. There was previously a sync_pi PI
+ * controller here computing a phase-error-based Δf correction -- ref has
+ * no such loop; sync_pi was dead code (PI_Step was never called on it) and
+ * has been removed.
+ *
+ * sync_lock_rad (operator-settable, inv_sync_lock_range_deg) is kept and
+ * ANDed onto the lock decision below as an extra safety margin on top of
+ * ref's PLL-lock-only criterion -- a deliberate addition beyond the ref
+ * port, not something ref itself does.
+ *
+ * The separate output-vs-bypass voltage-magnitude agreement gate ref also
+ * requires before actually permitting a transfer (check_volt_difference(),
+ * sm_inv.c:459-474, sustained for ~50 samples) is handled elsewhere: the
+ * filtered per-phase diffs computed below (sync_filt_diff_u/v/w_V) are
+ * relayed to CPU2 and gated with a sustained ms-counter in
+ * bypass_sequencer.c (transfer_count_ms/retransfer_count_ms) -- already a
+ * faithful match, nothing to change there.
  *
  * Algorithm:
  *   1. Clarke αβ on bypass voltages (R/Y/B) → atan2(β, α) = bypass_angle_inst
  *   2. Low-pass track bypass_angle with IIR (avoids atan2 discontinuities
  *      by operating on the phase error Δθ, then integrating)
- *   3. Phase error e = wrap(vout_angle − bypass_angle, ±π)
- *   4. sync_pi(e) → Δf correction, applied to vout_freq_hz
- *   5. Lock detect: |e| < 0.05 rad for SYNC_LOCK_TICKS consecutive calls
- *   6. Once locked: freeze sync_pi integrator, set bypass_synced = 1
+ *   3. Residual phase error e = wrap(vout_angle − bypass_angle, ±π)
+ *   4. Lock debounce on (bypass_pll.locked && |e|<sync_lock_rad): 1 s
+ *      continuously true sets bypass_synced; 100 ms continuously false
+ *      (either condition) clears it.
  * ========================================================================== */
 
-/* Number of consecutive 2×Fsw ticks within lock window to declare sync.
- * At default 16 kHz: 800 ticks × 62.5 µs = 50 ms. */
-#define SYNC_LOCK_TICKS   800U
-#define SYNC_LOCK_RAD     0.05f    /* ≈ 3° phase window */
+/* Ref's SW1.Sync_ok debounce (sm_inv.c:668-687): 100 ticks at its own 10 ms
+ * task rate = 1 s continuous lock to set; 10 ticks = 100 ms continuous
+ * unlock to clear. Converted to real-time counts at this function's live
+ * per-call Ts (p->Ts) rather than a fixed tick count, since it runs every
+ * ISR_EPWM1 call and Ts varies with Fsw/update-mode (see file header). */
+#define SYNC_LOCK_CONFIRM_S    1.0f
+#define SYNC_UNLOCK_CONFIRM_S  0.1f
 
-static uint16_t s_sync_lock_count = 0U;
+static uint32_t s_sync_lock_count   = 0UL;
+static uint32_t s_sync_unlock_count = 0UL;
 
 void Inverter_BypassSyncStep(InverterCtrl_t *p)
 {
-    /* A5: Per-phase IIR voltage difference filtering (α=0.98, TC ≈ 25 ms at 16 kHz).
-     * Runs unconditionally — BypassTransferStep reads these fields at 1 ms rate.
-     * Converts peak-to-peak delta to RMS equivalent (×0.707) for a consistent
-     * comparison against the retransfer_v_diff_V threshold (set in Vrms).       */
+    /* A5: Per-phase IIR voltage difference filtering (α=0.98, TC ≈ 25 ms at
+     * 16 kHz). Runs unconditionally — BypassTransferStep reads these
+     * fields at 1 ms rate. Matches ref's check_volt_difference()
+     * (sm_inv.c:459-474) exactly: filters the RAW INSTANTANEOUS per-phase
+     * sample difference directly (same SYNC_FILT_ALPHA=0.98 ref itself
+     * uses) -- NOT RMS (that's a different, apparently display-only ref
+     * diff, dA_rms at sm_inv.c:1274) and NOT a decaying peak hold either.
+     *
+     * Ref computes TWO separate diffs here, and so do we:
+     *  - Transfer check:   |Voutput - Vbypass|  -> sync_filt_diff_u/v/w_V
+     *    (gates BYPASS_STATE_TRANSFER_TRACK in bypass_sequencer.c)
+     *  - Retransfer check: |Voutput + Vinv|     -> sync_retxfer_diff_u/v/w_V
+     *    (gates BYPASS_STATE_RETRANSFER_TRACK) -- PLUS, not minus: ref's
+     *    comment explains vOutput is ADC-inverted while vInv is not;
+     *    confirmed this port has the identical convention
+     *    (adc_setup.c: vout_u_V = -BipolarFromRaw(...), vinv_u_V =
+     *    BipolarFromRaw(...) unnegated) -- so the same + applies here. */
 #define SYNC_FILT_ALPHA  0.98f
     {
-        float inst_u = fabsf(p->vout_peak_u_V - p->vbyp_peak_r_V) * 0.70710678f;
-        float inst_v = fabsf(p->vout_peak_v_V - p->vbyp_peak_y_V) * 0.70710678f;
-        float inst_w = fabsf(p->vout_peak_w_V - p->vbyp_peak_b_V) * 0.70710678f;
+        float inst_u = fabsf(p->vout_V.a - g_adc_shadow.vbypass_r_V);
+        float inst_v = fabsf(p->vout_V.b - g_adc_shadow.vbypass_y_V);
+        float inst_w = fabsf(p->vout_V.c - g_adc_shadow.vbypass_b_V);
         p->sync_filt_diff_u_V = SYNC_FILT_ALPHA * p->sync_filt_diff_u_V +
                                 (1.0f - SYNC_FILT_ALPHA) * inst_u;
         p->sync_filt_diff_v_V = SYNC_FILT_ALPHA * p->sync_filt_diff_v_V +
                                 (1.0f - SYNC_FILT_ALPHA) * inst_v;
         p->sync_filt_diff_w_V = SYNC_FILT_ALPHA * p->sync_filt_diff_w_V +
                                 (1.0f - SYNC_FILT_ALPHA) * inst_w;
+
+        float retxfer_u = fabsf(p->vout_V.a + p->vinv_V.a);
+        float retxfer_v = fabsf(p->vout_V.b + p->vinv_V.b);
+        float retxfer_w = fabsf(p->vout_V.c + p->vinv_V.c);
+        p->sync_retxfer_diff_u_V = SYNC_FILT_ALPHA * p->sync_retxfer_diff_u_V +
+                                   (1.0f - SYNC_FILT_ALPHA) * retxfer_u;
+        p->sync_retxfer_diff_v_V = SYNC_FILT_ALPHA * p->sync_retxfer_diff_v_V +
+                                   (1.0f - SYNC_FILT_ALPHA) * retxfer_v;
+        p->sync_retxfer_diff_w_V = SYNC_FILT_ALPHA * p->sync_retxfer_diff_w_V +
+                                   (1.0f - SYNC_FILT_ALPHA) * retxfer_w;
     }
 
     /* A4: Bypass phase reversal detection.
@@ -1297,19 +1518,31 @@ void Inverter_BypassSyncStep(InverterCtrl_t *p)
     if(e < -PI_F) { e += TWO_PI_F; }
     p->sync_error_rad = e;
 
-    /* Step 5: Lock detection */
-    if(p->bypass_pll.locked && fabsf(e) < p->sync_lock_rad)
+    /* Step 4: Lock debounce -- ref's SW1.Sync_ok timing (asymmetric 1 s set /
+     * 100 ms clear), ANDed with the operator-settable phase margin
+     * (sync_lock_rad) as an extra safety check ref itself doesn't have. */
+    uint32_t lock_confirm_ticks   = (uint32_t)(SYNC_LOCK_CONFIRM_S   / p->Ts);
+    uint32_t unlock_confirm_ticks = (uint32_t)(SYNC_UNLOCK_CONFIRM_S / p->Ts);
+    if(lock_confirm_ticks   == 0UL) { lock_confirm_ticks   = 1UL; }
+    if(unlock_confirm_ticks == 0UL) { unlock_confirm_ticks = 1UL; }
+
+    if(p->bypass_pll.locked && (fabsf(e) < p->sync_lock_rad))
     {
-        s_sync_lock_count++;
-        if(s_sync_lock_count >= SYNC_LOCK_TICKS)
+        if(++s_sync_lock_count >= lock_confirm_ticks)
         {
-            p->bypass_synced   = 1U;
-            s_sync_lock_count  = 0U;
+            s_sync_lock_count   = 0UL;
+            p->bypass_synced    = 1U;
+            s_sync_unlock_count = 0UL;
         }
     }
     else
     {
-        s_sync_lock_count = 0U;
+        s_sync_lock_count = 0UL;
+        if(++s_sync_unlock_count >= unlock_confirm_ticks)
+        {
+            s_sync_unlock_count = 0UL;
+            p->bypass_synced    = 0U;
+        }
     }
 }
 
@@ -1324,12 +1557,26 @@ void Inverter_BypassSyncStep(InverterCtrl_t *p)
  *   op_v_pos_iq_kp/ki/out_max/out_min → positive-sequence q-axis voltage loop
  *   op_v_pos_id_kp/ki/out_max/out_min → positive-sequence d-axis voltage loop
  *   inv_voltage_ref_V (RMS)           → vout_ref_amp_V (peak = V × √2)
- *   inv_sync_freq_diff_hz             → sync_pi out_max / out_min
+ *   inv_sync_lock_range_deg           → sync_lock_rad (bypass-sync phase margin)
  *   inv_harm_enable                   → harm_enable bitfield
+ *
+ * inv_sync_freq_diff_hz (ipc_shared.h) is RESERVED, no longer consumed --
+ * it fed the removed sync_pi frequency-correction PI (see
+ * Inverter_BypassSyncStep()'s header comment), which had no ref/
+ * UPS_Inv_P65x counterpart. inv_sync_lock_range_deg is kept and wired to
+ * sync_lock_rad deliberately, as an extra safety margin layered on top of
+ * ref's PLL-lock-only criterion -- not itself a ref port.
  * ========================================================================== */
 void Inverter_ApplyParams(InverterCtrl_t *p, const volatile Cpu2ToCpu1_t *par)
 {
     float kp, ki, out_max, out_min;
+
+    /* Transducer full-scale calibration -- see ups_control.h's field
+     * comments. Falls back to the compiled default set in Inverter_Init()
+     * if these registers are still 0 (uncalibrated). */
+    if(par->output_v_fullscale_V > 0.0f) { p->output_v_fullscale_V = par->output_v_fullscale_V; }
+    if(par->inv_v_fullscale_V    > 0.0f) { p->inv_v_fullscale_V    = par->inv_v_fullscale_V; }
+    if(par->bypass_v_fullscale_V > 0.0f) { p->bypass_v_fullscale_V = par->bypass_v_fullscale_V; }
 
     /* --- Positive-sequence q-axis voltage loop -------------------------- */
     kp      = par->op_v_pos_iq_kp;
@@ -1373,10 +1620,14 @@ void Inverter_ApplyParams(InverterCtrl_t *p, const volatile Cpu2ToCpu1_t *par)
         p->gv_neg_id_pi.out_max = out_max;  p->gv_neg_id_pi.out_min = out_min;
     }
 
-    /* --- Output voltage reference (RMS → peak) --------------------------- */
+    /* --- Output voltage reference (RMS → peak) ---------------------------
+     * Only the TARGET moves here -- Inverter_RampStep() ramps the live
+     * vout_ref_amp_V toward it (both up and down), so a Modbus-commanded
+     * change (e.g. parallel modules tracking a common HMI-adjusted
+     * reference) never steps the real output instantly. */
     if(par->inv_voltage_ref_V > 0.0f)
     {
-        p->vout_ref_amp_V = par->inv_voltage_ref_V * 1.41421356f;
+        p->vout_ref_amp_target_V = par->inv_voltage_ref_V * 1.41421356f;
     }
 
     if(par->inv_g_vff >= 0.0f)         { p->vff_target = par->inv_g_vff; } /* A8: ramp to new target */
@@ -1411,13 +1662,6 @@ void Inverter_ApplyParams(InverterCtrl_t *p, const volatile Cpu2ToCpu1_t *par)
     if(par->inv_async_xfer_delay_ms > 0U)
     {
         p->async_xfer_delay_ms = par->inv_async_xfer_delay_ms;
-    }
-
-    /* --- Bypass sync PI frequency correction limits ---------------------- */
-    if(par->inv_sync_freq_diff_hz > 0.0f)
-    {
-        p->sync_pi.out_max =  par->inv_sync_freq_diff_hz;
-        p->sync_pi.out_min = -par->inv_sync_freq_diff_hz;
     }
 
     /* --- Harmonic compensation per-harmonic enable bitfield -------------- */

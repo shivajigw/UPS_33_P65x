@@ -32,7 +32,7 @@
 3,Inv User,27,30,0x001E,3,Active,out_uv_delay,uint16_t,R/W,Yes,"Output UV trip delay (ms, def 100)"
 3,Inv User,27,31,0x001F,4,Active,out_ov_delay,uint16_t,R/W,Yes,"Output OV trip delay (ms, def 100)"
 3,Inv User,27,32,0x0020,5,Active,out_ok_voltage,uint16_t,R/W,Yes,"Output OK level (V × 10, def 2300)"
-3,Inv User,27,33,0x0021,6,Active,out_ok_delay,uint16_t,R/W,Yes,"Output OK confirm delay (ms, def 100)"
+3,Inv User,27,33,0x0021,6,Active,out_ok_delay,uint16_t,R/W,Yes,"Output OK confirm delay (ms, def 1000)"
 3,Inv User,27,34,0x0022,7,Active,out_voltage_ref,uint16_t,R/W,Yes,Output voltage reference (V × 10)
 3,Inv User,27,35,0x0023,8,Active,bypass_uv,uint16_t,R/W,Yes,"Bypass UV level (V × 10, def 1800)"
 3,Inv User,27,36,0x0024,9,Active,bypass_ov,uint16_t,R/W,Yes,"Bypass OV level (V × 10, def 2800)"
@@ -533,64 +533,69 @@
 17,Rect PID,495,527,0x020F,32,Active,batt_i.kd,int16_t,R/W,Yes,Derivative gain    (×0.001)
 17,Rect PID,495,528,0x0210,33,Active,batt_i.out_max,int16_t,R/W,Yes,"Output upper clamp (×0.001, typically +1000)"
 17,Rect PID,495,529,0x0211,34,Active,batt_i.out_min,int16_t,R/W,Yes,"Output lower clamp (×0.001, typically -1000)"
-18,Rect Op Mode,530,530,0x0212,0,Active,open_loop,uint16_t,R/W,Yes,
-18,Rect Op Mode,530,531,0x0213,1,Active,dg_mode,uint16_t,R/W,Yes,
-18,Rect Op Mode,530,532,0x0214,2,Active,export_power_mode,uint16_t,R/W,Yes,
-18,Rect Op Mode,530,533,0x0215,3,Struct reserved/padding,reserved_field_3,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-18,Rect Op Mode,530,534,0x0216,4,Struct reserved/padding,reserved_field_4,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-18,Rect Op Mode,530,535,0x0217,5,Struct reserved/padding,reserved_field_5,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-18,Rect Op Mode,530,536,0x0218,6,Struct reserved/padding,reserved_field_6,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-18,Rect Op Mode,530,537,0x0219,7,Struct reserved/padding,reserved_field_7,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-18,Rect Op Mode,530,538,0x021A,8,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-18,Rect Op Mode,530,539,0x021B,9,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-18,Rect Op Mode,530,540,0x021C,10,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-18,Rect Op Mode,530,541,0x021D,11,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-18,Rect Op Mode,530,542,0x021E,12,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-18,Rect Op Mode,530,543,0x021F,13,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-18,Rect Op Mode,530,544,0x0220,14,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-18,Rect Op Mode,530,545,0x0221,15,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-18,Rect Op Mode,530,546,0x0222,16,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-18,Rect Op Mode,530,547,0x0223,17,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-19,Rect Expert,548,548,0x0224,0,Active,sw_freq_rect,uint16_t,R/W,Yes,"Rectifier switching freq (Hz, direct)"
-19,Rect Expert,548,549,0x0225,1,Active,sw_freq_charger,uint16_t,R/W,Yes,"Charger switching freq (Hz, direct)"
-19,Rect Expert,548,550,0x0226,2,Active,sw_freq_booster,uint16_t,R/W,Yes,"Booster switching freq (Hz, direct)"
-19,Rect Expert,548,551,0x0227,3,Active,sampling_freq,uint16_t,R/W,Yes,"Control sampling freq (Hz, direct)"
-19,Rect Expert,548,552,0x0228,4,Active,dead_band,uint16_t,R/W,Yes,"Gate dead-band (ns, direct)"
-19,Rect Expert,548,553,0x0229,5,Active,reactive_pwr_ref,int16_t,R/W,Yes,"Reactive power ref (kVAr × 10, signed)"
-19,Rect Expert,548,554,0x022A,6,Active,active_pwr_ref,int16_t,R/W,Yes,"Active power ref (kW × 10, signed)"
-19,Rect Expert,548,555,0x022B,7,Active,peak_curr_limit,uint16_t,R/W,Yes,Rectifier peak current limit (A × 10)
-19,Rect Expert,548,556,0x022C,8,Active,boost_peak_curr_limit,uint16_t,R/W,Yes,Boost peak current limit (A × 10)
-19,Rect Expert,548,557,0x022D,9,Active,dc_voltage_ref,uint16_t,R/W,Yes,DC bus voltage reference (V × 10)
-19,Rect Expert,548,558,0x022E,10,Active,boost_voltage_ref,uint16_t,R/W,Yes,Boost output voltage reference (V×10)
-19,Rect Expert,548,559,0x022F,11,Active,buck_to_boost_v,uint16_t,R/W,Yes,DC voltage: BUCK → BOOST switch (V×10)
-19,Rect Expert,548,560,0x0230,12,Active,boost_to_buck_v,uint16_t,R/W,Yes,DC voltage: BOOST → BUCK switch (V×10)
-19,Rect Expert,548,561,0x0231,13,Active,rated_current,uint16_t,R/W,Yes,Rectifier rated current (A × 10)
-19,Rect Expert,548,562,0x0232,14,Active,g_hc,int16_t,R/W,Yes,Harmonic compensator gain (×0.001)
-19,Rect Expert,548,563,0x0233,15,Active,g_recc,int16_t,R/W,Yes,Rectifier controller gain (×0.001)
-19,Rect Expert,548,564,0x0234,16,Active,g_vff,int16_t,R/W,Yes,Voltage feed-forward gain (×0.001)
-19,Rect Expert,548,565,0x0235,17,Active,g_iz,int16_t,R/W,Yes,Zero-sequence current gain (×0.001)
-19,Rect Expert,548,566,0x0236,18,Active,rect_curr_ref_limit,uint16_t,R/W,Yes,Rectifier current ref limit (A × 10)
-19,Rect Expert,548,567,0x0237,19,Active,rect_rev_pwr_threshold,int16_t,R/W,Yes,"Reverse power threshold (kW×10, signed)"
-19,Rect Expert,548,568,0x0238,20,Active,rect_rev_pwr_trip_dly,uint16_t,R/W,Yes,Reverse power trip delay (ms)
-19,Rect Expert,548,569,0x0239,21,Struct reserved/padding,reserved_field_21,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,570,0x023A,22,Struct reserved/padding,reserved_field_22,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,571,0x023B,23,Struct reserved/padding,reserved_field_23,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,572,0x023C,24,Struct reserved/padding,reserved_field_24,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,573,0x023D,25,Struct reserved/padding,reserved_field_25,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,574,0x023E,26,Struct reserved/padding,reserved_field_26,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,575,0x023F,27,Struct reserved/padding,reserved_field_27,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,576,0x0240,28,Struct reserved/padding,reserved_field_28,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,577,0x0241,29,Struct reserved/padding,reserved_field_29,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,578,0x0242,30,Struct reserved/padding,reserved_field_30,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,579,0x0243,31,Struct reserved/padding,reserved_field_31,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,580,0x0244,32,Struct reserved/padding,reserved_field_32,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
-19,Rect Expert,548,581,0x0245,33,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-19,Rect Expert,548,582,0x0246,34,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-19,Rect Expert,548,583,0x0247,35,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-19,Rect Expert,548,584,0x0248,36,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-19,Rect Expert,548,585,0x0249,37,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-19,Rect Expert,548,586,0x024A,38,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-19,Rect Expert,548,587,0x024B,39,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-19,Rect Expert,548,588,0x024C,40,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-19,Rect Expert,548,589,0x024D,41,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
-19,Rect Expert,548,590,0x024E,42,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+17,Rect PID,495,530,0x0212,35,Active,boost_v.kp,int16_t,R/W,Yes,Proportional gain  (×0.001)
+17,Rect PID,495,531,0x0213,36,Active,boost_v.ki,int16_t,R/W,Yes,Integral gain      (×0.001)
+17,Rect PID,495,532,0x0214,37,Active,boost_v.kd,int16_t,R/W,Yes,Derivative gain    (×0.001)
+17,Rect PID,495,533,0x0215,38,Active,boost_v.out_max,int16_t,R/W,Yes,"Output upper clamp (×0.001, typically +1000)"
+17,Rect PID,495,534,0x0216,39,Active,boost_v.out_min,int16_t,R/W,Yes,"Output lower clamp (×0.001, typically -1000)"
+18,Rect Op Mode,535,535,0x0217,0,Active,open_loop,uint16_t,R/W,Yes,
+18,Rect Op Mode,535,536,0x0218,1,Active,dg_mode,uint16_t,R/W,Yes,
+18,Rect Op Mode,535,537,0x0219,2,Active,export_power_mode,uint16_t,R/W,Yes,
+18,Rect Op Mode,535,538,0x021A,3,Struct reserved/padding,reserved_field_3,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+18,Rect Op Mode,535,539,0x021B,4,Struct reserved/padding,reserved_field_4,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+18,Rect Op Mode,535,540,0x021C,5,Struct reserved/padding,reserved_field_5,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+18,Rect Op Mode,535,541,0x021D,6,Struct reserved/padding,reserved_field_6,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+18,Rect Op Mode,535,542,0x021E,7,Struct reserved/padding,reserved_field_7,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+18,Rect Op Mode,535,543,0x021F,8,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+18,Rect Op Mode,535,544,0x0220,9,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+18,Rect Op Mode,535,545,0x0221,10,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+18,Rect Op Mode,535,546,0x0222,11,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+18,Rect Op Mode,535,547,0x0223,12,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+18,Rect Op Mode,535,548,0x0224,13,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+18,Rect Op Mode,535,549,0x0225,14,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+18,Rect Op Mode,535,550,0x0226,15,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+18,Rect Op Mode,535,551,0x0227,16,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+18,Rect Op Mode,535,552,0x0228,17,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+19,Rect Expert,553,553,0x0229,0,Active,sw_freq_rect,uint16_t,R/W,Yes,"Rectifier switching freq (Hz, direct)"
+19,Rect Expert,553,554,0x022A,1,Active,sw_freq_charger,uint16_t,R/W,Yes,"Charger switching freq (Hz, direct)"
+19,Rect Expert,553,555,0x022B,2,Active,sw_freq_booster,uint16_t,R/W,Yes,"Booster switching freq (Hz, direct)"
+19,Rect Expert,553,556,0x022C,3,Active,sampling_freq,uint16_t,R/W,Yes,"Control sampling freq (Hz, direct)"
+19,Rect Expert,553,557,0x022D,4,Active,dead_band,uint16_t,R/W,Yes,"Gate dead-band (ns, direct)"
+19,Rect Expert,553,558,0x022E,5,Active,reactive_pwr_ref,int16_t,R/W,Yes,"Reactive power ref (kVAr × 10, signed)"
+19,Rect Expert,553,559,0x022F,6,Active,active_pwr_ref,int16_t,R/W,Yes,"Active power ref (kW × 10, signed)"
+19,Rect Expert,553,560,0x0230,7,Active,peak_curr_limit,uint16_t,R/W,Yes,Rectifier peak current limit (A × 10)
+19,Rect Expert,553,561,0x0231,8,Active,boost_peak_curr_limit,uint16_t,R/W,Yes,Boost peak current limit (A × 10)
+19,Rect Expert,553,562,0x0232,9,Active,dc_voltage_ref,uint16_t,R/W,Yes,DC bus voltage reference (V × 10)
+19,Rect Expert,553,563,0x0233,10,Active,boost_voltage_ref,uint16_t,R/W,Yes,Boost output voltage reference (V×10)
+19,Rect Expert,553,564,0x0234,11,Active,buck_to_boost_v,uint16_t,R/W,Yes,DC voltage: BUCK → BOOST switch (V×10)
+19,Rect Expert,553,565,0x0235,12,Active,boost_to_buck_v,uint16_t,R/W,Yes,DC voltage: BOOST → BUCK switch (V×10)
+19,Rect Expert,553,566,0x0236,13,Active,rated_current,uint16_t,R/W,Yes,Rectifier rated current (A × 10)
+19,Rect Expert,553,567,0x0237,14,Active,g_hc,int16_t,R/W,Yes,Harmonic compensator gain (×0.001)
+19,Rect Expert,553,568,0x0238,15,Active,g_recc,int16_t,R/W,Yes,Rectifier controller gain (×0.001)
+19,Rect Expert,553,569,0x0239,16,Active,g_vff,int16_t,R/W,Yes,Voltage feed-forward gain (×0.001)
+19,Rect Expert,553,570,0x023A,17,Active,g_iz,int16_t,R/W,Yes,Zero-sequence current gain (×0.001)
+19,Rect Expert,553,571,0x023B,18,Active,rect_curr_ref_limit,uint16_t,R/W,Yes,Rectifier current ref limit (A × 10)
+19,Rect Expert,553,572,0x023C,19,Active,rect_rev_pwr_threshold,int16_t,R/W,Yes,"Reverse power threshold (kW×10, signed)"
+19,Rect Expert,553,573,0x023D,20,Active,rect_rev_pwr_trip_dly,uint16_t,R/W,Yes,Reverse power trip delay (ms)
+19,Rect Expert,553,574,0x023E,21,Struct reserved/padding,reserved_field_21,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,575,0x023F,22,Struct reserved/padding,reserved_field_22,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,576,0x0240,23,Struct reserved/padding,reserved_field_23,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,577,0x0241,24,Struct reserved/padding,reserved_field_24,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,578,0x0242,25,Struct reserved/padding,reserved_field_25,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,579,0x0243,26,Struct reserved/padding,reserved_field_26,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,580,0x0244,27,Struct reserved/padding,reserved_field_27,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,581,0x0245,28,Struct reserved/padding,reserved_field_28,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,582,0x0246,29,Struct reserved/padding,reserved_field_29,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,583,0x0247,30,Struct reserved/padding,reserved_field_30,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,584,0x0248,31,Struct reserved/padding,reserved_field_31,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,585,0x0249,32,Struct reserved/padding,reserved_field_32,uint16_t,R/W,Yes,Mapped struct slot; stored in FRAM
+19,Rect Expert,553,586,0x024A,33,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+19,Rect Expert,553,587,0x024B,34,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+19,Rect Expert,553,588,0x024C,35,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+19,Rect Expert,553,589,0x024D,36,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+19,Rect Expert,553,590,0x024E,37,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+19,Rect Expert,553,591,0x024F,38,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+19,Rect Expert,553,592,0x0250,39,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+19,Rect Expert,553,593,0x0251,40,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+19,Rect Expert,553,594,0x0252,41,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"
+19,Rect Expert,553,595,0x0253,42,Trailing reserve,reserved,uint16_t,Writes ignored,No,"Reserved: reads 0, writes ignored"

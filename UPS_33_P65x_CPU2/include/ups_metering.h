@@ -91,6 +91,11 @@ typedef struct
     /* --- Battery --------------------------------------------------------- */
     float   vbatt_V;            /* Battery voltage (V)                       */
     float   ibatt_A;            /* Battery current (A, + charge)             */
+    /* Buck-boost bridge/inductor current -- a different physical sensor
+     * (ADCB4/CMPSS-5 on CPU1) than ibatt_A (battery terminal current). Not
+     * a sinusoidal AC quantity, so it's a direct passthrough like ibatt_A,
+     * not routed through the sine analyzer like ibridge_inv/rect above. */
+    float   ibridge_bb_A;       /* Buck-boost bridge current (A)             */
     float   batt_soc_pct;       /* Estimated battery SOC (%)                 */
     float   batt_power_kW;      /* Battery power (kW, + charging)            */
 
@@ -163,6 +168,15 @@ typedef enum
 /* Sequencer state names (for Modbus input register and HMI display) */
 extern const char * const SEQ_STATE_NAMES[SEQ_NUM_STATES];
 
+/* Live diagnostics exported through the HMI/Modbus input-register map. */
+SequencerState_t Seq_GetPreviousState(void);
+uint32_t Seq_GetStateTimeMs(void);
+uint16_t Seq_GetSystemOperatingMode(void);
+uint16_t Seq_GetConfiguredMode(void);
+uint16_t Seq_GetConfiguredModeFlags(void);
+uint16_t Seq_GetLastTransitionReason(void);
+uint32_t Seq_GetTripReasonFlags(void);
+
 /* CPU2 software-protection fault ownership. Stage-local faults stop only
  * their associated converter; faults without an unambiguous stage owner
  * remain system-wide and drive SEQ_FAULT. */
@@ -181,6 +195,25 @@ extern const char * const SEQ_STATE_NAMES[SEQ_NUM_STATES];
 #define CPU2_FAULT_INV_OT            (1UL << 12)
 #define CPU2_FAULT_BB_OT             (1UL << 13)
 #define CPU2_FAULT_DCBAL_OT          (1UL << 14)
+/* Rectifier precharge timeout (g_rectseq.precharge_fail_latched,
+ * rect_sequencer.c). Previously had no HMI-visible indication at all --
+ * only escalated the top-level sequencer to SEQ_FAULT, with no fault bit
+ * to explain why. Sticky, matching the latch's own semantics -- requires
+ * an explicit fault reset, same as the latch itself. */
+#define CPU2_FAULT_PRECHARGE_FAIL    (1UL << 15)
+/* Fast mains UV/OV (instantaneous Clarke-magnitude path, protection_logic.c's
+ * ProtLogic_Step(), ~fast_mains_fail_delay_ms confirm) -- set ALONGSIDE
+ * CPU2_FAULT_INPUT_OV/UV (the shared bit that actually gates the rectifier
+ * trip via CPU2_FAULT_RECT_LOCAL_MASK below), never instead of it, purely
+ * so the HMI/Monitor can tell which of the two independent checks (this
+ * fast one, or the slower RMS one) actually fired, and in which direction
+ * -- matches ref's UPS_Rect_P65x, which shows SW1.Fast_Input_Fail as its
+ * own separate status bit from Input_Volt.UV_Flag/OV_Flag (ref only has a
+ * fast UV equivalent; this port's own fast-OV addition gets the same
+ * separate-alarm treatment for consistency). Before this, all four cases
+ * (fast/slow x UV/OV) were indistinguishable on the HMI. */
+#define CPU2_FAULT_FAST_MAINS_UV     (1UL << 16)
+#define CPU2_FAULT_FAST_MAINS_OV     (1UL << 17)
 
 #define CPU2_FAULT_RECT_LOCAL_MASK  (CPU2_FAULT_INPUT_OV | CPU2_FAULT_INPUT_UV | \
                                      CPU2_FAULT_RECT_OT)

@@ -49,14 +49,9 @@ const char * const SEQ_STATE_NAMES[SEQ_NUM_STATES] = {
 };
 
 /* Timeout counters (in 1ms ticks) */
-/* SEQ_RECT_START_TIMEOUT_MS removed -- was a redundant outer backstop for
- * SEQ_RECT_STARTING, in case rect_sequencer.c itself hung and never
- * reported RECT_SEQ_RUNNING/RECT_SEQ_TRIP. Now that a precharge timeout
- * is a real, correctly-latched fault there (precharge_fail_latched,
- * RectSeqCtrl_t), rect_sequencer.c is guaranteed to reach one of those two
- * states within its own bounded worst case (~9.1s) -- matches
- * UPS_Rect_P65x, which has no equivalent outer watchdog either. */
-#define SEQ_INV_START_TIMEOUT_MS    2000U   /* Inverter must start in 2 s     */
+/* SEQ_RECT_START_TIMEOUT_MS removed. SEQ_RECT_STARTING now waits for the
+ * measurement-based CPU1 DC_BUS_OK qualification, matching UPS_Inv_P65x;
+ * inverter startup is independent of the rectifier sequencer state. */
 #define SEQ_XFER_TIMEOUT_MS          500U   /* Transfer must complete in 500ms */
 #define SEQ_SHUTDOWN_TIMEOUT_MS     3000U   /* Shutdown sequence 3 s          */
 
@@ -68,12 +63,16 @@ const char * const SEQ_STATE_NAMES[SEQ_NUM_STATES] = {
 #define BATT_SHUTDOWN_SOC_PCT        5.0f   /* Battery shutdown threshold     */
 
 static uint32_t s_state_timer_ms = 0U;     /* Time in current state (ms)     */
+static SequencerState_t s_previous_state = SEQ_INIT;
+static uint16_t s_last_transition_reason = MB_SEQ_REASON_NONE;
+static uint32_t s_trip_reason_flags = 0UL; /* HMI_TRIP_REASON_*; reset-cleared */
 static uint16_t s_start_cmd      = 0U;     /* Start UPS command from Modbus  */
 static uint16_t s_stop_cmd       = 0U;     /* Stop command                   */
 static uint16_t s_bypass_cmd     = 0U;     /* Manual bypass command          */
 static uint16_t s_reset_cmd      = 0U;     /* Fault reset command            */
 
 extern volatile uint16_t g_pending_cmd;
+extern SequencerState_t  g_seq_state;
 extern RectSeqCtrl_t     g_rectseq;
 extern void ProtLogic_ResetFaults(void);
 
@@ -90,6 +89,9 @@ extern void ProtLogic_ResetFaults(void);
 void Seq_Init(void)
 {
     s_state_timer_ms = 0U;
+    s_previous_state = SEQ_INIT;
+    s_last_transition_reason = MB_SEQ_REASON_NONE;
+    s_trip_reason_flags = 0UL;
     s_start_cmd      = 0U;
     s_stop_cmd       = 0U;
     s_bypass_cmd     = 0U;
@@ -104,6 +106,104 @@ void Seq_SetStopCmd(void)  { s_stop_cmd   = 1U; }
 void Seq_SetBypassCmd(void){ s_bypass_cmd = 1U; }
 void Seq_SetResetCmd(void) { s_reset_cmd  = 1U; }
 
+SequencerState_t Seq_GetPreviousState(void) { return s_previous_state; }
+uint32_t Seq_GetStateTimeMs(void) { return s_state_timer_ms; }
+
+uint16_t Seq_GetSystemOperatingMode(void)
+{
+    switch(g_seq_state)
+    {
+        case SEQ_INIT:          return MB_SYS_MODE_INITIALIZING;
+        case SEQ_IDLE:          return MB_SYS_MODE_STANDBY;
+        case SEQ_RECT_STARTING:
+        case SEQ_DC_BUS_OK:
+        case SEQ_INV_STARTING:  return MB_SYS_MODE_STARTING;
+        case SEQ_NORMAL:        return MB_SYS_MODE_ONLINE;
+        case SEQ_BATT_MODE:     return MB_SYS_MODE_BATTERY;
+        case SEQ_BYPASS:        return MB_SYS_MODE_BYPASS;
+        case SEQ_XFER_TO_INV:   return MB_SYS_MODE_XFER_TO_INV;
+        case SEQ_XFER_TO_BYP:   return MB_SYS_MODE_XFER_TO_BYP;
+        case SEQ_BATT_LOW:      return MB_SYS_MODE_BATTERY_LOW;
+        case SEQ_SHUTDOWN:      return MB_SYS_MODE_SHUTDOWN;
+        case SEQ_FAULT:
+        default:                return MB_SYS_MODE_FAULT;
+    }
+}
+
+uint16_t Seq_GetConfiguredModeFlags(void)
+{
+    return ((g_mb_op_mode.open_loop != 0U)   ? MB_CFG_MODE_FLAG_OPEN_LOOP   : 0U) |
+           ((g_mb_op_mode.stand_alone != 0U) ? MB_CFG_MODE_FLAG_STAND_ALONE : 0U) |
+           ((g_mb_op_mode.grid_tied != 0U)   ? MB_CFG_MODE_FLAG_GRID_TIED   : 0U) |
+           ((g_mb_op_mode.dg_mode != 0U)     ? MB_CFG_MODE_FLAG_DG          : 0U) |
+           ((g_mb_op_mode.di_mode != 0U)     ? MB_CFG_MODE_FLAG_DI          : 0U) |
+           ((g_mb_op_mode.smart_di_mode != 0U) ? MB_CFG_MODE_FLAG_SMART_DI  : 0U) |
+           ((g_mb_op_mode.dc_balancer != 0U) ? MB_CFG_MODE_FLAG_DC_BALANCER : 0U);
+}
+
+uint16_t Seq_GetConfiguredMode(void)
+{
+    uint16_t flags = Seq_GetConfiguredModeFlags();
+    switch(flags)
+    {
+        case MB_CFG_MODE_FLAG_OPEN_LOOP:   return MB_CFG_MODE_OPEN_LOOP;
+        case MB_CFG_MODE_FLAG_STAND_ALONE: return MB_CFG_MODE_STAND_ALONE;
+        case MB_CFG_MODE_FLAG_GRID_TIED:   return MB_CFG_MODE_GRID_TIED;
+        case MB_CFG_MODE_FLAG_DG:          return MB_CFG_MODE_DG;
+        case MB_CFG_MODE_FLAG_DI:          return MB_CFG_MODE_DI;
+        case MB_CFG_MODE_FLAG_SMART_DI:    return MB_CFG_MODE_SMART_DI;
+        case MB_CFG_MODE_FLAG_DC_BALANCER: return MB_CFG_MODE_DC_BALANCER;
+        default:                           return MB_CFG_MODE_INVALID;
+    }
+}
+
+uint16_t Seq_GetLastTransitionReason(void)
+{
+    return s_last_transition_reason;
+}
+
+uint32_t Seq_GetTripReasonFlags(void)
+{
+    return s_trip_reason_flags;
+}
+
+static uint16_t Seq_ClassifyTransition(SequencerState_t from,
+                                       SequencerState_t to,
+                                       uint32_t cpu1_status_flags,
+                                       uint16_t stop_was_pending)
+{
+    if((from == SEQ_XFER_TO_INV) && (to == SEQ_FAULT))
+        return MB_SEQ_REASON_TRANSFER_TIMEOUT;
+    if((from == SEQ_XFER_TO_BYP) && (to == SEQ_BYPASS))
+        return ((cpu1_status_flags & CPU1_STATUS_BYPASS_SYNC) != 0UL) ?
+               MB_SEQ_REASON_TRANSFER_COMPLETE : MB_SEQ_REASON_TRANSFER_TIMEOUT;
+    if(to == SEQ_FAULT) return MB_SEQ_REASON_FAULT;
+    if((from == SEQ_INIT) && (to == SEQ_IDLE)) return MB_SEQ_REASON_INIT_COMPLETE;
+    if((from == SEQ_IDLE) && (to == SEQ_RECT_STARTING)) return MB_SEQ_REASON_OPERATOR_START;
+    if((from == SEQ_RECT_STARTING) && (to == SEQ_DC_BUS_OK)) return MB_SEQ_REASON_RECTIFIER_READY;
+    if((from == SEQ_DC_BUS_OK) && (to == SEQ_INV_STARTING)) return MB_SEQ_REASON_DC_BUS_SETTLED;
+    if((from == SEQ_INV_STARTING) && (to == SEQ_NORMAL)) return MB_SEQ_REASON_INVERTER_READY;
+    if((from == SEQ_NORMAL) && (to == SEQ_BATT_MODE)) return MB_SEQ_REASON_GRID_LOST;
+    if((from == SEQ_BATT_MODE) && (to == SEQ_RECT_STARTING)) return MB_SEQ_REASON_GRID_RESTORED;
+    if((to == SEQ_XFER_TO_BYP) || (to == SEQ_XFER_TO_INV)) return MB_SEQ_REASON_BYPASS_REQUEST;
+    if((from == SEQ_XFER_TO_INV) && (to == SEQ_NORMAL))
+    {
+        return MB_SEQ_REASON_TRANSFER_COMPLETE;
+    }
+    if(to == SEQ_BATT_LOW) return MB_SEQ_REASON_BATTERY_LOW;
+    if((from == SEQ_BATT_LOW) && (to == SEQ_BATT_MODE)) return MB_SEQ_REASON_BATTERY_RECOVERED;
+    if((to == SEQ_SHUTDOWN) &&
+       ((from == SEQ_BATT_MODE) || (from == SEQ_BATT_LOW)))
+    {
+        return (stop_was_pending != 0U) ? MB_SEQ_REASON_OPERATOR_STOP :
+                                         MB_SEQ_REASON_BATTERY_CRITICAL;
+    }
+    if(to == SEQ_SHUTDOWN) return MB_SEQ_REASON_OPERATOR_STOP;
+    if((from == SEQ_SHUTDOWN) && (to == SEQ_IDLE)) return MB_SEQ_REASON_SHUTDOWN_COMPLETE;
+    if((from == SEQ_FAULT) && (to == SEQ_IDLE)) return MB_SEQ_REASON_FAULT_RESET;
+    return MB_SEQ_REASON_UNKNOWN;
+}
+
 /* ============================================================================
  * Seq_Step()  –  Called from ISR_CPU2_TIMER0 every 1 ms
  * ========================================================================== */
@@ -114,6 +214,7 @@ void Seq_Step(SequencerState_t *state,
               uint32_t             cpu2_fault_flags)
 {
     uint32_t local_cpu1_faults = cpu1->fault_flags & CPU1_FAULT_STAGE_LOCAL_MASK;
+    uint16_t stop_was_pending = s_stop_cmd;
     uint32_t local_cpu1_faults_ext = cpu1->fault_flags_ext & CPU1_FAULT2_STAGE_LOCAL_MASK;
     uint32_t global_cpu1_faults = cpu1->fault_flags & ~CPU1_FAULT_STAGE_LOCAL_MASK;
     uint32_t global_cpu1_faults_ext = cpu1->fault_flags_ext & ~CPU1_FAULT2_STAGE_LOCAL_MASK;
@@ -135,7 +236,9 @@ void Seq_Step(SequencerState_t *state,
      * reset must be handled outside the SEQ_FAULT case. */
     if(s_reset_cmd && ((local_cpu1_faults != 0UL) ||
                        (local_cpu1_faults_ext != 0UL) ||
-                       (local_cpu2_faults != 0UL)) &&
+                       (local_cpu2_faults != 0UL) ||
+                       (cpu1->trip_reason_flags != 0UL) ||
+                       (s_trip_reason_flags != 0UL)) &&
        (global_cpu1_faults == 0UL) &&
        (global_cpu1_faults_ext == 0UL) &&
        (global_cpu2_faults == 0UL) && (*state != SEQ_FAULT))
@@ -144,26 +247,38 @@ void Seq_Step(SequencerState_t *state,
         ProtLogic_ResetFaults();
         cpu2_fault_flags &= ~CPU2_FAULT_STAGE_LOCAL_MASK;
         local_cpu2_faults = 0UL;
+        s_trip_reason_flags = 0UL;
         local_reset_issued = 1U;
         cmd->cmd_fault_reset = 1U;
         g_pending_cmd = 1U;
     }
 
     /* -----------------------------------------------------------------------
-     * Autonomous rectifier + battery-charging policy -- runs every tick,
+     * Autonomous rectifier + battery-stage policy -- runs every tick,
      * independent of *state (except INIT/FAULT, where everything must stay
-     * off) and independent of the start/stop command below, which now only
-     * gates the inverter/output. The rectifier keeps the DC bus and battery
-     * maintained whenever grid is present -- even before Start is pressed
-     * and even after Stop -- and rect_sequencer.c's own WAIT_GRID state
-     * naturally holds (harmlessly) until grid is actually present/locked,
-     * so no separate grid-presence check is needed here. Buck-boost
-     * charging follows the DC bus the same way, excluded only while
-     * SEQ_BATT_MODE has it in DISCHARGE mode instead (driven by
-     * ApplyCpu2StageState() on CPU1, reacting to that seq_state).
-     * -------------------------------------------------------------------- */
-    if((*state != SEQ_INIT) && (*state != SEQ_FAULT) &&
-       (g_mb_op_mode.open_loop == 0U))
+     * off) and independent of the start/stop command below, which only gates
+     * the inverter/output.  Do not gate the rectifier request on
+     * g_mb_op_mode.open_loop or on a transient overall-sequencer state: that
+     * can clear enable_req for one CPU2 tick and make RectSeq_Step() enter
+     * ordinary IDLE even though mains is healthy.  The reference keeps the
+     * rectifier state machine alive and checks mains health in every active
+     * rectifier state; RectSeq_Step() does the equivalent here (WAIT_GRID,
+     * PRECHARGE, and RUNNING).
+     *
+     * Buck-boost ENABLE is isolated from the rectifier's own precharge
+     * state (g_rectseq.state) -- it used to require RECT_SEQ_RUNNING,
+     * which meant a rectifier-only fault (e.g. winding OT) left BB
+     * disabled too, even with zero BB-local fault bits set. Ref has no
+     * such dependency either: Booster_ON is driven purely by DC-bus
+     * voltage, never by SW1.REC_ON. Direction (CHARGE vs DISCHARGE) is
+     * fully autonomous now (BuckBoost_Step()'s DC-bus hysteresis selector
+     * on CPU1), so BB enable only needs to track the same top-level
+     * state gate the rectifier uses, not the rectifier's own sequencer
+     * state. SEQ_BATT_MODE is still excluded here only to avoid
+     * redundantly re-asserting cmd_start_bb every tick during that state
+     * -- ApplyCpu2StageState() on CPU1 already enables BB unconditionally
+     * for it. */
+    if((*state != SEQ_INIT) && (*state != SEQ_FAULT))
     {
         g_rectseq.enable_req = 1U;
         /* vdc_ref_V is deliberately NOT written here. Rectifier_Init() on
@@ -177,11 +292,11 @@ void Seq_Step(SequencerState_t *state,
          * overwriting whatever the operator set via Modbus within ~1ms.
          * The sequencer has no business competing with that path. */
 
-        if((*state != SEQ_BATT_MODE) && (g_rectseq.state == RECT_SEQ_RUNNING))
+        if(*state != SEQ_BATT_MODE)
         {
             cmd->cmd_start_bb        = 1U;
-            cmd->batt_chg_curr_ref_A = 10.0f;   /* Default charge current */
-            cmd->batt_chg_volt_ref_V = 552.0f;  /* CV charge voltage      */
+            /* Charge setpoints belong to the FRAM/Modbus parameter path.
+             * CPU1 selects float/boost voltage from those parameters. */
             g_pending_cmd = 1U;
         }
     }
@@ -228,28 +343,15 @@ void Seq_Step(SequencerState_t *state,
             break;
 
         /* ---------------------------------------------------------------
-         * RECT_STARTING: Rectifier PWM on, wait for DC bus to charge
+         * RECT_STARTING: Wait for the measured DC bus to be qualified
          * ------------------------------------------------------------- */
         case SEQ_RECT_STARTING:
-            /* rect_sequencer.c closes the SS then main contactor itself,
-             * gated on grid lock and the DC bus actually reaching its
-             * precharge threshold, then releases rectifier PWM -- its own
-             * RECT_SEQ_RUNNING/RECT_SEQ_TRIP state is the authoritative
-             * completion signal, not a raw vdc_total_V read here (which
-             * could cross DC_BUS_CHARGED_RATIO before the main contactor
-             * has even closed). No outer timeout needed here any more --
-             * a precharge timeout is now a real, correctly-latched fault
-             * inside rect_sequencer.c itself (precharge_fail_latched), so
-             * RECT_SEQ_TRIP is guaranteed within its own bounded worst
-             * case; this just has to notice it. */
-            /* Inverter test mode is an explicit no-power bench path. Treat
-             * the DC bus as qualified so the sequence can reach
-             * SEQ_INV_STARTING without grid/precharge. CPU1 publishes the
-             * matching DC_BUS_OK status qualification in test mode. */
-            if((g_mb_inv_user.test_mode == 1U) ||
-               ((g_mb_op_mode.open_loop != 0U) &&
-                ((cpu1->status_flags & CPU1_STATUS_DC_BUS_OK) != 0UL)) ||
-               (g_rectseq.state == RECT_SEQ_RUNNING))
+            /* UPS_Inv_P65x starts the inverter from its DC-bus OK flags and
+             * inverter-fault status; it does not require a rectifier-running
+             * indication. CPU1 owns the configured DC-OK threshold and only
+             * publishes this status after the measured bus is qualified.
+             * Fault gating remains authoritative in the common logic below. */
+            if((cpu1->status_flags & CPU1_STATUS_DC_BUS_OK) != 0UL)
             {
                 next_state = SEQ_DC_BUS_OK;
                 s_state_timer_ms = 0U;
@@ -289,15 +391,6 @@ void Seq_Step(SequencerState_t *state,
                  * (the policy above started it as soon as the DC bus came
                  * up, independent of the inverter) -- nothing to start here. */
                 next_state = SEQ_NORMAL;
-                s_state_timer_ms = 0U;
-            }
-            else if((g_mb_inv_user.test_mode != 1U) &&
-                    ((cpu1->fault_flags & CPU1_FAULT_INV_LOCAL_MASK) == 0UL) &&
-                    ((cpu1->fault_flags_ext & CPU1_FAULT2_WOUND_OT_INV) == 0UL) &&
-                    ((cpu2_fault_flags & CPU2_FAULT_INV_LOCAL_MASK) == 0UL) &&
-                    (s_state_timer_ms > SEQ_INV_START_TIMEOUT_MS))
-            {
-                next_state = SEQ_FAULT;
                 s_state_timer_ms = 0U;
             }
             break;
@@ -419,6 +512,7 @@ void Seq_Step(SequencerState_t *state,
             }
             else if(s_state_timer_ms > SEQ_XFER_TIMEOUT_MS)
             {
+                s_trip_reason_flags |= HMI_TRIP_REASON_XFER_TO_INV_TIMEOUT;
                 next_state = SEQ_FAULT;
             }
             break;
@@ -502,12 +596,26 @@ void Seq_Step(SequencerState_t *state,
                  * clearing FW1.Precharge_Fail (sm_rec.c) -- the one place
                  * this latch is allowed to clear. */
                 g_rectseq.precharge_fail_latched = 0U;
+                /* RectSeq_Step() ran earlier this tick, so it could not see
+                 * the cleared latch and remains in RECT_SEQ_TRIP.  Explicitly
+                 * re-arm the rectifier here; recovery must return through
+                 * mains qualification, never depend on a later stale TRIP /
+                 * IDLE interaction. */
+                g_rectseq.state        = RECT_SEQ_WAIT_GRID;
+                g_rectseq.timer_ms     = 0UL;
+                g_rectseq.grid_ok_ms   = 0UL;
+                g_rectseq.prechg_ok    = 0U;
+                g_rectseq.ss_con_cmd   = 1U;
+                g_rectseq.main_con_cmd = 1U;
+                g_rectseq.enable_req   = 1U;
+                s_trip_reason_flags = 0UL;
                 next_state = SEQ_IDLE;
                 s_state_timer_ms = 0U;
             }
             break;
 
         default:
+            s_trip_reason_flags |= HMI_TRIP_REASON_SEQ_INVALID_STATE;
             next_state = SEQ_FAULT;
             break;
     }
@@ -526,14 +634,17 @@ void Seq_Step(SequencerState_t *state,
     /* Battery OV/UV is mode-directional in the reference (UPS_Rect_P65x
      * sm_rec.c): the charger trip checks Batt_OV but never Batt_Low_Trip
      * (charging a low battery is the intended behavior), and the booster/
-     * discharge trip checks Batt_Low_Trip but never Batt_OV. *state ==
-     * SEQ_BATT_MODE is exactly what drives CPU1's g_bb into a discharge
-     * mode via ApplyCpu2StageState() (main_cpu1.c), so it doubles here as
-     * the charge/discharge selector without any extra IPC field. BB_OT is
-     * unconditional either way -- ref's FW1.BB_OT_Trip appears in both the
-     * charger (sm_rec.c:368) and booster (sm_rec.c:425) trip conditions. */
+     * discharge trip checks Batt_Low_Trip but never Batt_OV. g_bb's actual
+     * charge/discharge direction is now selected locally on CPU1 from the
+     * DC-bus hysteresis (BuckBoost_Step()'s automatic selector), not from
+     * *state == SEQ_BATT_MODE -- so the real mode is read back here via
+     * CPU1_STATUS_BB_DISCHARGE_MODE, a live (non-current-gated) mirror of
+     * g_bb.mode published in cpu1->status_flags. BB_OT is unconditional
+     * either way -- ref's FW1.BB_OT_Trip appears in both the charger
+     * (sm_rec.c:368) and booster (sm_rec.c:425) trip conditions. */
     {
-        uint32_t bb_batt_irrelevant = (*state == SEQ_BATT_MODE) ?
+        uint32_t bb_batt_irrelevant =
+            ((cpu1->status_flags & CPU1_STATUS_BB_DISCHARGE_MODE) != 0UL) ?
             CPU2_FAULT_BATT_OV : CPU2_FAULT_BATT_UV;
         if((local_reset_issued == 0U) &&
            (((cpu1->fault_flags & CPU1_FAULT_BB_LOCAL_MASK) != 0UL) ||
@@ -574,12 +685,20 @@ void Seq_Step(SequencerState_t *state,
           ((cpu2_fault_flags & CPU2_FAULT_RECT_LOCAL_MASK) == 0UL)))) &&
        *state != SEQ_FAULT && *state != SEQ_INIT)
     {
+        if(g_rectseq.precharge_fail_latched != 0U)
+        {
+            s_trip_reason_flags |= HMI_TRIP_REASON_RECT_PRECHARGE;
+        }
         next_state = SEQ_FAULT;
     }
 
     /* Publish sequencer state via IPC for CPU1 */
     if(next_state != *state)
     {
+        s_last_transition_reason = Seq_ClassifyTransition(*state, next_state,
+                                                          cpu1->status_flags,
+                                                          stop_was_pending);
+        s_previous_state = *state;
         s_state_timer_ms = 0U;
         *state = next_state;
         cmd->seq_state = (uint16_t)next_state;

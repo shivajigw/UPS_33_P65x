@@ -1,0 +1,35 @@
+Register,Function,Access,Name,Data Type,Scale/Word Order,Definition
+106,FC04,Read Only,System Operating Mode,uint16,Direct,"0=Initializing; 1=Standby; 2=Starting; 3=Online; 4=Battery; 5=Bypass; 6=Transfer to inverter; 7=Transfer to bypass; 8=Battery low; 9=Shutdown; 10=Fault"
+107,FC04,Read Only,Configured Control Mode,uint16,Direct,"0=Invalid or unselected; 1=Open loop; 2=Stand-alone; 3=Grid-tied; 4=DG; 5=DI; 6=Smart DI; 7=DC balancer"
+108,FC04,Read Only,Configured Mode Flags,uint16,Bit field,"b0=Open loop; b1=Stand-alone; b2=Grid-tied; b3=DG; b4=DI; b5=Smart DI; b6=DC balancer"
+109,FC04,Read Only,Previous Main Sequencer State,uint16,Direct,"0=Init; 1=Idle; 2=Rectifier starting; 3=DC bus OK; 4=Inverter starting; 5=Normal; 6=Battery mode; 7=Bypass; 8=Transfer to inverter; 9=Transfer to bypass; 10=Battery low; 11=Shutdown; 12=Fault"
+110,FC04,Read Only,Main State Time Low,uint16,Low word of uint32 milliseconds,Combine with register 111
+111,FC04,Read Only,Main State Time High,uint16,High word of uint32 milliseconds,"State time ms=(reg111<<16)|reg110"
+112,FC04,Read Only,Rectifier Sequencer State,uint16,Direct,"0=Idle; 1=Wait grid; 2=Precharge; 3=Close main; 4=PWM delay; 5=Running; 6=Trip"
+113,FC04,Read Only,Rectifier State Timer Low,uint16,Low word of uint32 milliseconds,Combine with register 114
+114,FC04,Read Only,Rectifier State Timer High,uint16,High word of uint32 milliseconds,"Timer ms=(reg114<<16)|reg113"
+115,FC04,Read Only,Grid Qualification Timer Low,uint16,Low word of uint32 milliseconds,Combine with register 116
+116,FC04,Read Only,Grid Qualification Timer High,uint16,High word of uint32 milliseconds,"Timer ms=(reg116<<16)|reg115"
+117,FC04,Read Only,Rectifier Sequencer Flags,uint16,Bit field,"b0=Enable request; b1=Soft-start contactor open command; b2=Main contactor open command; b3=Precharge OK; b4=Auto retry; b5=Precharge failure latched"
+118,FC04,Read Only,Static Switch State,uint16,Direct,"0=Open; 1=Closing; 2=Closed; 3=Opening; 4=Fault"
+119,FC04,Read Only,Bypass Sequencer State,uint16,Direct,"0=Idle; 1=Transfer track; 2=Transfer wait bus; 3=Held; 4=Retransfer track; 5=Retransfer wait bus; 6=Retransfer overlap"
+120,FC04,Read Only,Bypass Hold Reason,uint16,Direct,"0=None; 1=Overload; 2=Forced"
+121,FC04,Read Only,Static Switch Flags,uint16,Bit field,"b0=Transfer OK; b1=GPIO48 command; b2=Output contactor command; b3=Bypass command; b4=Bypass held; b5=Tracking enabled"
+122,FC04,Read Only,Static Switch Synchronization Error,int16,0.1 V per count,Signed transfer synchronization error
+123,FC04,Read Only,Bypass Transfer Counter,uint16,Milliseconds,Direct
+124,FC04,Read Only,Bypass Retransfer Counter,uint16,Milliseconds,Direct
+125,FC04,Read Only,Bypass Overlap Counter,uint16,Milliseconds,Direct
+126,FC04,Read Only,Parallel Bus Wait Counter,uint16,Milliseconds,Direct
+127,FC04,Read Only,Buck Boost Mode,uint16,Direct,"0=Idle; 1=Charge CC; 2=Charge CV; 3=Discharge; 4=Test; 5=Fault"
+128,FC04,Read Only,Buck Boost Hardware State,uint16,Direct,"0=Dead; 1=Buck; 2=Boost"
+129,FC04,Read Only,Battery Charge Phase,uint16,Direct,"0=CC; 1=Boost; 2=Float"
+130,FC04,Read Only,CPU1 Protection State,uint16,Direct,"0=Idle; 1=Armed; 2=Tripped; 3=Lockout"
+131,FC04,Read Only,Parallel Synchronization Phase,uint16,Direct,"0=Frequency acquire; 1=Phase lock"
+132,FC04,Read Only,Parallel Synchronization Flags,uint16,Bit field,"b0=Locked; b1=Parallel cable connected; b2=Carrier signal valid"
+133,FC04,Read Only,CPU2 Fault Flags High,uint16,CPU2 fault bits 31:16,High word; low word remains at register 3
+134,FC04,Read Only,CPU1 Extended Status Low,uint16,CPU1 extended status bits 15:0,Low word
+135,FC04,Read Only,CPU1 Extended Status High,uint16,CPU1 extended status bits 31:16,High word
+136,FC04,Read Only,Rectifier Qualification Flags,uint16,Bit field,"b0=Input voltage and frequency window OK; b1=PLL synchronization OK"
+137,FC04,Read Only,Last Main State Transition Reason,uint16,Direct,"0=None; 1=Initialization complete; 2=Operator start; 3=Rectifier ready; 4=DC bus settled; 5=Inverter ready; 6=Grid lost; 7=Grid restored; 8=Bypass or transfer request; 9=Transfer complete; 10=Transfer timeout; 11=Battery low; 12=Battery critical; 13=Battery recovered; 14=Operator stop; 15=Shutdown complete; 16=Fault; 17=Fault reset; 18=Unknown"
+138,FC04,Read Only,Latched Trip Reason Low,uint16,Trip reason bits 15:0,"b0=Reserved (inverter DC UV is live CPU1 status register 25 bit 8); b1=Rectifier precharge timeout; b2=Buck-boost battery OV; b3=Buck-boost battery UV; b4=Transfer to inverter timeout; b5=Invalid sequencer state"
+139,FC04,Read Only,Latched Trip Reason High,uint16,Trip reason bits 31:16,Reserved

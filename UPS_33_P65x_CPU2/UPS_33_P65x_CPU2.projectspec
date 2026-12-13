@@ -29,7 +29,7 @@
         name="UPS_33_P65x_CPU2"
         device="TMS320F28P650DK8"
         configurations="Debug,Release"
-        connection="common/targetdb/connections/TIXDS100v2_Connection.xml"
+        connection="common/targetdb/connections/TIXDS110_Connection.xml"
         toolChain="TI"
         linkerCommandFile="cmd/F28P65x_UPS33_CPU2.cmd"
         outputFormat="ELF"

@@ -5,7 +5,8 @@
  *
  * CPU2 owns the communication GPIOs after IPC handshake.
  * CPU1 configures all GPIOs at boot; CPU2 takes ownership via
- * GPIO_setControllerCore() calls here (called after IPC handshake).
+ * CPU1 assigns GPIO ownership; this file configures CPU2-side peripherals
+ * and their muxes.
  *
  * CPU2 communication peripherals:
  *   SCIB (GPIO14/11, GPIO51): HMI RS-485
@@ -55,53 +56,32 @@ void GPIO_Setup_CPU2(void)
                                           SYSCTL_ACCESS_CPUX);
 #endif
 
-    /* =========================================================================
-     * Transfer ownership of communication GPIOs to CPU2
-     * CPU1 has already set the mux/direction; CPU2 just takes master control.
-     * ======================================================================= */
+    /* GPIO ownership is assigned centrally by CPU1. */
 
     /* SCIB: GPIO14(TX pin6), GPIO11(RX pin2), GPIO51(485 DIR pin95) */
-    GPIO_setControllerCore(14U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(11U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(51U,  GPIO_CORE_CPU2);
 
 #ifdef __TI_COMPILER_VERSION__
     g_cpu2_scib_gpacsel2_readback = HWREG(GPIOCTRL_BASE + GPIO_O_GPACSEL2);
 #endif
 
     /* SCIA: GPIO12(TX pin4), GPIO13(RX pin5), GPIO53(485 DIR pin97) */
-    GPIO_setControllerCore(12U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(13U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(53U,  GPIO_CORE_CPU2);
 
     /* SPIA: GPIO54(MOSI pin98), GPIO59(MISO pin104), GPIO56(CLK pin101) */
-    GPIO_setControllerCore(54U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(59U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(56U,  GPIO_CORE_CPU2);
 
     /* Chip selects: GPIO57(FRAM pin102), GPIO50(RTC pin94) */
-    GPIO_setControllerCore(57U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(50U,  GPIO_CORE_CPU2);
 
     /* USB: GPIO42(DM pin130), GPIO43(DP pin131) */
-    GPIO_setControllerCore(42U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(43U,  GPIO_CORE_CPU2);
 
     /* CAN Display: GPIO58(RX pin103), GPIO71(TX pin136) */
-    GPIO_setControllerCore(58U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(71U,  GPIO_CORE_CPU2);
 
     /* CAN FD Parallel: GPIO36(RX pin83), GPIO37(TX pin84) */
-    GPIO_setControllerCore(36U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(37U,  GPIO_CORE_CPU2);
 
     /* Rectifier input contactors: GPIO85 (soft-start, RECT_SS_CON_GPIO),
      * GPIO86 (main, RECT_MAIN_CON_GPIO). CPU1 has already set direction/
      * mux (gpio_setup.c); the ported rectifier precharge sequencer
      * (rect_sequencer.c) now owns and drives these directly, matching the
      * same ownership-transfer pattern as the communication GPIOs above. */
-    GPIO_setControllerCore(85U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(86U,  GPIO_CORE_CPU2);
+    /* GPIO85/86 ownership is assigned by CPU1 during system GPIO setup. */
 
     /* Output contactor (GPIO34, OUTPUT_CON_GPIO) and bypass STSW (GPIO17/48,
      * BYP_STSW_GPIO1/2). CPU1 has already set direction/mux (gpio_setup.c);
@@ -111,9 +91,7 @@ void GPIO_Setup_CPU2(void)
      * transferred -- they stay CPU1-configured; bypass_sequencer.c reads
      * them directly (GPIO input reads are not core-gated on this device,
      * only writes/mux config are). */
-    GPIO_setControllerCore(34U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(17U,  GPIO_CORE_CPU2);
-    GPIO_setControllerCore(48U,  GPIO_CORE_CPU2);
+    /* GPIO34/17/48 ownership is assigned by CPU1 during system GPIO setup. */
 
     /* =========================================================================
      * CPU2 peripheral mux configuration (mirrors CPU1 gpio_setup.c values)

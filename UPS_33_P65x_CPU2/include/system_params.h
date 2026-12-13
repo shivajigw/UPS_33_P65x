@@ -28,6 +28,12 @@
 #define RECT_PRECHARGE_TIMEOUT_MS   6000UL   /* 6 s – precharge fault if exceeded */
 #define RECT_MAIN_CONT_DELAY_MS     100UL    /* Main contactor arc/settle delay   */
 #define RECT_PWM_DELAY_MS           2000UL   /* DC bus settle before PWM release  */
+/* How long RECT_SEQ_PWM_DELAY retries cmd_rect_pwm_enable waiting for CPU1's
+ * pwm_rect_enabled confirmation before giving up and tripping. Covers a
+ * one-shot command landing on a tick where a since-cleared CPU1-local fault
+ * was transiently true -- without this, that single missed tick left the
+ * sequencer claiming RECT_SEQ_RUNNING with no actual PWM, permanently. */
+#define RECT_PWM_ENABLE_CONFIRM_TIMEOUT_MS 500UL
 /* Precharge threshold/hold-time ARE Modbus-settable (g_mb_rect_user.ss_con_on_v,
  * g_mb_rect_alarm.precharge_holdoff_dly) -- these are just the fallback
  * defaults used when the register reads 0, matching the original

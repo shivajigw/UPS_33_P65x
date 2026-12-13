@@ -15,15 +15,15 @@
  *   EPWM1 SOCA (CTR=0 + CTR=PRD via ETSOCAMIX) → all SOCs (double-update)
  *   ADCA INT1 (SOC0 complete) → triggers CLA Task1
  *
- * CMPSS hardware OC trip (every module below uses BOTH COMPA [positive-half]
- * and COMPB [negative-half] on the same bridge-current pin):
+ * CMPSS hardware OC trip (both polarities except DC balance; inverter U
+ * uses CMPSS9 high and CMPSS4 low):
  *   CMPSS-2:  ADCB8  Rectifier Bridge Y
- *   CMPSS-4:  ADCA14 DC Balance Bridge
+ *   CMPSS-4:  high ADCA14 DC Balance; low ADCA7 Inverter U
  *   CMPSS-5:  ADCB4  Buck/Boost Bridge
  *   CMPSS-7:  ADCB7  Inverter Bridge V
  *   CMPSS-8:  ADCA8  Rectifier Bridge R (COMPA+COMPB both on ADCA8 -- NOT
  *             ADCA10/DC bus OV, see CMPSS_Setup() header for detail)
- *   CMPSS-9:  ADCA7  Inverter Bridge U
+ *   CMPSS-9:  high ADCA7 Inverter Bridge U (low unused)
  *   CMPSS-10: ADCC8  Rectifier Bridge B
  *   CMPSS-11: ADCC7  Inverter Bridge W
  *
@@ -217,7 +217,29 @@ static uint16_t DAC_DiagSelectRaw(uint16_t select)
         case DAC_DIAG_RECT_ID_REF_A:
             return DAC_DiagBipolarRaw(g_rect.id_ref_A, 200.0f);
         case DAC_DIAG_RECT_ID_A:
-            return DAC_DiagBipolarRaw(g_rect.iin_dq_A.d, 200.0f);
+            /* The actual current-loop feedback is bridge current, not
+             * input current -- see rectifier_ctrl.c's ibridge_dq_A. */
+            return DAC_DiagBipolarRaw(g_rect.ibridge_dq_A.d, 200.0f);
+        case DAC_DIAG_RECT_IQ_A:
+            return DAC_DiagBipolarRaw(g_rect.ibridge_dq_A.q, 200.0f);
+        case DAC_DIAG_RECT_ID_PI_OUT:
+            return DAC_DiagBipolarRaw(g_rect.id_pi.output, 1.0f);
+        case DAC_DIAG_RECT_IQ_PI_OUT:
+            return DAC_DiagBipolarRaw(g_rect.iq_pi.output, 1.0f);
+        case DAC_DIAG_RECT_VDC_PI_OUT:
+            return DAC_DiagBipolarRaw(g_rect.vdc_pi.output, 1.0f);
+        case DAC_DIAG_INV_GI_ID_PI_OUT:
+            return DAC_DiagBipolarRaw(g_inv.gi_id_pi.output, 1.0f);
+        case DAC_DIAG_INV_GI_IQ_PI_OUT:
+            return DAC_DiagBipolarRaw(g_inv.gi_iq_pi.output, 1.0f);
+        case DAC_DIAG_INV_GV_POS_ID_PI_OUT:
+            return DAC_DiagBipolarRaw(g_inv.gv_pos_id_pi.output, 1.0f);
+        case DAC_DIAG_INV_GV_POS_IQ_PI_OUT:
+            return DAC_DiagBipolarRaw(g_inv.gv_pos_iq_pi.output, 1.0f);
+        case DAC_DIAG_INV_GV_NEG_ID_PI_OUT:
+            return DAC_DiagBipolarRaw(g_inv.gv_neg_id_pi.output, 1.0f);
+        case DAC_DIAG_INV_GV_NEG_IQ_PI_OUT:
+            return DAC_DiagBipolarRaw(g_inv.gv_neg_iq_pi.output, 1.0f);
         case DAC_DIAG_RECT_MOD_R:
             return DAC_DiagBipolarRaw(g_rect.mod_r, 1.0f);
         case DAC_DIAG_VDC_TOTAL_V:
@@ -343,23 +365,34 @@ static void AutoOffset_FinishInv(void)
 {
     MbInvOffCal_t *dst = (MbInvOffCal_t *)&Cpu1ToCpu2Data.inv_auto_offset_result;
 
-    dst->out_v_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vout_u, ADC_SCALE_OUTPUT_V_V);
-    dst->out_v_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vout_v, ADC_SCALE_OUTPUT_V_V);
-    dst->out_v_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vout_w, ADC_SCALE_OUTPUT_V_V);
-    dst->out_i_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iout_u, ADC_SCALE_OUTPUT_I_A);
-    dst->out_i_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iout_v, ADC_SCALE_OUTPUT_I_A);
-    dst->out_i_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iout_w, ADC_SCALE_OUTPUT_I_A);
-    dst->inv_v_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vinv_u, ADC_SCALE_INV_V_V);
-    dst->inv_v_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vinv_v, ADC_SCALE_INV_V_V);
-    dst->inv_v_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vinv_w, ADC_SCALE_INV_V_V);
-    dst->inv_i_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_inv_u, ADC_SCALE_INV_BRIDGE_A);
-    dst->inv_i_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_inv_v, ADC_SCALE_INV_BRIDGE_A);
-    dst->inv_i_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_inv_w, ADC_SCALE_INV_BRIDGE_A);
-    dst->bypass_v_r_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vbypass_r, ADC_SCALE_BYPASS_V_V);
-    dst->bypass_v_y_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vbypass_y, ADC_SCALE_BYPASS_V_V);
-    dst->bypass_v_b_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vbypass_b, ADC_SCALE_BYPASS_V_V);
-    dst->dc_v_pos_off   = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_pos, ADC_SCALE_DCBUS_POS_V);
-    dst->dc_v_neg_off   = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_neg, ADC_SCALE_DCBUS_NEG_V);
+    /* Must use the same live scale as the main conversion in
+     * ADC_UpdateShadowFromResults(), not the old fixed constants, or the
+     * calibrated offset and the live reading it's subtracted from would be
+     * in different physical scales. */
+    {
+        float out_v_scale    = g_inv.output_v_fullscale_V / (float)ADC_MIDSCALE_CNT;
+        float inv_v_scale    = g_inv.inv_v_fullscale_V    / (float)ADC_MIDSCALE_CNT;
+        float bypass_v_scale = g_inv.bypass_v_fullscale_V / (float)ADC_MIDSCALE_CNT;
+        float dc_v_scale     = g_rect.dc_v_fullscale_V     / (float)ADC_FULLSCALE_CNT;
+        float inv_bridge_scale = g_inv.bridge_curr_fullscale_A / (float)ADC_MIDSCALE_CNT;
+        dst->out_v_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vout_u, out_v_scale);
+        dst->out_v_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vout_v, out_v_scale);
+        dst->out_v_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vout_w, out_v_scale);
+        dst->out_i_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iout_u, ADC_SCALE_OUTPUT_I_A);
+        dst->out_i_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iout_v, ADC_SCALE_OUTPUT_I_A);
+        dst->out_i_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iout_w, ADC_SCALE_OUTPUT_I_A);
+        dst->inv_v_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vinv_u, inv_v_scale);
+        dst->inv_v_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vinv_v, inv_v_scale);
+        dst->inv_v_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vinv_w, inv_v_scale);
+        dst->inv_i_u_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_inv_u, inv_bridge_scale);
+        dst->inv_i_v_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_inv_v, inv_bridge_scale);
+        dst->inv_i_w_off    = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_inv_w, inv_bridge_scale);
+        dst->bypass_v_r_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vbypass_r, bypass_v_scale);
+        dst->bypass_v_y_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vbypass_y, bypass_v_scale);
+        dst->bypass_v_b_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vbypass_b, bypass_v_scale);
+        dst->dc_v_pos_off   = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_pos, dc_v_scale);
+        dst->dc_v_neg_off   = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_neg, dc_v_scale);
+    }
     dst->bypass_i_r_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibypass_r, ADC_SCALE_OUTPUT_I_A);
     dst->bypass_i_y_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibypass_y, ADC_SCALE_OUTPUT_I_A);
     dst->bypass_i_b_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibypass_b, ADC_SCALE_OUTPUT_I_A);
@@ -381,20 +414,29 @@ static void AutoOffset_FinishRect(void)
     dst->input_i_r_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iin_r, ADC_SCALE_INPUT_I_A);
     dst->input_i_y_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iin_y, ADC_SCALE_INPUT_I_A);
     dst->input_i_b_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_iin_b, ADC_SCALE_INPUT_I_A);
-    dst->input_v_r_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vin_r, ADC_SCALE_INPUT_V_V);
-    dst->input_v_y_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vin_y, ADC_SCALE_INPUT_V_V);
-    dst->input_v_b_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vin_b, ADC_SCALE_INPUT_V_V);
     dst->batt_i_pos_off      = batt_i_off;
     dst->batt_i_neg_off      = batt_i_off;
-    dst->batt_v_pos_off      = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vbatt, ADC_SCALE_BATT_V_V);
     dst->batt_v_neg_off      = 0;
-    dst->dc_v_pos_off        = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_pos, ADC_SCALE_DCBUS_POS_V);
-    dst->dc_v_neg_off        = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_neg, ADC_SCALE_DCBUS_NEG_V);
-    dst->rect_bridge_i_r_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_rect_r, ADC_SCALE_RECT_BRIDGE_A);
-    dst->rect_bridge_i_y_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_rect_y, ADC_SCALE_RECT_BRIDGE_A);
-    dst->rect_bridge_i_b_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_rect_b, ADC_SCALE_RECT_BRIDGE_A);
-    dst->boost1_bridge_i_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_bb, ADC_SCALE_BB_BRIDGE_A);
-    dst->boost2_bridge_i_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_bb, ADC_SCALE_BB_BRIDGE_A);
+    /* Same reasoning as the inverter block above -- live scale, not the old
+     * fixed constants. */
+    {
+        float input_v_scale     = g_rect.input_v_fullscale_V      / (float)ADC_MIDSCALE_CNT;
+        float batt_v_scale      = g_bb.batt_v_fullscale_V         / (float)ADC_FULLSCALE_CNT;
+        float dc_v_scale        = g_rect.dc_v_fullscale_V         / (float)ADC_FULLSCALE_CNT;
+        float rect_bridge_scale = g_rect.bridge_curr_fullscale_A / (float)ADC_MIDSCALE_CNT;
+        float bb_bridge_scale   = g_bb.bridge_curr_fullscale_A   / (float)ADC_MIDSCALE_CNT;
+        dst->input_v_r_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vin_r, input_v_scale);
+        dst->input_v_y_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vin_y, input_v_scale);
+        dst->input_v_b_off       = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_vin_b, input_v_scale);
+        dst->batt_v_pos_off      = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vbatt, batt_v_scale);
+        dst->dc_v_pos_off        = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_pos, dc_v_scale);
+        dst->dc_v_neg_off        = AutoOffsetFromUnipolarRaw(s_auto_offset_accum.sum_vdc_neg, dc_v_scale);
+        dst->rect_bridge_i_r_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_rect_r, rect_bridge_scale);
+        dst->rect_bridge_i_y_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_rect_y, rect_bridge_scale);
+        dst->rect_bridge_i_b_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_rect_b, rect_bridge_scale);
+        dst->boost1_bridge_i_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_bb, bb_bridge_scale);
+        dst->boost2_bridge_i_off = AutoOffsetFromBipolarRaw(s_auto_offset_accum.sum_ibridge_bb, bb_bridge_scale);
+    }
     dst->res1 = 0;
     dst->res2 = 0;
     dst->res3 = 0;
@@ -466,6 +508,23 @@ void CMPSS_SetOcThreshold(uint32_t base, float trip_limit_A, float fullscale_A)
     uint16_t thresh = CMPSS_OcThreshCnt(trip_limit_A, fullscale_A);
     CMPSS_setDACValueHigh(base, thresh);
     thresh = CMPSS_OcThreshCnt(-trip_limit_A, fullscale_A);
+    CMPSS_setDACValueLow(base, thresh);
+}
+
+/*============================================================================
+ * CMPSS_SetLowOcThreshold()
+ * Rewrite only the LOW comparator's DAC trip point. CMPSS4 does double duty:
+ * its high comparator is the DC-balancer's own OC threshold (fixed at boot,
+ * CMPSS_Setup()); its low comparator is reused for inverter-U's negative-
+ * direction OC, since that channel's positive/negative detection is split
+ * across CMPSS9-high/CMPSS4-low (see Prot_CheckOcSoft()'s comment). Calling
+ * the full CMPSS_SetOcThreshold() here would also rewrite CMPSS4's high DAC
+ * every time the inverter's peak-current-limit is updated, clobbering the
+ * DC-balancer's unrelated threshold.
+ *===========================================================================*/
+void CMPSS_SetLowOcThreshold(uint32_t base, float trip_limit_A, float fullscale_A)
+{
+    uint16_t thresh = CMPSS_OcThreshCnt(-trip_limit_A, fullscale_A);
     CMPSS_setDACValueLow(base, thresh);
 }
 
@@ -701,12 +760,34 @@ void CMPSS_Setup(void)
 {
     uint16_t thresh;
 
+    /* No switching blanking window is configured: explicitly disable blanking.
+     * CBC uses the filtered CTRIP path; PWM trip flags retain short events. */
+
+    /* Board pin map: doc/DSP Connections details of TMS320F28P650SH_UPS_33.csv.
+     * CMPSS4 low is reserved for inverter U (A7), never DC balance (A14). */
+    ASysCtl_selectCMPHPMux(ASYSCTL_CMPHPMUX_SELECT_2, 1U);
+    ASysCtl_selectCMPLPMux(ASYSCTL_CMPLPMUX_SELECT_2, 1U);
+    ASysCtl_selectCMPHPMux(ASYSCTL_CMPHPMUX_SELECT_4, 0U);
+    ASysCtl_selectCMPLPMux(ASYSCTL_CMPLPMUX_SELECT_4, 3U);
+    ASysCtl_selectCMPHPMux(ASYSCTL_CMPHPMUX_SELECT_5, 1U);
+    ASysCtl_selectCMPLPMux(ASYSCTL_CMPLPMUX_SELECT_5, 1U);
+    ASysCtl_selectCMPHPMux(ASYSCTL_CMPHPMUX_SELECT_7, 2U);
+    ASysCtl_selectCMPLPMux(ASYSCTL_CMPLPMUX_SELECT_7, 2U);
+    ASysCtl_selectCMPHPMux(ASYSCTL_CMPHPMUX_SELECT_8, 0U);
+    ASysCtl_selectCMPLPMux(ASYSCTL_CMPLPMUX_SELECT_8, 0U);
+    ASysCtl_selectCMPHPMux(ASYSCTL_CMPHPMUX_SELECT_9, 2U);
+    ASysCtl_selectCMPHPMux(ASYSCTL_CMPHPMUX_SELECT_10, 2U);
+    ASysCtl_selectCMPLPMux(ASYSCTL_CMPLPMUX_SELECT_10, 2U);
+    ASysCtl_selectCMPHPMux(ASYSCTL_CMPHPMUX_SELECT_11, 1U);
+    ASysCtl_selectCMPLPMux(ASYSCTL_CMPLPMUX_SELECT_11, 1U);
+
     /* -----------------------------------------------------------------------
      * CMPSS-2: ADCB8 – Rectifier Bridge Y Phase OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS2_BASE);
-    CMPSS_configDAC(CMPSS2_BASE,
+    CMPSS_configDACHigh(CMPSS2_BASE,
         CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
+    CMPSS_configDACLow(CMPSS2_BASE, CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS2_BASE, 2U);
     CMPSS_configHighComparator(CMPSS2_BASE,
         CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC          */
@@ -727,17 +808,18 @@ void CMPSS_Setup(void)
     CMPSS_configOutputsLow(CMPSS2_BASE, CMPSS_TRIP_EPWM_DCAL);
 
     CMPSS_configLatchOnPWMSYNC(CMPSS2_BASE, true, true);
-    CMPSS_enableBlanking(CMPSS2_BASE, true);     /* Blank during switching   */
-    CMPSS_enableBlanking(CMPSS2_BASE, false);
+    CMPSS_disableBlankingHigh(CMPSS2_BASE);
+    CMPSS_disableBlankingLow(CMPSS2_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS2_BASE);
     CMPSS_clearFilterLatchLow(CMPSS2_BASE);
 
     /* -----------------------------------------------------------------------
-     * CMPSS-4: ADCA14 – DC Balance Bridge OC (both halves)
+     * CMPSS-4: high = ADCA14 DC Balance positive OC; low = A7 inverter U negative OC
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS4_BASE);
-    CMPSS_configDAC(CMPSS4_BASE,
+    CMPSS_configDACHigh(CMPSS4_BASE,
         CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
+    CMPSS_configDACLow(CMPSS4_BASE, CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS4_BASE, 2U);
     CMPSS_configHighComparator(CMPSS4_BASE,
         CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
@@ -750,16 +832,16 @@ void CMPSS_Setup(void)
 
     CMPSS_configLowComparator(CMPSS4_BASE,
         CMPSS_INSRC_DAC | CMPSS_INV_INVERTED);
-    thresh = CMPSS_OcThreshCnt(-DCBAL_CURR_FULLSCALE_A * 0.85f,
-                                DCBAL_CURR_FULLSCALE_A);
+    thresh = CMPSS_OcThreshCnt(-INV_BRIDGE_CURR_FULLSCALE_A * 0.9f,
+                                INV_BRIDGE_CURR_FULLSCALE_A);
     CMPSS_setDACValueLow(CMPSS4_BASE, thresh);
     CMPSS_configFilterLow(CMPSS4_BASE, 2U, 30U, 20U);
     CMPSS_initFilterLow(CMPSS4_BASE);
     CMPSS_configOutputsLow(CMPSS4_BASE, CMPSS_TRIP_EPWM_DCAL);
 
     CMPSS_configLatchOnPWMSYNC(CMPSS4_BASE, true, true);
-    CMPSS_enableBlanking(CMPSS4_BASE, true);
-    CMPSS_enableBlanking(CMPSS4_BASE, false);
+    CMPSS_disableBlankingHigh(CMPSS4_BASE);
+    CMPSS_disableBlankingLow(CMPSS4_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS4_BASE);
     CMPSS_clearFilterLatchLow(CMPSS4_BASE);
 
@@ -767,8 +849,9 @@ void CMPSS_Setup(void)
      * CMPSS-5: ADCB4 – Buck/Boost Bridge OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS5_BASE);
-    CMPSS_configDAC(CMPSS5_BASE,
+    CMPSS_configDACHigh(CMPSS5_BASE,
         CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
+    CMPSS_configDACLow(CMPSS5_BASE, CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS5_BASE, 2U);
     CMPSS_configHighComparator(CMPSS5_BASE,
         CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
@@ -789,8 +872,8 @@ void CMPSS_Setup(void)
     CMPSS_configOutputsLow(CMPSS5_BASE, CMPSS_TRIP_EPWM_DCAL);
 
     CMPSS_configLatchOnPWMSYNC(CMPSS5_BASE, true, true);
-    CMPSS_enableBlanking(CMPSS5_BASE, true);
-    CMPSS_enableBlanking(CMPSS5_BASE, false);
+    CMPSS_disableBlankingHigh(CMPSS5_BASE);
+    CMPSS_disableBlankingLow(CMPSS5_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS5_BASE);
     CMPSS_clearFilterLatchLow(CMPSS5_BASE);
 
@@ -798,8 +881,9 @@ void CMPSS_Setup(void)
      * CMPSS-7: ADCB7 – Inverter Bridge V Phase OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS7_BASE);
-    CMPSS_configDAC(CMPSS7_BASE,
+    CMPSS_configDACHigh(CMPSS7_BASE,
         CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
+    CMPSS_configDACLow(CMPSS7_BASE, CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS7_BASE, 2U);
     CMPSS_configHighComparator(CMPSS7_BASE,
         CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
@@ -820,8 +904,8 @@ void CMPSS_Setup(void)
     CMPSS_configOutputsLow(CMPSS7_BASE, CMPSS_TRIP_EPWM_DCAL);
 
     CMPSS_configLatchOnPWMSYNC(CMPSS7_BASE, true, true);
-    CMPSS_enableBlanking(CMPSS7_BASE, true);
-    CMPSS_enableBlanking(CMPSS7_BASE, false);
+    CMPSS_disableBlankingHigh(CMPSS7_BASE);
+    CMPSS_disableBlankingLow(CMPSS7_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS7_BASE);
     CMPSS_clearFilterLatchLow(CMPSS7_BASE);
 
@@ -836,8 +920,9 @@ void CMPSS_Setup(void)
      * which has no dedicated CMPSS instance either.
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS8_BASE);
-    CMPSS_configDAC(CMPSS8_BASE,
+    CMPSS_configDACHigh(CMPSS8_BASE,
         CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
+    CMPSS_configDACLow(CMPSS8_BASE, CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS8_BASE, 2U);
     /* COMPA: Rectifier R bridge positive-half OC */
     CMPSS_configHighComparator(CMPSS8_BASE,
@@ -860,17 +945,18 @@ void CMPSS_Setup(void)
     CMPSS_configOutputsLow(CMPSS8_BASE, CMPSS_TRIP_EPWM_DCAL);
 
     CMPSS_configLatchOnPWMSYNC(CMPSS8_BASE, true, true);
-    CMPSS_enableBlanking(CMPSS8_BASE, true);
-    CMPSS_enableBlanking(CMPSS8_BASE, false);
+    CMPSS_disableBlankingHigh(CMPSS8_BASE);
+    CMPSS_disableBlankingLow(CMPSS8_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS8_BASE);
     CMPSS_clearFilterLatchLow(CMPSS8_BASE);
 
     /* -----------------------------------------------------------------------
-     * CMPSS-9: ADCA7 – Inverter Bridge U Phase OC (both halves)
+     * CMPSS-9: ADCA7 – Inverter Bridge U positive OC (negative uses CMPSS4 low)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS9_BASE);
-    CMPSS_configDAC(CMPSS9_BASE,
+    CMPSS_configDACHigh(CMPSS9_BASE,
         CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
+    CMPSS_configDACLow(CMPSS9_BASE, CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS9_BASE, 2U);
     CMPSS_configHighComparator(CMPSS9_BASE,
         CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
@@ -891,8 +977,8 @@ void CMPSS_Setup(void)
     CMPSS_configOutputsLow(CMPSS9_BASE, CMPSS_TRIP_EPWM_DCAL);
 
     CMPSS_configLatchOnPWMSYNC(CMPSS9_BASE, true, true);
-    CMPSS_enableBlanking(CMPSS9_BASE, true);
-    CMPSS_enableBlanking(CMPSS9_BASE, false);
+    CMPSS_disableBlankingHigh(CMPSS9_BASE);
+    CMPSS_disableBlankingLow(CMPSS9_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS9_BASE);
     CMPSS_clearFilterLatchLow(CMPSS9_BASE);
 
@@ -900,8 +986,9 @@ void CMPSS_Setup(void)
      * CMPSS-10: ADCC8 – Rectifier Bridge B Phase OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS10_BASE);
-    CMPSS_configDAC(CMPSS10_BASE,
+    CMPSS_configDACHigh(CMPSS10_BASE,
         CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
+    CMPSS_configDACLow(CMPSS10_BASE, CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS10_BASE, 2U);
     CMPSS_configHighComparator(CMPSS10_BASE,
         CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
@@ -922,8 +1009,8 @@ void CMPSS_Setup(void)
     CMPSS_configOutputsLow(CMPSS10_BASE, CMPSS_TRIP_EPWM_DCAL);
 
     CMPSS_configLatchOnPWMSYNC(CMPSS10_BASE, true, true);
-    CMPSS_enableBlanking(CMPSS10_BASE, true);
-    CMPSS_enableBlanking(CMPSS10_BASE, false);
+    CMPSS_disableBlankingHigh(CMPSS10_BASE);
+    CMPSS_disableBlankingLow(CMPSS10_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS10_BASE);
     CMPSS_clearFilterLatchLow(CMPSS10_BASE);
 
@@ -931,8 +1018,9 @@ void CMPSS_Setup(void)
      * CMPSS-11: ADCC7 – Inverter Bridge W Phase OC (both halves)
      * ----------------------------------------------------------------------- */
     CMPSS_enableModule(CMPSS11_BASE);
-    CMPSS_configDAC(CMPSS11_BASE,
+    CMPSS_configDACHigh(CMPSS11_BASE,
         CMPSS_DACVAL_SYSCLK | CMPSS_DACREF_VDDA | CMPSS_DACSRC_SHDW);
+    CMPSS_configDACLow(CMPSS11_BASE, CMPSS_DACSRC_SHDW);
     CMPSS_setHysteresis(CMPSS11_BASE, 2U);
     CMPSS_configHighComparator(CMPSS11_BASE,
         CMPSS_INSRC_DAC);  /* Non-inverted: trip when signal > DAC */
@@ -953,8 +1041,8 @@ void CMPSS_Setup(void)
     CMPSS_configOutputsLow(CMPSS11_BASE, CMPSS_TRIP_EPWM_DCAL);
 
     CMPSS_configLatchOnPWMSYNC(CMPSS11_BASE, true, true);
-    CMPSS_enableBlanking(CMPSS11_BASE, true);
-    CMPSS_enableBlanking(CMPSS11_BASE, false);
+    CMPSS_disableBlankingHigh(CMPSS11_BASE);
+    CMPSS_disableBlankingLow(CMPSS11_BASE);
     CMPSS_clearFilterLatchHigh(CMPSS11_BASE);
     CMPSS_clearFilterLatchLow(CMPSS11_BASE);
 }
@@ -991,12 +1079,13 @@ void ADC_UpdateShadowFromResults(void)
 
         if(mux_sample_select == ADC_VBYP_VOUT_MUX_OUTPUT)
         {
+            float out_v_scale = g_inv.output_v_fullscale_V / (float)ADC_MIDSCALE_CNT;
             g_adc_shadow.vout_u_V =
-                -BipolarFromRaw(raw_v_u, ADC_SCALE_OUTPUT_V_V, inv->out_v_u_off);
+                -BipolarFromRaw(raw_v_u, out_v_scale, inv->out_v_u_off);
             g_adc_shadow.vout_v_V =
-                -BipolarFromRaw(raw_v_v, ADC_SCALE_OUTPUT_V_V, inv->out_v_v_off);
+                -BipolarFromRaw(raw_v_v, out_v_scale, inv->out_v_v_off);
             g_adc_shadow.vout_w_V =
-                -BipolarFromRaw(raw_v_w, ADC_SCALE_OUTPUT_V_V, inv->out_v_w_off);
+                -BipolarFromRaw(raw_v_w, out_v_scale, inv->out_v_w_off);
             g_adc_shadow.spare_adca1_V =
                 (float)raw_a1 * ADC_CNT_TO_V;
             g_adc_shadow.spare_adca15_V =
@@ -1006,12 +1095,13 @@ void ADC_UpdateShadowFromResults(void)
         }
         else
         {
+            float bypass_v_scale = g_inv.bypass_v_fullscale_V / (float)ADC_MIDSCALE_CNT;
             g_adc_shadow.vbypass_r_V =
-                -BipolarFromRaw(raw_v_u, ADC_SCALE_BYPASS_V_V, inv->bypass_v_r_off);
+                -BipolarFromRaw(raw_v_u, bypass_v_scale, inv->bypass_v_r_off);
             g_adc_shadow.vbypass_y_V =
-                -BipolarFromRaw(raw_v_v, ADC_SCALE_BYPASS_V_V, inv->bypass_v_y_off);
+                -BipolarFromRaw(raw_v_v, bypass_v_scale, inv->bypass_v_y_off);
             g_adc_shadow.vbypass_b_V =
-                -BipolarFromRaw(raw_v_w, ADC_SCALE_BYPASS_V_V, inv->bypass_v_b_off);
+                -BipolarFromRaw(raw_v_w, bypass_v_scale, inv->bypass_v_b_off);
             g_adc_shadow.ibypass_r_A =
                 -BipolarFromRaw(raw_a1, ADC_SCALE_OUTPUT_I_A, inv->bypass_i_r_off);
             g_adc_shadow.ibypass_y_A =
@@ -1023,11 +1113,17 @@ void ADC_UpdateShadowFromResults(void)
     g_adc_shadow.iin_r_A          = -BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER3), ADC_SCALE_INPUT_I_A,       rect->input_i_r_off);
     g_adc_shadow.iin_y_A          = -BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER3), ADC_SCALE_INPUT_I_A,       rect->input_i_y_off);
     g_adc_shadow.iin_b_A          = -BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER3), ADC_SCALE_INPUT_I_A,       rect->input_i_b_off);
-    g_adc_shadow.ibatt_A          = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER4),  ADC_SCALE_BATT_I_A,
-                                                   (int16_t)((rect->batt_i_pos_off + rect->batt_i_neg_off) / 2));
-    g_adc_shadow.vinv_u_V         = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER5),  ADC_SCALE_INV_V_V,        inv->inv_v_u_off);
-    g_adc_shadow.vinv_v_V         = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER5),  ADC_SCALE_INV_V_V,        inv->inv_v_v_off);
-    g_adc_shadow.vinv_w_V         = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER5),  ADC_SCALE_INV_V_V,        inv->inv_v_w_off);
+    {
+        float ibatt_raw = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER4),  ADC_SCALE_BATT_I_A,
+                                          (int16_t)((rect->batt_i_pos_off + rect->batt_i_neg_off) / 2));
+        g_adc_shadow.ibatt_A += 0.1f * (ibatt_raw - g_adc_shadow.ibatt_A);
+    }
+    {
+        float inv_v_scale = g_inv.inv_v_fullscale_V / (float)ADC_MIDSCALE_CNT;
+        g_adc_shadow.vinv_u_V     = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER5),  inv_v_scale,        inv->inv_v_u_off);
+        g_adc_shadow.vinv_v_V     = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER5),  inv_v_scale,        inv->inv_v_v_off);
+        g_adc_shadow.vinv_w_V     = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER5),  inv_v_scale,        inv->inv_v_w_off);
+    }
     {
         uint16_t raw_a7 = ADC_RawA(ADC_SOC_NUMBER7);
         int16_t inv_i_u_off = inv->inv_i_u_off;
@@ -1036,49 +1132,83 @@ void ADC_UpdateShadowFromResults(void)
          * the ADC conversion positive here.  The downstream reference
          * modulator retains its original `mod_cmd - g_invc * i_bridge`
          * damping equation. */
+        /* Live scale from the Modbus-settable transducer full-scale (default
+         * matches the old fixed ADC_SCALE_INV_BRIDGE_A constant), so this
+         * stays consistent with CMPSS_SetOcThreshold()'s threshold calc. */
+        float inv_bridge_scale = g_inv.bridge_curr_fullscale_A / (float)ADC_MIDSCALE_CNT;
         g_adc_shadow.ibridge_inv_u_A =
-            BipolarFromRaw(raw_a7, ADC_SCALE_INV_BRIDGE_A, inv_i_u_off);
+            BipolarFromRaw(raw_a7, inv_bridge_scale, inv_i_u_off);
         uint16_t raw_b7 = ADC_RawB(ADC_SOC_NUMBER7);
         int16_t inv_i_v_off = inv->inv_i_v_off;
         g_adc_shadow.ibridge_inv_v_A =
-            BipolarFromRaw(raw_b7, ADC_SCALE_INV_BRIDGE_A, inv_i_v_off);
+            BipolarFromRaw(raw_b7, inv_bridge_scale, inv_i_v_off);
         uint16_t raw_c7 = ADC_RawC(ADC_SOC_NUMBER7);
         int16_t inv_i_w_off = inv->inv_i_w_off;
         g_adc_shadow.ibridge_inv_w_A =
-            BipolarFromRaw(raw_c7, ADC_SCALE_INV_BRIDGE_A, inv_i_w_off);
+            BipolarFromRaw(raw_c7, inv_bridge_scale, inv_i_w_off);
     }
     {
+        /* RESTORED (2026-12-05): reverted the 2026-12-05 negation. This
+         * board's current transducer is opposite to UPS_Rect_P65x's own
+         * convention, so keep the ADC conversion positive here instead of
+         * negating -- matches the inverter bridge current's polarity. */
+        /* Live scale from the Modbus-settable transducer full-scale (default
+         * matches the old fixed ADC_SCALE_RECT_BRIDGE_A constant), so this
+         * stays consistent with CMPSS_SetOcThreshold()'s threshold calc. */
+        float rect_bridge_scale = g_rect.bridge_curr_fullscale_A / (float)ADC_MIDSCALE_CNT;
         uint16_t raw_a8 = ADC_RawA(ADC_SOC_NUMBER8);
         int16_t rect_i_r_off = rect->rect_bridge_i_r_off;
         g_adc_shadow.ibridge_rect_r_A =
-            -BipolarFromRaw(raw_a8, ADC_SCALE_RECT_BRIDGE_A, rect_i_r_off);
+            BipolarFromRaw(raw_a8, rect_bridge_scale, rect_i_r_off);
         uint16_t raw_b8 = ADC_RawB(ADC_SOC_NUMBER8);
         int16_t rect_i_y_off = rect->rect_bridge_i_y_off;
         g_adc_shadow.ibridge_rect_y_A =
-            -BipolarFromRaw(raw_b8, ADC_SCALE_RECT_BRIDGE_A, rect_i_y_off);
+            BipolarFromRaw(raw_b8, rect_bridge_scale, rect_i_y_off);
         uint16_t raw_c8 = ADC_RawC(ADC_SOC_NUMBER8);
         int16_t rect_i_b_off = rect->rect_bridge_i_b_off;
         g_adc_shadow.ibridge_rect_b_A =
-            -BipolarFromRaw(raw_c8, ADC_SCALE_RECT_BRIDGE_A, rect_i_b_off);
+            BipolarFromRaw(raw_c8, rect_bridge_scale, rect_i_b_off);
     }
-    g_adc_shadow.vin_r_V          = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER9),  ADC_SCALE_INPUT_V_V,      rect->input_v_r_off);
-    g_adc_shadow.vin_y_V          = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER9),  ADC_SCALE_INPUT_V_V,      rect->input_v_y_off);
-    g_adc_shadow.vin_b_V          = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER9),  ADC_SCALE_INPUT_V_V,      rect->input_v_b_off);
     {
+        float input_v_scale = g_rect.input_v_fullscale_V / (float)ADC_MIDSCALE_CNT;
+        g_adc_shadow.vin_r_V      = BipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER9),  input_v_scale,      rect->input_v_r_off);
+        g_adc_shadow.vin_y_V      = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER9),  input_v_scale,      rect->input_v_y_off);
+        g_adc_shadow.vin_b_V      = BipolarFromRaw(ADC_RawC(ADC_SOC_NUMBER9),  input_v_scale,      rect->input_v_b_off);
+    }
+    {
+        /* Light EMA filter on vdc_pos_V/vdc_neg_V/vbatt_V/ibatt_A below --
+         * matches ref (UPS_Rect_P65x isr.h) exactly: EMAVG_MACRO(in, out,
+         * 0.9) is out = (out-in)*0.9 + in, algebraically identical to
+         * out += 0.1*(in-out) used here. Ref's own downstream consumers
+         * (Volts/Amps conversion, check_rec_trip()'s Batt_OV/Batt_Low_Trip)
+         * read the FILTERED value exclusively, never the raw one -- same
+         * pattern followed here: g_adc_shadow.vdc_pos_V/vdc_neg_V/vbatt_V/
+         * ibatt_A themselves become the filtered values, with no separate
+         * raw copy kept, so every consumer (control loops, CPU2 metering
+         * relay) gets ref's same light smoothing for free. */
+        float dc_v_scale = g_rect.dc_v_fullscale_V / (float)ADC_FULLSCALE_CNT;
         uint16_t raw_a10 = ADC_RawA(ADC_SOC_NUMBER10);
         int16_t dc_v_pos_off = rect->dc_v_pos_off;
-        g_adc_shadow.vdc_pos_V =
-            UnipolarFromRaw(raw_a10, ADC_SCALE_DCBUS_POS_V, dc_v_pos_off);
+        float vdc_pos_raw = UnipolarFromRaw(raw_a10, dc_v_scale, dc_v_pos_off);
+        g_adc_shadow.vdc_pos_V += 0.1f * (vdc_pos_raw - g_adc_shadow.vdc_pos_V);
         uint16_t raw_b10 = ADC_RawB(ADC_SOC_NUMBER10);
         int16_t dc_v_neg_off = rect->dc_v_neg_off;
-        g_adc_shadow.vdc_neg_V =
-            UnipolarFromRaw(raw_b10, ADC_SCALE_DCBUS_NEG_V, dc_v_neg_off);
+        float vdc_neg_raw = UnipolarFromRaw(raw_b10, dc_v_scale, dc_v_neg_off);
+        g_adc_shadow.vdc_neg_V += 0.1f * (vdc_neg_raw - g_adc_shadow.vdc_neg_V);
     }
     g_adc_shadow.vdc_total_V      = g_adc_shadow.vdc_pos_V + g_adc_shadow.vdc_neg_V;
     g_adc_shadow.vdc_midpoint_V   = g_adc_shadow.vdc_pos_V - g_adc_shadow.vdc_neg_V;
-    g_adc_shadow.vbatt_V          = UnipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER11), ADC_SCALE_BATT_V_V,      rect->batt_v_pos_off);
+    {
+        float vbatt_raw = UnipolarFromRaw(ADC_RawA(ADC_SOC_NUMBER11), g_bb.batt_v_fullscale_V / (float)ADC_FULLSCALE_CNT, rect->batt_v_pos_off);
+        g_adc_shadow.vbatt_V += 0.1f * (vbatt_raw - g_adc_shadow.vbatt_V);
+    }
     g_adc_shadow.ibridge_dcbal_A  = ((float)ADC_RawA(ADC_SOC_NUMBER14) - (float)ADC_MIDSCALE_CNT) * ADC_SCALE_DCBAL_I_A;
-    g_adc_shadow.ibridge_bb_A     = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER4),  ADC_SCALE_BB_BRIDGE_A,    rect->boost1_bridge_i_off);
+    /* Live scale from the Modbus-settable transducer full-scale (default
+     * matches the old fixed ADC_SCALE_BB_BRIDGE_A constant), so this stays
+     * consistent with CMPSS_SetOcThreshold()'s threshold calc. */
+    g_adc_shadow.ibridge_bb_A     = BipolarFromRaw(ADC_RawB(ADC_SOC_NUMBER4),
+                                        g_bb.bridge_curr_fullscale_A / (float)ADC_MIDSCALE_CNT,
+                                        rect->boost1_bridge_i_off);
     g_adc_shadow.temp_mux_V       = (float)ADC_RawB(ADC_SOC_NUMBER11) * ADC_SCALE_TEMP_MUX_V;
     g_adc_shadow.raw_vdc_pos_cnt  = ADC_RawA(ADC_SOC_NUMBER10);
     ADC_AdvanceVbypVoutMux();

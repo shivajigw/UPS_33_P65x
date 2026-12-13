@@ -115,20 +115,46 @@ void RectSeq_Step(RectSeqCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
     uint32_t precharge_hold_ms_cfg = (g_mb_rect_alarm.precharge_holdoff_dly > 0U) ?
         (uint32_t)g_mb_rect_alarm.precharge_holdoff_dly : RECT_PRECHARGE_HOLD_MS_DEFAULT;
 
-    /* Faults belonging to other power stages must not open the rectifier
-     * contactors. Rectifier-owned and system faults still trip it. */
+    /* Explicit allowlist, matching ref's check_rec_trip() (sm_rec.c:979-980)
+     * exactly: Rec_OC/OT/OL_Trip + Dsat + Precharge_Fail + Rev_Power_Flow +
+     * Rec_Wound_Comp_OT (all = CPU1_FAULT_RECT_LOCAL_MASK) + Emergency_Off
+     * (CPU1_FAULT_EPO) + DCOV/Rec_fast_dc_ov (CPU1_FAULT_DC_OV_FAST/_SLOW).
+     * Previously this was the opposite -- "exclude every bit explicitly
+     * carved out for other stages, treat everything else as rectifier-
+     * relevant" -- which missed CPU1_FAULT_STSW_OT (static switch OT, a
+     * bypass-hardware fault) entirely, so a static-switch overtemperature
+     * incorrectly tripped the rectifier. An explicit list can't have that
+     * failure mode: anything not named here simply isn't rectifier-
+     * relevant, by construction. fault_flags_ext has no rectifier-specific
+     * bit at all (winding OT lives in the regular word, bit 20) and ref
+     * has no extended-fault-word concept either, so nothing from that word
+     * belongs here. CPU2_FAULT_RECT_LOCAL_MASK (INPUT_OV/UV + RECT_OT) is
+     * the existing explicit analog on the CPU2-detected side, matching
+     * ref's Input_Fail/Rec_OT_Trip. CPU1_FAULT_CPU2_COMMS_LOSS/
+     * CPU2_FAULT_CPU1_COMMS are deliberately left out of this specific
+     * check -- a comms loss already drives a global Prot_TripAll() via a
+     * separate path, so it doesn't need to duplicate here. */
     uint32_t rect_relevant_cpu1_faults = cpu1->fault_flags &
-        ~(CPU1_FAULT_INV_LOCAL_MASK | CPU1_FAULT_BB_LOCAL_MASK |
-          CPU1_FAULT_DCBAL_LOCAL_MASK |
-          CPU1_FAULT_FAN_FAIL_1 | CPU1_FAULT_FAN_FAIL_BB);
-    uint32_t rect_relevant_cpu1_faults_ext = cpu1->fault_flags_ext &
-        ~CPU1_FAULT2_STAGE_LOCAL_MASK;
+        (CPU1_FAULT_RECT_LOCAL_MASK | CPU1_FAULT_EPO |
+         CPU1_FAULT_DC_OV_FAST | CPU1_FAULT_DC_OV_SLOW);
+    uint32_t rect_relevant_cpu1_faults_ext = 0UL;
     uint32_t rect_relevant_cpu2_faults = cpu2_fault_flags &
-        ~(CPU2_FAULT_INV_LOCAL_MASK | CPU2_FAULT_BB_LOCAL_MASK |
-          CPU2_FAULT_DCBAL_LOCAL_MASK);
+        CPU2_FAULT_RECT_LOCAL_MASK;
     uint16_t faults_latched = (rect_relevant_cpu1_faults != 0UL) ||
                               (rect_relevant_cpu1_faults_ext != 0UL) ||
                               (rect_relevant_cpu2_faults != 0UL);
+
+    /* The reference rectifier owns its contactor state machine; a transient
+     * top-level sequencer state must not turn a healthy mains condition into
+     * an accidental rectifier stop.  Seq_Step() normally asserts enable_req,
+     * but keep this local recovery here as well so a one-tick zero cannot
+     * drive WAIT_GRID/PRECHARGE/RUNNING into ordinary IDLE. */
+    if(!faults_latched &&
+       ((g_mb_rect_user.test_mode == 1U) ||
+        cpu1->rect_input_ok))
+    {
+        s->enable_req = 1U;
+    }
 
     /* Precharge failure is outside the Test Mode whitelist. */
     if(g_mb_rect_user.test_mode == 1U)
@@ -169,11 +195,17 @@ void RectSeq_Step(RectSeqCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
 
         /* -----------------------------------------------------------------
          * WAIT_GRID: Wait for SPLL lock maintained for RECT_GRID_QUAL_MS.
-         * Lock lost mid-qualify restarts the qualify counter. Requires both
-         * rect_input_ok (voltage/frequency window qualified) AND
-         * rect_sync_ok (PLL lock confirmed, matching UPS_Rect_P65x's
-         * SW1.Sync_ok) -- ref ANDs both before closing the soft-start
-         * contactor (sm_rec.c:698), not just the voltage window alone.
+         * Lock lost mid-qualify restarts the qualify counter. Gated on
+         * rect_input_ok (voltage/frequency window qualified) alone.
+         * rect_sync_ok (an additional, stricter PLL-quality check, 0.003pu
+         * q-error held for a full continuous second with no partial
+         * credit) used to gate this too and was also re-checked
+         * continuously through PRECHARGE/RUNNING below -- removed: ref
+         * only ever checks its equivalent (SW1.Sync_ok) once, at the
+         * INIT->PRECHARGE_START transition (sm_rec.c:698), never again
+         * afterward, and rect_sync_ok has no corresponding fault/status
+         * bit, so a transient drop silently reopened the SS contactor
+         * with no way to diagnose why.
          * ----------------------------------------------------------------- */
         case RECT_SEQ_WAIT_GRID:
         {
@@ -190,7 +222,7 @@ void RectSeq_Step(RectSeqCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
              * that condition. Genuine CPU1/CPU2 fault words are still handled
              * by the asynchronous fault gate above. */
             if((g_mb_rect_user.test_mode == 1U) ||
-               (cpu1->rect_input_ok && cpu1->rect_sync_ok))
+               cpu1->rect_input_ok)
             {
                 if(g_mb_rect_user.test_mode == 1U)
                 {
@@ -234,8 +266,32 @@ void RectSeq_Step(RectSeqCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
             if(!s->enable_req)
             {
                 SS_CON_OPEN();
-                s->ss_con_cmd = 1U;
+                MAIN_CON_OPEN();
+                s->ss_con_cmd   = 1U;
+                s->main_con_cmd = 1U;
+                s->timer_ms     = 0UL;
+                s->prechg_ok    = 0U;
                 s->state      = RECT_SEQ_IDLE;
+                break;
+            }
+
+            /* Precharge is permitted only while the input window that
+             * started it remains valid. Without this check, loss of the
+             * input window after entering PRECHARGE left the active-low
+             * soft-start contactor energised until timeout. rect_sync_ok
+             * used to be ANDed in here too -- removed, see the WAIT_GRID
+             * comment above. */
+            if((g_mb_rect_user.test_mode != 1U) &&
+               !cpu1->rect_input_ok)
+            {
+                SS_CON_OPEN();
+                MAIN_CON_OPEN();
+                s->ss_con_cmd   = 1U;
+                s->main_con_cmd = 1U;
+                s->timer_ms     = 0UL;
+                s->grid_ok_ms   = 0UL;
+                s->prechg_ok    = 0U;
+                s->state        = RECT_SEQ_WAIT_GRID;
                 break;
             }
 
@@ -305,6 +361,19 @@ void RectSeq_Step(RectSeqCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
          * PWM_DELAY: Additional stabilisation delay (RECT_PWM_DELAY_MS = 2 s)
          * before enabling rectifier PWM — allows DC bus to settle and avoids
          * large transient currents on first switch.
+         *
+         * cmd_rect_pwm_enable is retried every tick (not fired once) until
+         * CPU1 actually confirms via cpu1->pwm_rect_enabled -- previously
+         * this was a single one-shot pulse followed immediately by an
+         * unconditional transition to RECT_SEQ_RUNNING, so a transient
+         * CPU1-local fault active on that exact tick (cleared a moment
+         * later) made ApplyCpu2CommandUpdate() skip Rectifier_Enable(),
+         * the one-shot was gone for good, and the sequencer was left
+         * claiming RUNNING with no real PWM -- permanently, surviving
+         * even a power-on reset if the same race recurred. Retrying is
+         * safe: CPU1's handler already guards on !g_rect.enabled. If
+         * confirmation never arrives within the timeout, trip instead of
+         * silently sitting in a false RUNNING state.
          * ----------------------------------------------------------------- */
         case RECT_SEQ_PWM_DELAY:
         {
@@ -313,8 +382,16 @@ void RectSeq_Step(RectSeqCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
             {
                 cmd->cmd_rect_pwm_enable = 1U;
                 g_pending_cmd = 1U;
-                s->timer_ms = 0UL;
-                s->state    = RECT_SEQ_RUNNING;
+                if(cpu1->pwm_rect_enabled)
+                {
+                    s->timer_ms = 0UL;
+                    s->state    = RECT_SEQ_RUNNING;
+                }
+                else if((s->timer_ms - RECT_PWM_DELAY_MS) >=
+                        RECT_PWM_ENABLE_CONFIRM_TIMEOUT_MS)
+                {
+                    s->state = RECT_SEQ_TRIP;
+                }
             }
             break;
         }

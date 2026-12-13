@@ -116,6 +116,7 @@ uint16_t *MB_RegPtr(uint16_t addr)
 /* Function codes */
 #define MB_FC_READ_HOLD_REGS    0x03U
 #define MB_FC_READ_INPUT_REGS   0x04U
+#define MB_FC_WRITE_SINGLE_COIL 0x05U
 #define MB_FC_WRITE_SINGLE_REG  0x06U
 #define MB_FC_WRITE_MULTI_REGS  0x10U
 
@@ -184,6 +185,8 @@ static inline uint16_t MB_TxCompletelyIdle(void)
  *===========================================================================*/
 extern MeteringData_t    g_meter;
 extern SequencerState_t  g_seq_state;
+extern RectSeqCtrl_t     g_rectseq;
+extern StaticSwitchCtrl_t g_stsw;
 extern volatile uint32_t g_cpu2_fault_flags;
 extern volatile uint16_t g_cpu2_util_pct10;
 extern volatile Cpu1ToCpu2_t Cpu1ToCpu2Data;
@@ -199,6 +202,7 @@ extern uint16_t FRAM_ReadParamReg(uint16_t reg_addr);
 extern uint16_t FRAM_ReadParamRange(uint16_t start_reg, uint16_t count,
                                     uint16_t *values);
 extern uint16_t FRAM_WriteParamRange(uint16_t start_reg, uint16_t count);
+extern uint16_t FRAM_SaveRunCommandState(uint16_t run_on);
 
 /*============================================================================
  * FORWARD DECLARATIONS
@@ -215,6 +219,7 @@ static uint16_t MB_ExpectedRxLen(void)
     fc = s_mb.rx_buf[1];
     if((fc == MB_FC_READ_HOLD_REGS) ||
        (fc == MB_FC_READ_INPUT_REGS) ||
+       (fc == MB_FC_WRITE_SINGLE_COIL) ||
        (fc == MB_FC_WRITE_SINGLE_REG))
     {
         return 8U;
@@ -239,6 +244,7 @@ static uint16_t MB_IsValidSlaveAddr(uint16_t addr);
 static uint16_t MB_CanonicalRegAddr(uint16_t addr);
 static void MB_FC03_ReadHolding(void);
 static void MB_FC04_ReadInput(void);
+static void MB_FC05_WriteSingleCoil(void);
 static void MB_FC06_WriteSingle(void);
 static void MB_FC10_WriteMultiple(void);
 static uint16_t MB_IsAcceptedSlave(uint8_t addr);
@@ -511,8 +517,13 @@ void MB_UpdateInputRegs(void)
     m->vdc_total      = MB_ToU16_0p1_U_Max(g_meter.vdc_total_V, MB_DC_TOTAL_DISPLAY_MAX_V);
     m->vbatt          = MB_ToU16_0p1_U_Max(g_meter.vbatt_V, MB_BATT_DISPLAY_MAX_V);
     m->ibatt          = MB_ToS16_0p1(g_meter.ibatt_A);
+    m->ibridge_bb     = MB_ToS16_0p1(g_meter.ibridge_bb_A);
     m->batt_soc_pct   = (uint16_t)(g_meter.batt_soc_pct * 10.0f);
-    m->pout_total_kW  = MB_ToU16_Scaled_U(g_meter.pout_total_kW, 100.0f);
+    /* Signed: active power direction (import/export, or forward/regen)
+     * matters here, same reasoning already applied to batt_power_kW below
+     * -- the unsigned _U helper clamps any non-positive value straight to
+     * 0, which is why reversed/negative power flow was showing as 0. */
+    m->pout_total_kW  = MB_ToS16_1(g_meter.pout_total_kW * 100.0f);
     m->sout_total_kVA = MB_ToU16_Scaled_U(g_meter.sout_total_kVA, 100.0f);
     m->pout_pf        = MB_ToU16_Scaled_U(g_meter.pout_pf, 1000.0f);
     m->pout_load_pct  = MB_ToU16_Scaled_U(g_meter.pout_load_pct, 10.0f);
@@ -535,11 +546,11 @@ void MB_UpdateInputRegs(void)
     m->iin_r_rms      = (uint16_t)(g_meter.iin_r_rms_A * 10.0f);
     m->iin_y_rms      = (uint16_t)(g_meter.iin_y_rms_A * 10.0f);
     m->iin_b_rms      = (uint16_t)(g_meter.iin_b_rms_A * 10.0f);
-    m->pout_u_kW      = MB_ToU16_Scaled_U(g_meter.pout_u_kW, 100.0f);
-    m->pout_v_kW      = MB_ToU16_Scaled_U(g_meter.pout_v_kW, 100.0f);
-    m->pout_w_kW      = MB_ToU16_Scaled_U(g_meter.pout_w_kW, 100.0f);
+    m->pout_u_kW      = MB_ToS16_1(g_meter.pout_u_kW * 100.0f);
+    m->pout_v_kW      = MB_ToS16_1(g_meter.pout_v_kW * 100.0f);
+    m->pout_w_kW      = MB_ToS16_1(g_meter.pout_w_kW * 100.0f);
     m->qout_total_kVAR = MB_ToU16_Scaled_U(g_meter.qout_total_kVAR, 100.0f);
-    m->pin_total_kW   = MB_ToU16_Scaled_U(g_meter.pin_total_kW, 100.0f);
+    m->pin_total_kW   = MB_ToS16_1(g_meter.pin_total_kW * 100.0f);
     m->efficiency_pct = MB_ToU16_Scaled_U(g_meter.efficiency_pct, 10.0f);
     m->output_freq_hz = MB_ToU16_Scaled_U(g_meter.output_freq_hz, 100.0f);
     m->bypass_freq_hz = MB_ToU16_Scaled_U(g_meter.bypass_freq_hz, 100.0f);
@@ -580,9 +591,9 @@ void MB_UpdateInputRegs(void)
     m->vout_vw_vll_rms = MB_ToU16_0p1_U(g_meter.vout_vw_vll_rms_V);
     m->vout_wu_vll_rms = MB_ToU16_0p1_U(g_meter.vout_wu_vll_rms_V);
 
-    m->pin_r_kW  = MB_ToU16_Scaled_U(g_meter.pin_r_kW, 100.0f);
-    m->pin_y_kW  = MB_ToU16_Scaled_U(g_meter.pin_y_kW, 100.0f);
-    m->pin_b_kW  = MB_ToU16_Scaled_U(g_meter.pin_b_kW, 100.0f);
+    m->pin_r_kW  = MB_ToS16_1(g_meter.pin_r_kW * 100.0f);
+    m->pin_y_kW  = MB_ToS16_1(g_meter.pin_y_kW * 100.0f);
+    m->pin_b_kW  = MB_ToS16_1(g_meter.pin_b_kW * 100.0f);
     m->pin_r_pf  = MB_ToU16_Scaled_U(g_meter.pin_r_pf, 1000.0f);
     m->pin_y_pf  = MB_ToU16_Scaled_U(g_meter.pin_y_pf, 1000.0f);
     m->pin_b_pf  = MB_ToU16_Scaled_U(g_meter.pin_b_pf, 1000.0f);
@@ -600,6 +611,67 @@ void MB_UpdateInputRegs(void)
     m->bb_epwm15_tzflg   = Cpu1ToCpu2Data.bb_epwm15_tzflg;
     m->bb_gpio38_level   = Cpu1ToCpu2Data.bb_gpio38_level;
     m->cpu1_fw_marker    = Cpu1ToCpu2Data.cpu1_fw_marker;
+
+    {
+        uint32_t seq_time = Seq_GetStateTimeMs();
+        uint32_t trip_reasons = Cpu1ToCpu2Data.trip_reason_flags |
+                                Seq_GetTripReasonFlags();
+        uint16_t rect_flags = 0U;
+        uint16_t stsw_flags = 0U;
+
+        if(g_rectseq.enable_req != 0U)              { rect_flags |= 0x0001U; }
+        if(g_rectseq.ss_con_cmd != 0U)              { rect_flags |= 0x0002U; }
+        if(g_rectseq.main_con_cmd != 0U)            { rect_flags |= 0x0004U; }
+        if(g_rectseq.prechg_ok != 0U)               { rect_flags |= 0x0008U; }
+        if(g_rectseq.auto_retry != 0U)              { rect_flags |= 0x0010U; }
+        if(g_rectseq.precharge_fail_latched != 0U)  { rect_flags |= 0x0020U; }
+        if(g_stsw.transfer_ok != 0U)                { stsw_flags |= 0x0001U; }
+        if(g_stsw.gpio_cmd != 0U)                   { stsw_flags |= 0x0002U; }
+        if(g_stsw.output_cmd != 0U)                 { stsw_flags |= 0x0004U; }
+        if(g_stsw.bypass_cmd != 0U)                 { stsw_flags |= 0x0008U; }
+        if(g_stsw.bypass_held != 0U)                { stsw_flags |= 0x0010U; }
+        if(g_stsw.track_enable != 0U)               { stsw_flags |= 0x0020U; }
+
+        m->system_operating_mode = Seq_GetSystemOperatingMode();
+        m->configured_mode       = Seq_GetConfiguredMode();
+        m->configured_mode_flags = Seq_GetConfiguredModeFlags();
+        m->seq_previous_state    = (uint16_t)Seq_GetPreviousState();
+        m->seq_state_time_lo     = (uint16_t)(seq_time & 0xFFFFUL);
+        m->seq_state_time_hi     = (uint16_t)(seq_time >> 16U);
+        m->rect_seq_state        = (uint16_t)g_rectseq.state;
+        m->rect_timer_lo         = (uint16_t)(g_rectseq.timer_ms & 0xFFFFUL);
+        m->rect_timer_hi         = (uint16_t)(g_rectseq.timer_ms >> 16U);
+        m->rect_grid_ok_lo       = (uint16_t)(g_rectseq.grid_ok_ms & 0xFFFFUL);
+        m->rect_grid_ok_hi       = (uint16_t)(g_rectseq.grid_ok_ms >> 16U);
+        m->rect_seq_flags        = rect_flags;
+        m->stsw_state            = (uint16_t)g_stsw.state;
+        m->bypass_state          = (uint16_t)g_stsw.bypass_state;
+        m->bypass_hold_reason    = (uint16_t)g_stsw.hold_reason;
+        m->stsw_flags            = stsw_flags;
+        m->stsw_sync_error       = (int16_t)MB_ToS16_0p1(g_stsw.sync_error_V);
+        m->transfer_count_ms     = g_stsw.transfer_count_ms;
+        m->retransfer_count_ms   = g_stsw.retransfer_count_ms;
+        m->overlap_ms            = g_stsw.overlap_ms;
+        m->wait_bus_count_ms     = g_stsw.wait_bus_count_ms;
+        m->bb_mode               = Cpu1ToCpu2Data.bb_mode;
+        m->bb_hw_state           = Cpu1ToCpu2Data.bb_hw_state;
+        m->bb_charge_phase       = Cpu1ToCpu2Data.bb_charge_phase;
+        m->protection_state      = Cpu1ToCpu2Data.protection_state;
+        m->parallel_sync_state   = Cpu1ToCpu2Data.parallel_sync_state;
+        m->parallel_sync_flags   = Cpu1ToCpu2Data.parallel_sync_flags;
+        m->cpu2_fault_hi         = (uint16_t)(g_cpu2_fault_flags >> 16U);
+        m->cpu1_status_lo2       = (uint16_t)(Cpu1ToCpu2Data.status_flags_ext & 0xFFFFUL);
+        m->cpu1_status_hi2       = (uint16_t)(Cpu1ToCpu2Data.status_flags_ext >> 16U);
+        m->rect_qualifier_flags  =
+            ((Cpu1ToCpu2Data.rect_input_ok != 0U) ? 0x0001U : 0U) |
+            ((Cpu1ToCpu2Data.rect_sync_ok != 0U)  ? 0x0002U : 0U);
+        m->seq_transition_reason = Seq_GetLastTransitionReason();
+        m->trip_reason_lo        = (uint16_t)(trip_reasons & 0xFFFFUL);
+        m->trip_reason_hi        = (uint16_t)(trip_reasons >> 16U);
+        m->cbc_inv_count         = Cpu1ToCpu2Data.cbc_inv_count;
+        m->cbc_rect_count        = Cpu1ToCpu2Data.cbc_rect_count;
+        m->cbc_bb_count          = Cpu1ToCpu2Data.cbc_bb_count;
+    }
 
 #if BENCH_DISABLE_ALL_FAULTS
     /* Temporary bench diagnostics at FC04 input registers 82..96.  These
@@ -778,7 +850,62 @@ static void MB_FC04_ReadInput(void)
  *===========================================================================*/
 
 
- static void MB_FC06_WriteSingle(void)
+/*============================================================================
+ * FC05 (0x05) - Write Single Coil
+ * Common ON/OFF/RESET command map shared with the SCIB HMI port.
+ *===========================================================================*/
+static void MB_FC05_WriteSingleCoil(void)
+{
+    uint16_t coil_addr = ((uint16_t)s_mb.rx_buf[2] << 8U) |
+                          (uint16_t)s_mb.rx_buf[3];
+    uint16_t value = ((uint16_t)s_mb.rx_buf[4] << 8U) |
+                      (uint16_t)s_mb.rx_buf[5];
+
+    if((coil_addr < MB_COIL_CMD_ON) || (coil_addr > MB_COIL_CMD_RESET))
+    {
+        MB_SendException(MB_FC_WRITE_SINGLE_COIL, MB_EX_ILLEGAL_ADDR);
+        return;
+    }
+
+    if((value != MB_COIL_ON_VALUE) && (value != MB_COIL_OFF_VALUE))
+    {
+        MB_SendException(MB_FC_WRITE_SINGLE_COIL, MB_EX_ILLEGAL_VALUE);
+        return;
+    }
+
+    if(value == MB_COIL_ON_VALUE)
+    {
+        if(coil_addr == MB_COIL_CMD_ON)
+        {
+            if(FRAM_SaveRunCommandState(1U) == 0U)
+            {
+                MB_SendException(MB_FC_WRITE_SINGLE_COIL, MB_EX_SLAVE_FAILURE);
+                return;
+            }
+            Seq_SetStartCmd();
+        }
+        else if(coil_addr == MB_COIL_CMD_OFF)
+        {
+            /* Stop first: safe shutdown must not depend on FRAM health. */
+            Seq_SetStopCmd();
+            if(FRAM_SaveRunCommandState(0U) == 0U)
+            {
+                MB_SendException(MB_FC_WRITE_SINGLE_COIL, MB_EX_SLAVE_FAILURE);
+                return;
+            }
+        }
+        else
+        {
+            Seq_SetResetCmd();
+        }
+        g_pending_cmd = 1U;
+    }
+
+    memcpy(s_mb.tx_buf, s_mb.rx_buf, 6U);
+    MB_SendResponse(6U);
+}
+
+static void MB_FC06_WriteSingle(void)
 {
     uint16_t reg_addr = ((uint16_t)s_mb.rx_buf[2] << 8U) | s_mb.rx_buf[3];
     uint16_t val      = ((uint16_t)s_mb.rx_buf[4] << 8U) | s_mb.rx_buf[5];
@@ -1055,6 +1182,7 @@ static void MB_ProcessFrame(void)
     {
         case MB_FC_READ_HOLD_REGS:   MB_FC03_ReadHolding();   break;
         case MB_FC_READ_INPUT_REGS:  MB_FC04_ReadInput();     break;
+        case MB_FC_WRITE_SINGLE_COIL:MB_FC05_WriteSingleCoil();break;
         case MB_FC_WRITE_SINGLE_REG: MB_FC06_WriteSingle();   break;
         case MB_FC_WRITE_MULTI_REGS: MB_FC10_WriteMultiple(); break;
         default:

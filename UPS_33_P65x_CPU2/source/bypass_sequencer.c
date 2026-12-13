@@ -113,6 +113,7 @@ void BypassSeq_Step(StaticSwitchCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
     uint16_t output_ok;
     uint16_t bypass_synced = ((cpu1->status_flags & CPU1_STATUS_BYPASS_SYNC) != 0UL) ? 1U : 0U;
     float du, dv, dw, max_diff;
+    float rdu, rdv, rdw, max_retxfer_diff;
     float retransfer_v_diff_V = cmd->inv_retransfer_v_diff_V;
 
     /* test_mode==3: grid-tied power export -- there's no "load" to protect
@@ -153,6 +154,16 @@ void BypassSeq_Step(StaticSwitchCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
     dv = cpu1->sync_filt_diff_v_V;
     dw = cpu1->sync_filt_diff_w_V;
     max_diff = Max3F32(du, dv, dw);
+
+    /* Retransfer check: |Voutput + Vinv| -- a different signal pair from
+     * the transfer check above (|Voutput - Vbypass|), matching ref's
+     * check_volt_difference() (sm_inv.c:459-474), which computes both
+     * independently. Used below to gate BYPASS_STATE_RETRANSFER_TRACK
+     * instead of reusing max_diff (the transfer-side diff). */
+    rdu = cpu1->sync_retxfer_diff_u_V;
+    rdv = cpu1->sync_retxfer_diff_v_V;
+    rdw = cpu1->sync_retxfer_diff_w_V;
+    max_retxfer_diff = Max3F32(rdu, rdv, rdw);
 
     s->sync_error_V = max_diff;
 
@@ -228,11 +239,17 @@ void BypassSeq_Step(StaticSwitchCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
     if(bypass_synced && (max_diff <= retransfer_v_diff_V))
     {
         if(s->transfer_count_ms < 0xFFFFU)   { s->transfer_count_ms++; }
-        if(s->retransfer_count_ms < 0xFFFFU) { s->retransfer_count_ms++; }
     }
     else
     {
         s->transfer_count_ms = 0U;
+    }
+    if(bypass_synced && (max_retxfer_diff <= retransfer_v_diff_V))
+    {
+        if(s->retransfer_count_ms < 0xFFFFU) { s->retransfer_count_ms++; }
+    }
+    else
+    {
         s->retransfer_count_ms = 0U;
     }
 
@@ -363,7 +380,7 @@ void BypassSeq_Step(StaticSwitchCtrl_t *s, const Cpu1ToCpu2_t *cpu1,
             }
             s->track_enable = 1U;
             cmd->bypass_sync_request = 1U;
-            if(bypass_synced && (max_diff <= retransfer_v_diff_V) &&
+            if(bypass_synced && (max_retxfer_diff <= retransfer_v_diff_V) &&
                (s->retransfer_count_ms >= cmd->inv_transfer_delay_ms))
             {
                 /* Command output contactor then wait for wired-AND bus to

@@ -47,6 +47,14 @@ extern InverterCtrl_t g_inv;
 #define PI_F     3.14159265f
 #define TWO_PI_F (2.0f * PI_F)
 
+/* UPS_Rect_P65x user_settings.h: #define SYNC_ANGLE (0.02f*PI*2.0f) -- a
+ * fixed angle advance/retard applied ONLY to the modulation-generating
+ * inverse Park (ref's sine_new/cosine_new, isr.h's New_Angle), not to any
+ * feedback DQ transform. Ported as the identical literal value: it isn't
+ * derived from any Ts formula in ref's own source, so there's no Ts-
+ * dependent rescaling to carry over here. */
+#define SYNC_ANGLE (0.02f * TWO_PI_F)
+
 /* ============================================================================
  * Static: ADALINE harmonic estimator — one order, one phase (same as inverter)
  * Matches UPS_Inv_P65x/UPS_Rect_P65x's harmonic_controller() exactly:
@@ -146,11 +154,24 @@ static void DQ_PosNeg_To_ABC_Rect(const VecDQ_t *pos, const VecDQ_t *neg,
     abc->c = -0.5f * alpha - 0.8660254f * beta;
 }
 
+/* Converts a millisecond delay into a tick count for the Fsw-rate counters
+ * in Rectifier_SenseGrid() (sync_ok_count/input_ok_count/input_fail_count).
+ * Previously used SAMP_FREQ_DEFAULT_HZ (2xFsw, the full double-update ISR
+ * rate) -- but Rectifier_SenseGrid() is only called once per Fsw cycle
+ * (s_rect_div halves the ISR rate in main_cpu1.c), so every one of these
+ * ms-based delays took ~2x as long in real time as configured (e.g. a
+ * configured 1000 ms sync_ok confirm took ~2 s). Uses the LIVE Fsw (not a
+ * compiled default) via EPWM_getTimeBasePeriod, matching the ts_sw pattern
+ * already used elsewhere in this file (Rectifier_VdcStep, Rectifier_
+ * RescaleGains) -- so a runtime PWM_SetRectifierTiming() change is
+ * reflected immediately, not just at the compiled default rate. */
 static uint32_t RectMsToTicks(uint16_t delay_ms)
 {
     uint32_t ticks;
+    float ts_sw;
     if(delay_ms == 0U) { return 1UL; }
-    ticks = (uint32_t)delay_ms * ((uint32_t)SAMP_FREQ_DEFAULT_HZ / 1000UL);
+    ts_sw = 2.0f * (float)EPWM_getTimeBasePeriod(EPWM1_BASE) / (float)CPU_FREQ_HZ;
+    ticks = (uint32_t)(((float)delay_ms / 1000.0f) / ts_sw);
     return (ticks == 0UL) ? 1UL : ticks;
 }
 
@@ -181,11 +202,26 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     p->fast_mains_ov_V = (float)INPUT_OV_TRIP_V;
     p->vff_gain        = 1.0f;
     p->vff_target      = 1.0f;   /* B4: ramp target initialised to same value  */
-    p->dvdt_ff_gain    = 0.0f;   /* B1: disabled until set via params          */
-    p->vbus_dvdt_deadband_V = 5.0f; /* B1: 5 V deadband before integrator decay*/
-    p->harm_gain       = 1.0f;
-    p->ctrl_gain       = 1.0f;
+    /* B1: ref's K_DVDT_FF defaults to 100.0 (active from boot, not disabled)
+     * -- applied here to dvBus_dt_pu at ref's own 2xFsw loop rate. Our
+     * Rectifier_VdcStep() runs at 1xFsw (half ref's rate, s_rect_div in
+     * main_cpu1.c), so dvBus_dt_pu per our sample is ~2x ref's per-sample
+     * delta for the same real-world dV/dt; gain halved to match ref's
+     * intended feedforward strength, same reasoning as the PI ki rescale
+     * above. */
+    p->dvdt_ff_gain    = 50.0f;
+    /* Ref's VBUS_DVDT_DEADBAND = 0.02 pu * DCBUS_POS_FULLSCALE_V(630V) = 12.6 V */
+    p->vbus_dvdt_deadband_V = 12.6f;
+    /* Ref: GHC = -(G_HC*0.01f) -- stored negative (see Rectifier_
+     * ApplyParams()'s rect_g_hc comment). Default register value gives
+     * ref's GHC ~ -1.0, so the compiled default here matches that sign,
+     * not +1.0. */
+    p->harm_gain       = -1.0f;
     p->zero_seq_gain   = 0.0f;
+    /* B9: ref's dc_ff_gain defaults to 1.0 (active from boot via CAN); this
+     * was left at the struct-zero default (0.0, feedforward silently off)
+     * before -- matches ref now. */
+    p->dc_ff_gain      = 1.0f;
     p->curr_ref_limit_A = (float)OC_INPUT_TRIP_A;
     p->rated_current_A = (float)UPS_RATED_CURRENT_A;
     p->power_import_limit_kW = (float)UPS_RATED_POWER_KVA;
@@ -194,13 +230,28 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     p->rev_pwr_trip_ms = 500U;
     p->walkin_time_ms  = 200U;
     p->oc_delay_ms     = 50U;
+    /* Compiled fallback matches the previous fixed RECT_BRIDGE_CURR_FULLSCALE_A
+     * constant -- unchanged behavior until recalibrated via Modbus for this
+     * board's actual current transducer rating. */
+    p->bridge_curr_fullscale_A = RECT_BRIDGE_CURR_FULLSCALE_A;
+    p->input_v_fullscale_V = INPUT_VOLT_FULLSCALE_V;
+    p->dc_v_fullscale_V    = DCBUS_POS_FULLSCALE_V;
     p->vdc_vin_ratio   = 1.35f;   /* Diode bridge ratio: Vdc ≈ 1.35 × VLL    */
 
-    /* DC bus voltage outer PI: BW ~20 Hz, now runs at Fsw (not 1ms).
-     * ki rescaled: ki_1ms × (Ts_sw / Ts_1ms) = 0.005 × (1/8000)/(1/1000)
-     *            = 0.005 × 0.125 = 0.000625                                 */
+    /* DC bus voltage outer PI, and both current PIs below: kp is ref's
+     * UPS_Rect_P65x value as-is (not Ts-dependent). ki is ref's value
+     * doubled -- ref runs its control ISR at 2x the switching frequency
+     * (ISR1_FREQUENCY_HZ = PWM_SWITCHING_FREQ_HZ * 2, both sides deployed
+     * at 5250 Hz), while Rectifier_Step() here runs at exactly 1x Fsw
+     * (s_rect_div in main_cpu1.c halves the call rate in double-update
+     * mode specifically to hold this). Half the update rate means twice
+     * the Ts, so ki must double to preserve ref's tuned integral
+     * bandwidth: ki_ours = ki_ref * (Ts_ours / Ts_ref) = ki_ref * 2.
+     * Ref's active GV_PI_KI is 0.01 (app_settings.h) -- a stale, long
+     * commented-out 0.004 sits next to it in ref's own source, which is
+     * what this file's ki=0.004 had been carried over from before. */
     p->vdc_pi.kp      = 1.3f;
-    p->vdc_pi.ki      = 0.004f;
+    p->vdc_pi.ki      = 0.02f;   /* ref GV_PI_KI 0.01 x 2 */
     p->vdc_pi.out_min = -0.97f;
     p->vdc_pi.out_max =  0.97f;
 
@@ -210,19 +261,28 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     /* Active damping gain: bridge current × ginvc injected into modulation   */
     p->ginvc = RECT_DAMPING_GAIN;
 
-    /* d-axis current PI (active power): BW ~1 kHz at Fsw                    */
-    /* Kp = L × ωc / Vdc_nom; Ki = R × ωc / Vdc_nom  (TODO: tune per LCL)  */
+    /* NPC midpoint-balance PI (ref's gv_mid_control, app_settings.h
+     * GV_MID_PI_KP/KI/MAX/MIN = 0.2 / 0.003 / ±0.025). ki doubled vs ref's
+     * 0.003, same Fsw-vs-2xFsw reasoning as every other ki in this file. */
+    p->mid_pi.kp      = 0.2f;
+    p->mid_pi.ki      = 0.006f;   /* ref GV_MID_PI_KI 0.003 x 2 */
+    p->mid_pi.out_min = -0.025f;
+    p->mid_pi.out_max =  0.025f;
+
+    /* d-axis current PI (active power). ki doubled vs ref's GI_PI_KI=0.01,
+     * same reasoning as vdc_pi above. */
     p->id_pi.kp      = 0.6f;
-    p->id_pi.ki      = 0.01f;
+    p->id_pi.ki      = 0.02f;   /* ref GI_PI_KI 0.01 x 2 */
     p->id_pi.out_min = -0.6f;
     p->id_pi.out_max =  0.6f;
 
     /* q-axis current PI (reactive power, unity PF target) */
     p->iq_pi.kp      = 0.6f;
-    p->iq_pi.ki      = 0.01f;
+    p->iq_pi.ki      = 0.02f;   /* ref GI_PI_KI 0.01 x 2 */
     p->iq_pi.out_min = -0.8f;
     p->iq_pi.out_max =  0.8f;
-    p->id_neg_pi.kp = 0.3f;  p->id_neg_pi.ki = 0.003f;
+    /* Negative-sequence d/q current PI. ki doubled vs ref's GI_N_PI_KI=0.003. */
+    p->id_neg_pi.kp = 0.3f;  p->id_neg_pi.ki = 0.006f;   /* ref GI_N_PI_KI 0.003 x 2 */
     p->id_neg_pi.out_min = -0.4f; p->id_neg_pi.out_max = 0.4f;
     p->iq_neg_pi = p->id_neg_pi;
 
@@ -253,6 +313,7 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
     p->sync_ok_count   = 0UL;
     p->spll_omega      = TWO_PI_F * GRID_FREQ_NOM_HZ;
     p->grid_freq_nom_hz = GRID_FREQ_NOM_HZ;  /* Default until auto-detected */
+    p->spll_freq_hz_filt = GRID_FREQ_NOM_HZ;  /* Avoid ramping from 0 at boot */
 
     /* ADALINE harmonic current compensator slots — active: 3,5,7,11,13.
      * lim_vals: per-order weight clamp, matching UPS_Rect_P65x's
@@ -260,16 +321,21 @@ void Rectifier_Init(RectifierCtrl_t *p, float vdc_ref_V)
      * orders 9/11/13 aren't in ref so they reuse the 7th-order limit as a
      * conservative floor.                                                   */
     uint16_t orders[HARM_NUM_ORDERS]   = {3U, 5U, 7U, 9U, 11U, 13U};
-    float    mu_vals[HARM_NUM_ORDERS]  = {0.25f, 0.2f, 0.15f, 0.1f, 0.08f, 0.06f};
     float    lim_vals[HARM_NUM_ORDERS] = {0.5f, 0.3f, 0.2f, 0.2f, 0.2f, 0.2f};
     uint32_t i;
     for(i = 0U; i < HARM_NUM_ORDERS; i++)
     {
-        p->harm_r[i].order = orders[i];  p->harm_r[i].mu = mu_vals[i];  p->harm_r[i].lim = lim_vals[i];
+        /* mu=0.03 matches ref's hardcoded ANN_PHx_{3,5,7}.gain (set every
+         * tick in run_control_loops(), not Modbus-settable there) -- this
+         * port's mu was 0.1, tuned (apparently) against an amps-scale
+         * error signal; now that the input is pu-scale (matching ref, see
+         * Rectifier_AdaptiveStep()), ref's own gain value is the correct
+         * starting point. Still Modbus-tunable via rect_harm_mu. */
+        p->harm_r[i].order = orders[i];  p->harm_r[i].mu = 0.03f;  p->harm_r[i].lim = lim_vals[i];
         p->harm_r[i].W_sin = 0.0f;       p->harm_r[i].W_cos = 0.0f;
-        p->harm_y[i].order = orders[i];  p->harm_y[i].mu = mu_vals[i];  p->harm_y[i].lim = lim_vals[i];
+        p->harm_y[i].order = orders[i];  p->harm_y[i].mu = 0.03f;  p->harm_y[i].lim = lim_vals[i];
         p->harm_y[i].W_sin = 0.0f;       p->harm_y[i].W_cos = 0.0f;
-        p->harm_b[i].order = orders[i];  p->harm_b[i].mu = mu_vals[i];  p->harm_b[i].lim = lim_vals[i];
+        p->harm_b[i].order = orders[i];  p->harm_b[i].mu = 0.03f;  p->harm_b[i].lim = lim_vals[i];
         p->harm_b[i].W_sin = 0.0f;       p->harm_b[i].W_cos = 0.0f;
     }
     p->harm_enable = HARM_ENABLE_MASK_DEFAULT;
@@ -302,6 +368,14 @@ void Rectifier_RescaleGains(RectifierCtrl_t *p)
     p->iq_pi.ki     *= ratio;
     p->id_neg_pi.ki *= ratio;
     p->iq_neg_pi.ki *= ratio;
+    p->mid_pi.ki    *= ratio;
+
+    /* dvdt_ff_gain multiplies a per-sample volts delta (dvBus_dt), which
+     * itself scales UP with Ts for the same real-world dV/dt rate -- the
+     * opposite direction from ki above, so this divides by ratio instead
+     * of multiplying, to keep the feedforward's real-world strength
+     * constant across any Fsw. */
+    p->dvdt_ff_gain /= ratio;
 
     /* SPLL loop filter: b0-b1 = 2×Kp (Ts-independent, unchanged);
      * b0+b1 = Ki×Ts (rescales by `ratio`, same as every ki field above). */
@@ -359,9 +433,18 @@ void Rectifier_SenseGrid(RectifierCtrl_t *p)
      * TI's SPLL_3PH_SRF library owns the loop filter + VCO/integration,
      * matching UPS_Rect_P65x's actual PLL exactly (see Rectifier_Init()).
      * ------------------------------------------------------------------ */
-    float inv_sqrt3 = 0.57735027f;
+    /* beta must end up as (2/3)*(sqrt(3)/2)*(b-c) = (b-c)/sqrt(3) -- matching
+     * ABC_To_DQ_Pos_Rect/ABC_To_DQ_Neg_Rect's own (already-correct) Clarke
+     * transform above in this file. The previous "(2/3)*(inv_sqrt3*(b-c))*
+     * 1.7320508f" had inv_sqrt3 (1/sqrt3) and 1.7320508 (sqrt3) cancel each
+     * other out exactly, silently collapsing it to (2/3)*(b-c) -- ~15.5%
+     * too large relative to alpha, so sqrt(alpha^2+beta^2) (input_peak_V)
+     * stopped being the constant peak magnitude a correctly-scaled Clarke
+     * pair gives for a balanced sinusoid and oscillated at 2x line
+     * frequency instead -- corrupting vdc_variable_mode's DC bus tracking
+     * and the input UV/OV window checks that read input_peak_V. */
     p->vin_ab_V.alpha = (2.0f/3.0f)*(p->vin_V.a - 0.5f*p->vin_V.b - 0.5f*p->vin_V.c);
-    p->vin_ab_V.beta  = (2.0f/3.0f)*(inv_sqrt3*(p->vin_V.b - p->vin_V.c))*1.7320508f;
+    p->vin_ab_V.beta  = (p->vin_V.b - p->vin_V.c) * 0.57735027f;
 
     p->spll_sin = sinf(p->spll_angle);
     p->spll_cos = cosf(p->spll_angle);
@@ -391,6 +474,9 @@ void Rectifier_SenseGrid(RectifierCtrl_t *p)
     p->spll_angle   = p->spll_lib.theta[1];
     p->spll_freq_hz = p->spll_lib.fo;
     p->spll_omega   = p->spll_freq_hz * (2.0f * 3.14159265f);
+    /* Filtered copy for grid_locked/DetectGridNominal() -- see field
+     * comment in ups_control.h. Same 0.99/0.01 EMA as filtered_pll_q. */
+    p->spll_freq_hz_filt = (p->spll_freq_hz_filt - p->spll_freq_hz) * 0.99f + p->spll_freq_hz;
 
     /* Lock confirmation (ref's SW1.Sync_ok, sm_rec.c) -- ADDITIONAL to
      * input_ok/grid_locked below (the existing frequency-window check),
@@ -433,9 +519,26 @@ void Rectifier_SenseGrid(RectifierCtrl_t *p)
         if(p->input_phase_rev_count <= -300) { p->input_phase_reversed = 0U; }
     }
 
-    /* Lock detection is parameterised through the acceptable input window. */
-    p->grid_locked = ((p->spll_freq_hz >= p->input_freq_min_hz) &&
-                      (p->spll_freq_hz <= p->input_freq_max_hz)) ? 1U : 0U;
+    /* Modulation angle sync correction -- matches ref's New_Angle = Reverse_
+     * phase ? (angleSPLL_radians - SYNC_ANGLE) : (angleSPLL_radians + SYNC_
+     * ANGLE), then sine_new/cosine_new from that. Only the final inverse-
+     * Park that builds mod_r/y/b uses this; every other DQ transform above
+     * stays on the raw spll_sin/spll_cos. */
+    {
+        float mod_angle = (p->input_phase_reversed != 0U) ?
+                           (p->spll_angle - SYNC_ANGLE) : (p->spll_angle + SYNC_ANGLE);
+        if(mod_angle < 0.0f)     { mod_angle += TWO_PI_F; }
+        if(mod_angle > TWO_PI_F) { mod_angle -= TWO_PI_F; }
+        p->mod_sin = sinf(mod_angle);
+        p->mod_cos = cosf(mod_angle);
+    }
+
+    /* Lock detection is parameterised through the acceptable input window.
+     * Uses the filtered frequency (see field comment) -- the raw value is
+     * noisy enough tick-to-tick to flap grid_locked even with a genuinely
+     * good lock. */
+    p->grid_locked = ((p->spll_freq_hz_filt >= p->input_freq_min_hz) &&
+                      (p->spll_freq_hz_filt <= p->input_freq_max_hz)) ? 1U : 0U;
 
     /* -------------------------------------------------------------------
      * Step 3: Variable DC bus reference tracking
@@ -446,8 +549,14 @@ void Rectifier_SenseGrid(RectifierCtrl_t *p)
         float vin_peak = sqrtf(p->vin_ab_V.alpha * p->vin_ab_V.alpha +
                                p->vin_ab_V.beta  * p->vin_ab_V.beta);
         float vdc_variable = p->vdc_vin_ratio * vin_peak;
-        /* Clamp to allowed range */
-        if(vdc_variable < (float)DC_BUS_MIN_V) { vdc_variable = (float)DC_BUS_MIN_V; }
+        /* Clamp to allowed range -- DC_BUS_MIN_V doesn't apply in test_mode,
+         * same reasoning as the Modbus setpoint clamp in ApplyParams(): lets
+         * this tracking mode follow AC voltage all the way down while
+         * bench-testing from a variac. DC_BUS_MAX_V stays a hard ceiling. */
+        if((vdc_variable < (float)DC_BUS_MIN_V) && (p->test_mode != 1U))
+        {
+            vdc_variable = (float)DC_BUS_MIN_V;
+        }
         if(vdc_variable > (float)DC_BUS_MAX_V) { vdc_variable = (float)DC_BUS_MAX_V; }
         p->vdc_ref_V = vdc_variable;
     }
@@ -524,21 +633,65 @@ void Rectifier_Step(RectifierCtrl_t *p)
     float inv_sqrt3 = 0.57735027f;
 
     /* -------------------------------------------------------------------
-     * Step 4: Clarke + Park on input current, then EMAVG filter (α=0.9)
+     * Step 4: Clarke + Park on input current (kept for active_power_kW --
+     * ref's own activePower_pu uses the RAW iInput_dq0_pos, not the
+     * filtered/bridge-sourced variable below) and on bridge current, then
+     * EMAVG filter the bridge current for the current loop.
      * EMAVG: filtered += 0.1 × (raw − filtered)
      * At Fsw=8kHz: BW ≈ 0.1×8000/(2π) ≈ 127 Hz — attenuates switching ripple.
      * ------------------------------------------------------------------ */
     p->iin_ab_A.alpha = (2.0f/3.0f)*(p->iin_A.a - 0.5f*p->iin_A.b - 0.5f*p->iin_A.c);
-    p->iin_ab_A.beta  = (2.0f/3.0f)*(inv_sqrt3*(p->iin_A.b - p->iin_A.c))*1.7320508f;
+    p->iin_ab_A.beta  = (p->iin_A.b - p->iin_A.c) * inv_sqrt3;
 
     ABC_To_DQ_Pos_Rect(&p->iin_A, p->spll_sin, p->spll_cos, &p->iin_dq_A);
-    ABC_To_DQ_Neg_Rect(&p->iin_A, p->spll_sin, p->spll_cos, &p->iin_dq_neg_A);
     ABC_To_DQ_Neg_Rect(&p->vin_V, p->spll_sin, p->spll_cos, &p->vin_dq_neg_V);
 
-    p->iin_filt_d += 0.1f * (p->iin_dq_A.d - p->iin_filt_d);
-    p->iin_filt_q += 0.1f * (p->iin_dq_A.q - p->iin_filt_q);
-    p->iin_neg_filt_d += 0.01f * (p->iin_dq_neg_A.d - p->iin_neg_filt_d);
-    p->iin_neg_filt_q += 0.01f * (p->iin_dq_neg_A.q - p->iin_neg_filt_q);
+    /* Current-loop feedback: ref's isr.h filterAndCheckForBusOverVoltage()
+     * assigns filtered_iInput_pos_d/q (the variable gi_id_out/gi_iq_out
+     * actually run against) FROM iRec_dq0_pos/neg -- bridge current, not
+     * iInput_dq0_pos/neg -- despite the misleading "iInput" name, with
+     * ref's own "//iRec_dq0_pos" comment confirming this is deliberate.
+     * This port previously fed the main loop from iin_dq_A (true grid
+     * input current) instead -- bridge current has fundamentally
+     * different dynamics (direct switching-node current, not filtered
+     * through the line inductor), so tuning/stability assumptions built
+     * against the wrong one would be wrong. Renamed to ibridge_* (not
+     * iin_*) specifically so this port doesn't repeat ref's own
+     * confusing naming mistake. neg-sequence coefficient matches ref's
+     * 0.995 (15 ms filter) in that same function, not the pos-sequence
+     * 0.9 this port had been using for both. */
+    ABC_To_DQ_Pos_Rect(&p->ibridge_A, p->spll_sin, p->spll_cos, &p->ibridge_dq_A);
+    ABC_To_DQ_Neg_Rect(&p->ibridge_A, p->spll_sin, p->spll_cos, &p->ibridge_dq_neg_A);
+
+    /* Hardware CBC/CMPSS is already correctly per-phase isolated at the
+     * EPWM/XBAR level (R->TRIPIN1/CMPSS8, Y->TRIPIN6/CMPSS2, B->TRIPIN7/
+     * CMPSS10, pwm_setup.c) -- a cycle-by-cycle trip on one phase forces
+     * only that phase's own two EPWM modules. But the CURRENT CONTROL
+     * LOOP is dq-domain: ibridge_A.a/b/c all feed the SAME Clarke/Park
+     * transform into one shared id/iq, and mod_dq gets inverse-transformed
+     * back out to ALL THREE phases below -- so a momentarily-abnormal
+     * reading on just the tripped phase (its bridge current during the
+     * forced-off window isn't representative of normal operation) would
+     * otherwise propagate into the other two phases' modulation through
+     * that shared transform, even though the hardware itself never
+     * touched their gates. Freeze the shared filtered feedback for this
+     * one tick -- reuse the previous value instead of blending in this
+     * tick's reading -- whenever any rectifier phase's own CBC flag is
+     * currently set, so the corrupted sample never enters the loop that
+     * feeds all three phases. Self-clears automatically next tick once
+     * the hardware's own CBC pulse-clear (at counter zero) has run. */
+    if(!((EPWM_getTripZoneFlagStatus(EPWM1_BASE)  & EPWM_TZ_FLAG_DCAEVT2) ||
+         (EPWM_getTripZoneFlagStatus(EPWM2_BASE)  & EPWM_TZ_FLAG_DCAEVT2) ||
+         (EPWM_getTripZoneFlagStatus(EPWM3_BASE)  & EPWM_TZ_FLAG_DCAEVT2) ||
+         (EPWM_getTripZoneFlagStatus(EPWM4_BASE)  & EPWM_TZ_FLAG_DCAEVT2) ||
+         (EPWM_getTripZoneFlagStatus(EPWM5_BASE)  & EPWM_TZ_FLAG_DCAEVT2) ||
+         (EPWM_getTripZoneFlagStatus(EPWM14_BASE) & EPWM_TZ_FLAG_DCAEVT2)))
+    {
+        p->ibridge_filt_d += 0.1f * (p->ibridge_dq_A.d - p->ibridge_filt_d);
+        p->ibridge_filt_q += 0.1f * (p->ibridge_dq_A.q - p->ibridge_filt_q);
+        p->ibridge_neg_filt_d += 0.005f * (p->ibridge_dq_neg_A.d - p->ibridge_neg_filt_d);
+        p->ibridge_neg_filt_q += 0.005f * (p->ibridge_dq_neg_A.q - p->ibridge_neg_filt_q);
+    }
 
     /* -------------------------------------------------------------------
      * Step 5: Inner current loop (dq)
@@ -582,15 +735,33 @@ void Rectifier_Step(RectifierCtrl_t *p)
             if(iq_seq < -iq_bias_limit) { iq_seq = -iq_bias_limit; }
             p->iq_ref_A += iq_seq;
         }
+
+        /* Mirrors Rectifier_VdcStep()'s own id_ref_A=0 clamp when disabled.
+         * Step()/AdaptiveStep() now run every Fsw tick unconditionally (see
+         * main_cpu1.c) so the control loop keeps tracking continuously
+         * through a fault/disable instead of freezing mod_r/y/b at
+         * whatever they were the instant of the trip -- matching ref's
+         * run_control_loops(), which also runs unconditionally and relies
+         * on the walk-in/current-limit references (not a frozen loop) to
+         * keep the output safe. id_ref_A already gets this treatment in
+         * VdcStep(); iq_ref_A needs the same here since it is computed in
+         * this function, not there. */
+        if(!p->enabled) { p->iq_ref_A = 0.0f; }
     }
 
     p->id_neg_ref_A = 0.0f;
     p->iq_neg_ref_A = 0.0f;
 
-    float id_err = (p->id_ref_A - p->iin_filt_d) / (float)INPUT_CURR_FULLSCALE_A;
-    float iq_err = (p->iq_ref_A - p->iin_filt_q) / (float)INPUT_CURR_FULLSCALE_A;
-    float id_neg_err = (p->id_neg_ref_A - p->iin_neg_filt_d) / (float)INPUT_CURR_FULLSCALE_A;
-    float iq_neg_err = (p->iq_neg_ref_A - p->iin_neg_filt_q) / (float)INPUT_CURR_FULLSCALE_A;
+    /* Feedback is bridge current (ibridge_filt_d/q), not input current --
+     * see Step 4 above. Kept the same INPUT_CURR_FULLSCALE_A pu base ref
+     * itself uses here (ref doesn't rescale when its filtered_iInput_pos_d
+     * is actually iRec-sourced either -- same Kp/Ki, same clamp constants,
+     * regardless of which raw channel feeds it), so the already ref-
+     * matched id_pi/iq_pi/id_neg_pi/iq_neg_pi gains stay valid unchanged. */
+    float id_err = (p->id_ref_A - p->ibridge_filt_d) / (float)INPUT_CURR_FULLSCALE_A;
+    float iq_err = (p->iq_ref_A - p->ibridge_filt_q) / (float)INPUT_CURR_FULLSCALE_A;
+    float id_neg_err = (p->id_neg_ref_A - p->ibridge_neg_filt_d) / (float)INPUT_CURR_FULLSCALE_A;
+    float iq_neg_err = (p->iq_neg_ref_A - p->ibridge_neg_filt_q) / (float)INPUT_CURR_FULLSCALE_A;
 
     /* B4: VFF gain soft ramp (0.0001 pu/sample) */
 #define VFF_RECT_RAMP_RATE  0.0001f
@@ -605,17 +776,28 @@ void Rectifier_Step(RectifierCtrl_t *p)
         if(p->vff_gain < p->vff_target) { p->vff_gain = p->vff_target; }
     }
 
-    /* Feed-forward voltage (grid voltage in dq, normalised to Vdc/2)        */
-    if(p->vdc_meas_V > 50.0f)
-    {
-        p->ff_vd_V = p->vff_gain * (p->vin_dq_V.d / (p->vdc_meas_V * 0.5f));
-        p->ff_vq_V = p->vff_gain * (p->vin_dq_V.q / (p->vdc_meas_V * 0.5f));
-    }
-    else
-    {
-        p->ff_vd_V = 0.0f;
-        p->ff_vq_V = 0.0f;
-    }
+    /* Feed-forward voltage. Ref's isr.h:
+     *   filtered_vInput_pos_d = EMAVG_MACRO(vInput_dq0_pos.d, ..., 0.98); // 4 ms
+     *   vdInv_pu = gi_id_out - filtered_vInput_pos_d*GVFF;
+     * -- a FIXED-scale relationship (GVFF alone), no division by the live
+     * bus voltage anywhere. This port previously divided by
+     * (vdc_meas_V*0.5f) every tick -- since ref's own "pu" is relative to
+     * a FIXED calibration constant (VINPUT_MAX_SENSE_VOLTS), not a live
+     * measurement, dividing by the live vdc_meas_V instead doesn't
+     * reproduce that: it makes the feedforward's effective strength
+     * change with the bus voltage itself (weaker as the bus sags,
+     * stronger as it rises), continuously moving the baseline id_pi has
+     * to trim around instead of giving it the fixed one ref's tuning
+     * (e.g. GVFF~1.8, id_pi +-0.6) assumes. Fixed by filtering vin_dq_V.d/q
+     * the same way ref does (matching filtered_vInput_pos_d/q exactly)
+     * and dividing by a FIXED nominal half-bus voltage (DC_BUS_NOM_V*0.5)
+     * instead of the live measurement -- this port's equivalent of ref's
+     * fixed calibration-constant pu base, since this file works in
+     * physical volts rather than ref's raw-ADC pu throughout. */
+    p->filtered_vin_pos_d_V += 0.02f * (p->vin_dq_V.d - p->filtered_vin_pos_d_V);
+    p->filtered_vin_pos_q_V += 0.02f * (p->vin_dq_V.q - p->filtered_vin_pos_q_V);
+    p->ff_vd_V = p->vff_gain * (p->filtered_vin_pos_d_V / (0.5f * (float)DC_BUS_NOM_V));
+    p->ff_vq_V = p->vff_gain * (p->filtered_vin_pos_q_V / (0.5f * (float)DC_BUS_NOM_V));
 
     if(p->open_loop)
     {
@@ -632,33 +814,157 @@ void Rectifier_Step(RectifierCtrl_t *p)
     }
     else
     {
-        p->mod_dq.d = (p->ctrl_gain * PI_Step(&p->id_pi, id_err)) + p->ff_vd_V;
-        p->mod_dq.q = (p->ctrl_gain * PI_Step(&p->iq_pi, iq_err)) + p->ff_vq_V;
-        p->mod_neg_dq.d = p->ctrl_gain * PI_Step(&p->id_neg_pi, id_neg_err);
-        p->mod_neg_dq.q = p->ctrl_gain * PI_Step(&p->iq_neg_pi, iq_neg_err);
+        /* Ref's isr.h: vdInv_pu = gi_id_out - filtered_vInput_pos_d*GVFF
+         * (subtracted) -- NOT added. ff_vd_V/ff_vq_V are the dominant term
+         * here (vff_gain defaults to 1.0, PI output is the small trim), so
+         * the sign of this term sets the overall phase of the bridge
+         * reference relative to the sensed grid voltage: with the SAME
+         * forward-Park convention confirmed matching ref's ABC_DQ0_POS_run
+         * exactly (d = alpha*cos + beta*sin) and the SAME inverse-Park
+         * convention matching ref's DQ0_ABC_run exactly, adding this term
+         * instead of subtracting it flips the bridge reference's dominant
+         * component to the opposite sign of the sensed grid voltage --
+         * i.e. the modulation comes out 180 deg phase-shifted from ref's. */
+        /* No gain multiplies gi_id_out/gi_iq_out/gi_n_id_out/gi_n_iq_out in
+         * ref's run_control_loops() -- vdInv_pu = gi_id_out - filtered_
+         * vInput_pos_d*GVFF, vdInv_n_pu = gi_n_id_out, used as-is. This
+         * port previously scaled all four PI outputs by ctrl_gain (fed
+         * from Modbus rect_g_recc/"G_RecC") -- but ref's G_RecC doesn't
+         * feed any such scaler on the rectifier board; it feeds GINVC (see
+         * the ginvc assignment in Rectifier_ApplyParams()) -- confirmed via
+         * RecAdvSetting.c: "GINVC = Repu.Rexps.G_RecC*0.01f". ref reuses
+         * the identical GINVC variable name on both the rectifier and
+         * inverter boards (fed from G_RecC and G_InvC respectively) only
+         * because they're separate single-board projects with no risk of
+         * collision -- in this merged port, G_RecC's actual role (the
+         * bridge-current active-damping gain) stays with ginvc. */
+        p->mod_dq.d = PI_Step(&p->id_pi, id_err) - p->ff_vd_V;
+        p->mod_dq.q = PI_Step(&p->iq_pi, iq_err) - p->ff_vq_V;
+        p->mod_neg_dq.d = PI_Step(&p->id_neg_pi, id_neg_err);
+        p->mod_neg_dq.q = PI_Step(&p->iq_neg_pi, iq_neg_err);
+
+        /* TEMPORARY DIAGNOSTIC (remove once the 3-phase imbalance is root-
+         * caused): still run id_neg_pi/iq_neg_pi above so their integrators
+         * don't go stale, but don't let the result reach the modulation --
+         * isolates whether the negative-sequence injection is the source of
+         * the unequal-amplitude/non-120 deg output seen in closed loop. */
+        p->mod_neg_dq.d = 0.0f;
+        p->mod_neg_dq.q = 0.0f;
     }
+    /* Matches ref's activePower_pu = vInput_dq0_pos.d*iInput_dq0_pos.d + ...
+     * -- the RAW (unfiltered) input-current Park output, not a filtered
+     * value, and genuinely iInput (grid current), not iRec (bridge). */
     p->active_power_kW = 0.0015f *
-        ((p->vin_dq_V.d * p->iin_filt_d) + (p->vin_dq_V.q * p->iin_filt_q));
+        ((p->vin_dq_V.d * p->iin_dq_A.d) + (p->vin_dq_V.q * p->iin_dq_A.q));
+
+    /* NPC midpoint (DC bus pos/neg) balance -- ref's gv_mid_control PI on
+     * Delta_V_Mid_sensed_pu_AVG (20 ms EMAVG of vBus_Pos_pu - vBus_Neg_pu),
+     * target 0, output injected as a common-mode term below.
+     * Rectifier_Step()/AdaptiveStep() now run every tick regardless of
+     * p->enabled (main_cpu1.c), matching ref's run_control_loops() -- but
+     * ref's OWN gating for this specific term is NOT "function is called",
+     * nor even REC_PWM_ON: it's the SEPARATE, slower Rectifier_ON walked-in
+     * flag (isr.h:1150-1160, set only once DC_Vref finishes its ~3 s ramp
+     * in Rectifier_VdcStep() -- see rect_fully_on there). While
+     * !Rectifier_ON (which covers BOTH "PWM off" AND "PWM on but still
+     * walking in"), ref forces gOffset=0, duty_0_pu=0, AND resets
+     * gv_mid_control.i10=0.0f every tick, handing the common-mode role to
+     * the buck-boost stage's own gOffset_BB instead. Mirror that exactly:
+     * compute normally once fully on; until then, force duty_0_pu and the
+     * PI's integrator to 0 so neither can sit on a stale/stray value that
+     * would otherwise go live, nor inject a full-strength correction for
+     * whatever pos/neg imbalance exists right at the moment PWM releases
+     * (before the rectifier's own switching has had any chance to settle
+     * it) -- the precise condition most likely to bias one leg's output
+     * immediately after pulse-release. */
+    if(p->rect_fully_on)
+    {
+        float mid_err_pu_raw = (g_adc_shadow.vdc_pos_V - g_adc_shadow.vdc_neg_V) /
+                               p->dc_v_fullscale_V;
+        p->dc_mid_err_pu_filt += 0.004f * (mid_err_pu_raw - p->dc_mid_err_pu_filt);
+        p->duty_0_pu = PI_Step(&p->mid_pi, p->dc_mid_err_pu_filt);
+    }
+    else
+    {
+        p->duty_0_pu = 0.0f;
+        p->mid_pi.integrator = 0.0f;
+    }
 
     /* -------------------------------------------------------------------
      * Step 6: Inverse Park → αβ modulation
      * ------------------------------------------------------------------ */
-    DQ_PosNeg_To_ABC_Rect(&p->mod_dq, &p->mod_neg_dq, p->spll_sin, p->spll_cos, &p->mod_3ph);
+    DQ_PosNeg_To_ABC_Rect(&p->mod_dq, &p->mod_neg_dq, p->mod_sin, p->mod_cos, &p->mod_3ph);
     p->mod_r = p->mod_3ph.a;
     p->mod_y = p->mod_3ph.b;
     p->mod_b = p->mod_3ph.c;
 
-    p->mod_r += p->ginvc * p->ibridge_A.a;
-    p->mod_y += p->ginvc * p->ibridge_A.b;
-    p->mod_b += p->ginvc * p->ibridge_A.c;
+    /* ref: gHall = -GINVC; vc_A = vRec_dq0.a + iRec_A_sensed_pu*gHall --
+     * GINVC/ginvc stored positive (Rectifier_Init()/ApplyParams()), negated
+     * here at the point of use, matching ref's structure exactly.
+     *
+     * iRec_A_sensed_pu is PU (ref's ADC scale normalizes every channel to
+     * ~[-1,1] at full scale), NOT raw amps -- this port's p->ibridge_A is
+     * physical amps (up to +-bridge_curr_fullscale_A, e.g. 300). Dividing
+     * here to match ref's actual pu-based formula: without it, ginvc's
+     * now-Modbus-settable range (0..<1.0, matching ref's own G_RecC<100
+     * ceiling, meant to multiply a +-1 pu value) instead multiplies a
+     * value up to 300x larger -- e.g. ginvc=0.5 * 150 A = 75, over 150x
+     * past the +-0.96 duty clamp, saturating the modulation solid (seen
+     * on the bench as the inner/clamp devices going fully on/off instead
+     * of PWM-switching). The old compiled default (0.003) was a hand-
+     * tuned compensation for that missing division, no longer needed or
+     * correct now that the division is explicit -- see Rectifier_Init()'s
+     * comment on the new default. */
+    float ibridge_pu_fullscale = (p->bridge_curr_fullscale_A > 0.0f) ?
+                                  p->bridge_curr_fullscale_A : 1.0f;
+    p->mod_r -= p->ginvc * (p->ibridge_A.a / ibridge_pu_fullscale);
+    p->mod_y -= p->ginvc * (p->ibridge_A.b / ibridge_pu_fullscale);
+    p->mod_b -= p->ginvc * (p->ibridge_A.c / ibridge_pu_fullscale);
 
-    /* Clamp modulation to [−1, +1] */
-    if(p->mod_r >  1.0f) p->mod_r =  1.0f;
-    if(p->mod_r < -1.0f) p->mod_r = -1.0f;
-    if(p->mod_y >  1.0f) p->mod_y =  1.0f;
-    if(p->mod_y < -1.0f) p->mod_y = -1.0f;
-    if(p->mod_b >  1.0f) p->mod_b =  1.0f;
-    if(p->mod_b < -1.0f) p->mod_b = -1.0f;
+    /* Common-mode midpoint-balance injection -- ref's "- duty_0_pu*gOffset"
+     * on vc_A/B/C, gOffset=0.5 while Rectifier_ON else 0.0 (isr.h:1151-1155).
+     * duty_0_pu is already forced to 0 above while !rect_fully_on, so the
+     * fixed 0.5f here is safe either way; kept as a literal rather than
+     * adding a redundant second rect_fully_on check for the same
+     * already-zeroed value. */
+    p->mod_r -= p->duty_0_pu * 0.5f;
+    p->mod_y -= p->duty_0_pu * 0.5f;
+    p->mod_b -= p->duty_0_pu * 0.5f;
+
+    /* ADALINE harmonic correction -- ref adds "+ harmonics*GHC" into vc_A/
+     * B/C at this same point, before the gPL filter. harm_corr_r/y/b are
+     * computed by Rectifier_AdaptiveStep(), now called BEFORE this function
+     * (main_cpu1.c) specifically so the result is ready here. */
+    p->mod_r += p->harm_corr_r;
+    p->mod_y += p->harm_corr_y;
+    p->mod_b += p->harm_corr_b;
+
+    /* Lead/extrapolation filter -- ref's duty_A_pu = vc_A*gPL -
+     * vc_A_Prev*(gPL-1.0f), gPL=2.0 (isr.h:1177-1190): one-sample linear
+     * extrapolation (current + Δ since last tick) compensating the
+     * one-sample computation/PWM-update delay. vc_r_prev stores the
+     * PRE-extrapolation value (this tick's mod_r above), matching ref's
+     * vc_A_Prev assignment order exactly. */
+#define RECT_GPL 2.0f
+    {
+        float vc_r = p->mod_r, vc_y = p->mod_y, vc_b = p->mod_b;
+        p->mod_r = vc_r * RECT_GPL - p->vc_r_prev * (RECT_GPL - 1.0f);
+        p->mod_y = vc_y * RECT_GPL - p->vc_y_prev * (RECT_GPL - 1.0f);
+        p->mod_b = vc_b * RECT_GPL - p->vc_b_prev * (RECT_GPL - 1.0f);
+        p->vc_r_prev = vc_r;
+        p->vc_y_prev = vc_y;
+        p->vc_b_prev = vc_b;
+    }
+
+    /* Clamp modulation to ref's DUTY_CLAMP (±0.96, not ±1.0 -- user_settings.h
+     * reserves 4% headroom) */
+#define RECT_DUTY_CLAMP 0.96f
+    if(p->mod_r >  RECT_DUTY_CLAMP) p->mod_r =  RECT_DUTY_CLAMP;
+    if(p->mod_r < -RECT_DUTY_CLAMP) p->mod_r = -RECT_DUTY_CLAMP;
+    if(p->mod_y >  RECT_DUTY_CLAMP) p->mod_y =  RECT_DUTY_CLAMP;
+    if(p->mod_y < -RECT_DUTY_CLAMP) p->mod_y = -RECT_DUTY_CLAMP;
+    if(p->mod_b >  RECT_DUTY_CLAMP) p->mod_b =  RECT_DUTY_CLAMP;
+    if(p->mod_b < -RECT_DUTY_CLAMP) p->mod_b = -RECT_DUTY_CLAMP;
 
     /* -------------------------------------------------------------------
      * Step 8: Write PWM compare values (3-level NPC modulation).
@@ -668,19 +974,39 @@ void Rectifier_Step(RectifierCtrl_t *p)
      * for the inverter, byte-identical in structure): the inactive leg is
      * disabled via an explicit Action-Qualifier continuous software force
      * (AQCSFRC = 0x09: A forced LOW, B forced HIGH), not by pinning its
-     * compare value to a boundary. CMPA is the HALF-period-scaled,
-     * magnitude-only duty, written to BOTH legs of a pair every call --
-     * harmless on the forced leg, whose output is statically overridden
-     * regardless of its own CMPA.
-     * ------------------------------------------------------------------ */
+     * compare value to a boundary. CMPA = TBPRD * |duty|, written to BOTH
+     * legs of a pair every call -- harmless on the forced leg, whose
+     * output is statically overridden regardless of its own CMPA.
+     *
+     * NO extra 0.5 factor here: `period` (EPWM_getTimeBasePeriod()) reads
+     * back the LIVE TBPRD register, which EPWM_C
+     onfigPowerLeg() already
+     * programmed to the half-period value (PWM_PERIOD_CNT_DEFAULT =
+     * CPU_FREQ_HZ/(2*SW_FREQ_HZ)) -- i.e. `period` IS TBPRD already, not
+     * ref's raw (un-halved) PWM_PERIOD_TICKS constant. Ref's own
+     * HAL_updatePWMDuty() divides THAT raw constant by 2 to arrive at the
+     * same TBPRD value its setup function separately programmed
+     * (PWM_PERIOD_TICKS>>1) -- both equal 12500 @ 8kHz/200MHz, matching
+     * our `period`. So ref's "PWM_PERIOD_TICKS/2.0 * |duty|" and our
+     * "period * |duty|" compute the IDENTICAL CMPA for the identical
+     * physical TBPRD -- an extra "*0.5f" on top of our already-TBPRD
+     * `period` would halve CMPA a second time, capping duty at half of
+     * what |duty| should give (confirmed on the bench: duty pinned under
+     * 50% regardless of how high the modulation index went). The
+     * inverter's equivalent code (inverter_ctrl.c) never had this extra
+     * factor -- only the rectifier did. */
     uint16_t period = EPWM_getTimeBasePeriod(EPWM1_BASE);
 
-    uint16_t duty_r_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_r));
-    uint16_t duty_y_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_y));
-    uint16_t duty_b_ticks = (uint16_t)((float)period * 0.5f * fabsf(p->mod_b));
+    float pwm_r = -p->mod_r;
+    float pwm_y = -p->mod_y;
+    float pwm_b = -p->mod_b;
+
+    uint16_t duty_r_ticks = (uint16_t)((float)period * fabsf(pwm_r));
+    uint16_t duty_y_ticks = (uint16_t)((float)period * fabsf(pwm_y));
+    uint16_t duty_b_ticks = (uint16_t)((float)period * fabsf(pwm_b));
 
     /* Rectifier R phase (EPWM1: T1/T3, EPWM2: T2/T4) */
-    if(p->mod_r > 0.0f)
+    if(pwm_r > 0.0f)
     {
         EPWM_setActionQualifierContSWForceAction(EPWM2_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
         EPWM_setActionQualifierContSWForceAction(EPWM2_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
@@ -698,7 +1024,7 @@ void Rectifier_Step(RectifierCtrl_t *p)
     EPWM_setCounterCompareValue(EPWM2_BASE, EPWM_COUNTER_COMPARE_A, duty_r_ticks);
 
     /* Rectifier Y phase (EPWM3: T1/T3, EPWM4: T2/T4) */
-    if(p->mod_y > 0.0f)
+    if(pwm_y > 0.0f)
     {
         EPWM_setActionQualifierContSWForceAction(EPWM4_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
         EPWM_setActionQualifierContSWForceAction(EPWM4_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
@@ -716,7 +1042,7 @@ void Rectifier_Step(RectifierCtrl_t *p)
     EPWM_setCounterCompareValue(EPWM4_BASE, EPWM_COUNTER_COMPARE_A, duty_y_ticks);
 
     /* Rectifier B phase (EPWM5: T1/T3, EPWM14: T2/T4) */
-    if(p->mod_b > 0.0f)
+    if(pwm_b > 0.0f)
     {
         EPWM_setActionQualifierContSWForceAction(EPWM14_BASE, EPWM_AQ_OUTPUT_A, EPWM_AQ_SW_OUTPUT_LOW);
         EPWM_setActionQualifierContSWForceAction(EPWM14_BASE, EPWM_AQ_OUTPUT_B, EPWM_AQ_SW_OUTPUT_HIGH);
@@ -736,33 +1062,84 @@ void Rectifier_Step(RectifierCtrl_t *p)
 
 /* ============================================================================
  * Rectifier_AdaptiveStep()  –  ADALINE harmonic current compensation.
- * Called from ISR_EPWM1 at Fsw, after Rectifier_Step().
+ * Called from ISR_EPWM1 at Fsw, BEFORE Rectifier_Step() (main_cpu1.c) so its
+ * output (harm_corr_r/y/b) is ready for Step() to add into the modulation
+ * before the PWM write -- it previously ran AFTER Step() and wrote p->mod_r/
+ * y/b directly, which Step()'s own PWM write (same tick) had already
+ * consumed, and the NEXT tick's Step() unconditionally overwrites mod_r/y/b
+ * again before this function runs -- so the correction never reached PWM.
  *
- * Estimates per-phase harmonic content in the current tracking error and
- * injects a compensation signal into the modulation indices, reducing input
- * current THD. Matches UPS_Rect_P65x's harmonic_controller() call pattern:
- * all three phases share the SAME base angle (p->spll_angle, matching ref's
- * single angleSPLL_radians) for a given harmonic order's trig basis -- only
- * the per-phase error input differs.
+ * Matches ref's harmonic_controller() call pattern exactly: fed the RAW
+ * sensed phase current in per-unit (iInput_X_sensed_pu), NOT an error
+ * against a reconstructed fundamental -- the per-order sin/cos correlation
+ * inside the ADALINE itself extracts that harmonic from the raw signal (the
+ * fundamental and other harmonics average out via orthogonality over many
+ * cycles). This port previously fed amps (not pu) and pre-subtracted an
+ * assumed cosine fundamental using a wrong trig identity for the Y/B phases
+ * (-sin(theta+-120 deg) is not cos(theta+-120 deg) -- a different function,
+ * not just a sign flip) -- neither of which matches ref.
+ *
+ * All three phases share the SAME base angle (p->spll_angle, matching ref's
+ * single angleSPLL_radians) for a given harmonic order's trig basis.
  * ========================================================================== */
 void Rectifier_AdaptiveStep(RectifierCtrl_t *p)
 {
+    p->harm_corr_r = 0.0f;
+    p->harm_corr_y = 0.0f;
+    p->harm_corr_b = 0.0f;
+
+    /* Matches ref's explicit zeroing of ANN_PHx_N.out_sin/out_cos while
+     * !Rectifier_ON (isr.h:1156-1158) -- Rectifier_ON is the SEPARATE,
+     * slower walked-in flag (rect_fully_on here, set only once DC_Vref's
+     * ~3 s ramp completes in Rectifier_VdcStep()), not REC_PWM_ON/
+     * p->enabled. This function now runs every tick regardless of
+     * p->enabled (main_cpu1.c), so without this the adaptive weights
+     * (W_sin/W_cos) would keep tracking whatever error signal iin_A
+     * produces while the bridge isn't switching -- line current through a
+     * blocked NPC bridge with no active switching is not representative
+     * of normal operation and could drive the weights somewhere that then
+     * injects straight into mod_r/y/b. Suppressing this for as long as ref
+     * does (through the whole walk-in, not just while PWM is fully off)
+     * matters here specifically: the walk-in window is exactly when the
+     * sensed current is least representative of steady-state harmonics.
+     * Reset the full adaptive state (weights AND the trig-basis delay
+     * registers, not just the output) for every order on every phase, not
+     * just zero the final sum. */
+    if(!p->rect_fully_on)
+    {
+        uint32_t k;
+        for(k = 0U; k < HARM_NUM_ORDERS; k++)
+        {
+            p->harm_r[k].W_sin = 0.0f; p->harm_r[k].W_cos = 0.0f;
+            p->harm_r[k].y_h   = 0.0f;
+            p->harm_r[k].sin_dly[0] = 0.0f; p->harm_r[k].sin_dly[1] = 0.0f;
+            p->harm_r[k].sin_dly[2] = 0.0f; p->harm_r[k].sin_dly[3] = 0.0f;
+            p->harm_r[k].cos_dly[0] = 0.0f; p->harm_r[k].cos_dly[1] = 0.0f;
+            p->harm_r[k].cos_dly[2] = 0.0f; p->harm_r[k].cos_dly[3] = 0.0f;
+
+            p->harm_y[k].W_sin = 0.0f; p->harm_y[k].W_cos = 0.0f;
+            p->harm_y[k].y_h   = 0.0f;
+            p->harm_y[k].sin_dly[0] = 0.0f; p->harm_y[k].sin_dly[1] = 0.0f;
+            p->harm_y[k].sin_dly[2] = 0.0f; p->harm_y[k].sin_dly[3] = 0.0f;
+            p->harm_y[k].cos_dly[0] = 0.0f; p->harm_y[k].cos_dly[1] = 0.0f;
+            p->harm_y[k].cos_dly[2] = 0.0f; p->harm_y[k].cos_dly[3] = 0.0f;
+
+            p->harm_b[k].W_sin = 0.0f; p->harm_b[k].W_cos = 0.0f;
+            p->harm_b[k].y_h   = 0.0f;
+            p->harm_b[k].sin_dly[0] = 0.0f; p->harm_b[k].sin_dly[1] = 0.0f;
+            p->harm_b[k].sin_dly[2] = 0.0f; p->harm_b[k].sin_dly[3] = 0.0f;
+            p->harm_b[k].cos_dly[0] = 0.0f; p->harm_b[k].cos_dly[1] = 0.0f;
+            p->harm_b[k].cos_dly[2] = 0.0f; p->harm_b[k].cos_dly[3] = 0.0f;
+        }
+        return;
+    }
+
     if(p->open_loop) { return; }
     if((p->harm_enable & HARM_ENABLE_MASK_DEFAULT) == 0U) { return; }
 
-    /* sin(spll_angle ± 2π/3) via angle-shift identity from spll_sin/spll_cos
-     * (already computed by the SPLL) -- used only for the sinusoidal
-     * current reference below, not for the harmonic basis. */
-    float sr = p->spll_sin, cr = p->spll_cos;
-    float sy = -0.5f*sr - 0.8660254f*cr;   /* sin(spll_angle - 2π/3) */
-    float sb = -0.5f*sr + 0.8660254f*cr;   /* sin(spll_angle + 2π/3) */
-
-    /* Error: measured abc current minus sinusoidal reference (id_ref mapped).
-     * cos(θ+π/2) = -sin(θ), so this reuses sy/sb above instead of its own
-     * cosf() call. */
-    float er = p->iin_A.a - p->id_ref_A * cr;
-    float ey = p->iin_A.b - p->id_ref_A * (-sy);
-    float eb = p->iin_A.c - p->id_ref_A * (-sb);
+    float ia_pu = p->iin_A.a / (float)INPUT_CURR_FULLSCALE_A;
+    float ib_pu = p->iin_A.b / (float)INPUT_CURR_FULLSCALE_A;
+    float ic_pu = p->iin_A.c / (float)INPUT_CURR_FULLSCALE_A;
 
     float harm_r = 0.0f, harm_y = 0.0f, harm_b = 0.0f;
     uint32_t i;
@@ -770,22 +1147,18 @@ void Rectifier_AdaptiveStep(RectifierCtrl_t *p)
     {
         if(p->harm_enable & (1U << i))
         {
-            Adaline_Step1(&p->harm_r[i], p->spll_angle, er, &harm_r);
-            Adaline_Step1(&p->harm_y[i], p->spll_angle, ey, &harm_y);
-            Adaline_Step1(&p->harm_b[i], p->spll_angle, eb, &harm_b);
+            Adaline_Step1(&p->harm_r[i], p->spll_angle, ia_pu, &harm_r);
+            Adaline_Step1(&p->harm_y[i], p->spll_angle, ib_pu, &harm_y);
+            Adaline_Step1(&p->harm_b[i], p->spll_angle, ic_pu, &harm_b);
         }
     }
 
-    /* Add harmonic correction and clamp modulation                         */
-    float mod_r = p->mod_r - (p->harm_gain * harm_r);
-    float mod_y = p->mod_y - (p->harm_gain * harm_y);
-    float mod_b = p->mod_b - (p->harm_gain * harm_b);
-    if(mod_r >  1.0f) mod_r =  1.0f; if(mod_r < -1.0f) mod_r = -1.0f;
-    if(mod_y >  1.0f) mod_y =  1.0f; if(mod_y < -1.0f) mod_y = -1.0f;
-    if(mod_b >  1.0f) mod_b =  1.0f; if(mod_b < -1.0f) mod_b = -1.0f;
-    p->mod_r = mod_r;
-    p->mod_y = mod_y;
-    p->mod_b = mod_b;
+    /* Ref adds the harmonic output into vc_A/B/C ("+ harmonics*GHC"), not
+     * subtracts -- this port previously subtracted it. Clamping now happens
+     * uniformly in Rectifier_Step() alongside the damping/midpoint terms. */
+    p->harm_corr_r = p->harm_gain * harm_r;
+    p->harm_corr_y = p->harm_gain * harm_y;
+    p->harm_corr_b = p->harm_gain * harm_b;
 }
 
 /* ============================================================================
@@ -800,29 +1173,121 @@ void Rectifier_AdaptiveStep(RectifierCtrl_t *p)
  * ========================================================================== */
 void Rectifier_VdcStep(RectifierCtrl_t *p)
 {
-    if(!p->enabled) { p->id_ref_A = 0.0f; p->dvdt_ff = 0.0f; return; }
+    if(!p->enabled)
+    {
+        p->id_ref_A = 0.0f;
+        p->dvdt_ff  = 0.0f;
+        /* Matches ref's sm_rec.c:754 (DC_Vref = vBus_sensed_pu) in the same
+         * trip/off block that clears Rectifier_ON -- keep the walk-in
+         * reference snapped to the live bus so the ramp below always
+         * starts from wherever the bus actually is, never a stale value. */
+        p->vdc_ref_walkin_V = g_adc_shadow.vdc_total_V;
+        p->rect_fully_on    = 0U;
+        return;
+    }
 
     p->vdc_meas_V = g_adc_shadow.vdc_total_V;
 
-    /* B1: DC bus dV/dt feedforward ---------------------------------------- */
     float dvBus_dt = p->vdc_meas_V - p->vdc_prev_V;
     p->vdc_prev_V = p->vdc_meas_V;
-    p->dvdt_ff = p->dvdt_ff_gain * dvBus_dt / (float)DCBUS_POS_FULLSCALE_V;
 
-    float vdc_err = p->vdc_ref_V - p->vdc_meas_V;
-    float vdc_err_pu = vdc_err / (float)DCBUS_POS_FULLSCALE_V;
-
-    /* B1: Decay integrator when bus is rising but still below reference.     *
-     * Prevents integrator wind-up fighting the dV/dt transient.             */
-    if((vdc_err > p->vbus_dvdt_deadband_V) && (dvBus_dt > 0.0f))
+    /* Ref's DC_Vref/Rectifier_ON (sm_rec.c:1031-1042): a second, slower
+     * walk-in stage beyond PWM-release (p->enabled). While not yet fully
+     * on, the reference the PI actually runs against ramps from the
+     * snapped bus voltage toward vdc_ref_V over ~3 s (ref's own comment)
+     * instead of jumping straight to the target the instant PWM releases.
+     * Once it arrives, rect_fully_on latches and this just tracks the live
+     * target directly (matching ref's "else DC_Vref = vBusRef_adj;" --
+     * e.g. so input-voltage-droop adjustments to vdc_ref_V still take
+     * effect without re-ramping). Scaled by dc_v_fullscale_V/3s so a
+     * smaller gap completes proportionally sooner, same as ref's own fixed
+     * pu-per-tick step. */
+    if(!p->rect_fully_on)
     {
+        float ts_sw = 2.0f * (float)EPWM_getTimeBasePeriod(EPWM1_BASE)
+                           / (float)CPU_FREQ_HZ;
+        float vdc_walkin_step_V = p->dc_v_fullscale_V * ts_sw / 3.0f;
+
+        /* Matches ref's single-sided check exactly (sm_rec.c:1034-1037):
+         * only ramps UP toward the target; if the bus is already at or
+         * above vdc_ref_V (e.g. a lower target than the current bus), it
+         * snaps and latches fully-on immediately on the first tick, same
+         * as ref -- no symmetric down-ramp. */
+        if(p->vdc_ref_walkin_V < p->vdc_ref_V)
+        {
+            p->vdc_ref_walkin_V += vdc_walkin_step_V;
+            if(p->vdc_ref_walkin_V > p->vdc_ref_V) { p->vdc_ref_walkin_V = p->vdc_ref_V; }
+        }
+        else
+        {
+            p->vdc_ref_walkin_V = p->vdc_ref_V;
+            p->rect_fully_on    = 1U;
+        }
+    }
+    else
+    {
+        p->vdc_ref_walkin_V = p->vdc_ref_V;
+    }
+
+    float vdc_err = p->vdc_ref_walkin_V - p->vdc_meas_V;
+    float vdc_err_pu = vdc_err / p->dc_v_fullscale_V;
+
+    /* B1: DC bus dV/dt feedforward + integrator decay, gated together on
+     * overshoot-and-rising, matching ref's run_control_loops() exactly:
+     * ref's vBus_err = vBus_sensed_pu - vBusRef_pu (bus ABOVE ref) -- our
+     * vdc_err = ref - meas is the opposite sign, so the same condition here
+     * is vdc_err < -deadband. dvdt_ff is otherwise exactly 0 in ref, not
+     * computed every tick unconditionally.
+     *
+     * This previously computed dvdt_ff unconditionally AND decayed the
+     * integrator on the OPPOSITE condition (vdc_err > +deadband -- bus
+     * BELOW ref while still rising toward it, the normal charge-up
+     * approach, not overshoot). That backward condition never decayed the
+     * integrator during an actual overshoot, so a large positive
+     * integrator built up during the approach kept blocking id_ref_A from
+     * swinging negative long after the bus had overshot the reference. */
+    /* Disabled in test_mode==1: bench testing drives vdc_meas_V by manually
+     * injecting/stepping an external DC source rather than through the
+     * rectifier's own switching action, which can produce a dvBus_dt far
+     * larger/steppier than anything the real closed loop would ever see --
+     * feeding that into dvdt_ff or using it to decay the integrator isn't
+     * representative of real operation and only muddies bench results. */
+    p->dvdt_ff = 0.0f;
+    /* Ref's isr.h:953 wraps this whole check in "if(Rectifier_ON)" -- the
+     * walked-in flag, not REC_PWM_ON/p->enabled. */
+    if(p->rect_fully_on && (p->test_mode != 1U) &&
+       (vdc_err < -p->vbus_dvdt_deadband_V) && (dvBus_dt > 0.0f))
+    {
+        p->dvdt_ff = p->dvdt_ff_gain * dvBus_dt / p->dc_v_fullscale_V;
         p->vdc_pi.integrator *= 0.95f;
     }
 
-    /* PI step — output is clamped by the parameterised current limits.      */
+    /* PI step, dv/dt feedforward, and the inverter-load feedforward below
+     * are all combined into id_ref_A BEFORE any clamp -- matching ref's
+     * idRef_pu = gv_vBus_out - dvdt_ff + can_idRef_ff (all three terms
+     * summed first; the walk-in and export clamps are then applied once,
+     * to that total, in run_control_loops()). Previously the import/export
+     * clamp ran here, then the feedforward below was added AFTER it with
+     * only a partial re-clamp (walk-in/positive side only) -- a negative
+     * feedforward contribution could have pushed id_ref_A past
+     * -export_limit_A uncaught. */
     p->id_ref_A = (PI_Step(&p->vdc_pi, vdc_err_pu) - p->dvdt_ff) *
                   (float)INPUT_CURR_FULLSCALE_A;
 
+    /* B9: Inverter output current feedforward (direct variable, replaces CAN) *
+     * Anticipates DC bus load from inverter output; vin_dq_V.d uses previous  *
+     * sample (updated in Rectifier_Step which runs after VdcStep).             */
+    if(p->dc_ff_gain > 0.0f)
+    {
+        float vin_d = p->vin_dq_V.d;
+        if(vin_d < 50.0f) { vin_d = 50.0f; }  /* Guard divide-by-zero / low Vin */
+        float id_ff_A = g_inv.filt_iout_pos_d * p->dc_ff_gain
+                        * GRID_VOLTAGE_PEAK_V / vin_d;
+        p->id_ref_A += id_ff_A;
+    }
+
+    /* Walk-in ramp + import/export clamp, applied once to the fully
+     * combined id_ref_A -- matches ref's single clamp point. */
     {
         float curr_limit = p->curr_ref_limit_A;
         float import_limit_A = curr_limit;
@@ -854,35 +1319,27 @@ void Rectifier_VdcStep(RectifierCtrl_t *p)
             if(walk_step < 0.001f) { walk_step = 0.001f; }
         }
 
-        if(p->id_walkin_limit_A < import_limit_A)
+        /* Matches ref's sm_rec.c walk-in exactly: a single if/else, not a
+         * ramp-up-only clamp. If import_limit_A has DECREASED (lower power/
+         * curr_ref_limit Modbus setting, or higher power_vd shrinking the
+         * power-based cap) below the current id_walkin_limit_A, this snaps
+         * id_walkin_limit_A straight down to the new, lower import_limit_A
+         * immediately via the else branch -- same as ref's
+         * "else iRect_Ref_limit_pu = Set_iRect_Ref_pu;". The previous
+         * ramp-up-only version had no path to ever lower id_walkin_limit_A
+         * once raised, so id_ref_A's upper clamp (below) could stay stuck
+         * at a stale, too-high ceiling after the limit was reduced. */
+        if(p->id_walkin_limit_A < import_limit_A - walk_step)
         {
             p->id_walkin_limit_A += walk_step;
-            if(p->id_walkin_limit_A > import_limit_A)
-            {
-                p->id_walkin_limit_A = import_limit_A;
-            }
+        }
+        else
+        {
+            p->id_walkin_limit_A = import_limit_A;
         }
 
-        if(p->id_ref_A > import_limit_A)  { p->id_ref_A = import_limit_A; }
-        if(p->id_ref_A < -export_limit_A) { p->id_ref_A = -export_limit_A; }
-    }
-
-    /* B9: Inverter output current feedforward (direct variable, replaces CAN) *
-     * Anticipates DC bus load from inverter output; vin_dq_V.d uses previous  *
-     * sample (updated in Rectifier_Step which runs after VdcStep).             */
-    if(p->dc_ff_gain > 0.0f)
-    {
-        float vin_d = p->vin_dq_V.d;
-        if(vin_d < 50.0f) { vin_d = 50.0f; }  /* Guard divide-by-zero / low Vin */
-        float id_ff_A = g_inv.filt_iout_pos_d * p->dc_ff_gain
-                        * GRID_VOLTAGE_PEAK_V / vin_d;
-        p->id_ref_A += id_ff_A;
-    }
-
-    /* Clamp id_ref to walk-in limit (positive current only on startup)        */
-    if(p->id_ref_A > p->id_walkin_limit_A)
-    {
-        p->id_ref_A = p->id_walkin_limit_A;
+        if(p->id_ref_A > p->id_walkin_limit_A) { p->id_ref_A = p->id_walkin_limit_A; }
+        if(p->id_ref_A < -export_limit_A)      { p->id_ref_A = -export_limit_A; }
     }
 }
 
@@ -908,7 +1365,7 @@ void Rectifier_SetVdcRef(RectifierCtrl_t *p, float vdc_ref_V)
  * ========================================================================== */
 void Rectifier_DetectGridNominal(RectifierCtrl_t *p)
 {
-    float nom = (p->spll_freq_hz >= 55.0f) ? 60.0f : 50.0f;
+    float nom = (p->spll_freq_hz_filt >= 55.0f) ? 60.0f : 50.0f;
     p->grid_freq_nom_hz = nom;
 
     if(!p->input_freq_window_custom)
@@ -921,14 +1378,58 @@ void Rectifier_DetectGridNominal(RectifierCtrl_t *p)
 void Rectifier_ApplyParams(RectifierCtrl_t *p,
                            const volatile Cpu2ToCpu1_t *par)
 {
-    if(par->rect_dc_voltage_ref_V >= (float)DC_BUS_MIN_V &&
-       par->rect_dc_voltage_ref_V <= (float)DC_BUS_MAX_V)
+    /* Transducer full-scale calibration -- see ups_control.h's field
+     * comments. Falls back to the compiled default set in Rectifier_Init()
+     * if these registers are still 0 (uncalibrated). */
+    if(par->input_v_fullscale_V > 0.0f) { p->input_v_fullscale_V = par->input_v_fullscale_V; }
+    if(par->dc_v_fullscale_V    > 0.0f) { p->dc_v_fullscale_V    = par->dc_v_fullscale_V; }
+
+    /* Matches ref's RecAdv_ApplyExpertSettings() exactly: DCVoltRef is a
+     * plain signed `int` there with only an upper clamp applied to the
+     * derived pu value (vBusRef_pu > 1.27f -> 1.27f) -- no lower bound, no
+     * positive-only restriction, and not conditioned on any test/bench
+     * mode. A negative (or sub-DC_BUS_MIN_V) reference is therefore a
+     * deliberately allowed value in ref, not an oversight, so this no
+     * longer restricts anything beyond the upper hardware ceiling
+     * (DC_BUS_MAX_V) -- a real over-voltage limit, unlike the lower bound
+     * this used to enforce. */
+    if(par->rect_dc_voltage_ref_V <= (float)DC_BUS_MAX_V)
     {
         p->vdc_ref_V = par->rect_dc_voltage_ref_V;
     }
-    if(par->rect_g_vff > 0.0f)             { p->vff_target = par->rect_g_vff; } /* B4: ramp to new target */
-    if(par->rect_g_hc > 0.0f)              { p->harm_gain = par->rect_g_hc; }
-    if(par->rect_g_recc > 0.0f)            { p->ctrl_gain = par->rect_g_recc; }
+    /* Ref: "if(G_VFF < 200) Set_GVFF = G_VFF*0.01f" -- upper bound only
+     * (Set_GVFF < 2.0), no lower bound; g_vff is int16_t (signed) and ref
+     * allows it negative. The old ">=0.0f" already let 0.0 through (so no
+     * boot-sentinel protection was in play here to begin with, unlike
+     * rect_g_recc/rect_g_hc above) -- just widening to ref's actual
+     * ceiling, same as those two. B4: ramp to new target. */
+    if(par->rect_g_vff < 2.0f)             { p->vff_target = par->rect_g_vff; }
+    /* Ref's RecAdvSetting.c: "GHC = -(float32_t)Repu.Rexps.G_HC*0.01f" --
+     * UNCONDITIONAL and NEGATED (not ">0 means apply", and not stored
+     * positive). g_hc/G_HC is int16_t (signed) -- rejecting <=0 here was
+     * wrong twice over: it silently dropped legitimate negative settings,
+     * AND stored the result with the opposite sign from ref (this port's
+     * harm_gain was +1.0 by default where ref's equivalent default is -1.0
+     * for the same register value). Only "!= 0.0f" is kept as the IPC
+     * boot-sentinel exclusion (0 = CPU2 hasn't relayed a real value yet --
+     * ref has no such phase, settings are FRAM-loaded before the control
+     * loop ever runs, so it needs no sentinel at all). */
+    if(par->rect_g_hc != 0.0f)             { p->harm_gain = -par->rect_g_hc; }
+    /* rect_g_recc ("G_RecC") feeds GINVC on ref's rectifier board, not a
+     * current-loop PI scaler -- see Rectifier_Step()'s comment. Ref:
+     * "if(Repu.Rexps.G_RecC < 100) GINVC = Repu.Rexps.G_RecC*0.01f" --
+     * an UPPER bound only (GINVC < 1.0), no lower bound -- g_recc is
+     * int16_t (signed) and ref allows it negative. ">0.0f" wrongly
+     * rejected 0..negative; "!=0.0f" keeps only the IPC boot-sentinel
+     * exclusion, and "<1.0f" replicates ref's actual ceiling. Stored
+     * positive (matching ref's GINVC) -- the negation happens only at the
+     * point of injection (Rectifier_Step()), matching ref's gHall=-GINVC;
+     * per standing convention, a sign change belongs only at the ADC read
+     * (ibridge_A's CT-polarity compensation), not here. */
+    if((par->rect_g_recc != 0.0f) && (par->rect_g_recc < 1.0f))
+    {
+        p->ginvc = par->rect_g_recc;
+    }
     if(par->rect_g_iz > 0.0f)              { p->zero_seq_gain = par->rect_g_iz; }
     if(par->rect_curr_ref_limit_A > 0.0f)  { p->curr_ref_limit_A = par->rect_curr_ref_limit_A; }
     if(par->rect_rated_current_A > 0.0f)   { p->rated_current_A = par->rect_rated_current_A; }
@@ -1027,8 +1528,22 @@ void Rectifier_ApplyParams(RectifierCtrl_t *p,
 void Rectifier_Enable(RectifierCtrl_t *p)
 {
     p->id_walkin_limit_A = 0.0f;  /* Reset walk-in ramp on each enable        */
-    p->iin_filt_d        = 0.0f;  /* Reset EMAVG filter state                 */
-    p->iin_filt_q        = 0.0f;
+    p->ibridge_filt_d     = 0.0f;  /* Reset EMAVG filter state                 */
+    p->ibridge_filt_q     = 0.0f;
+    p->ibridge_neg_filt_d = 0.0f;
+    p->ibridge_neg_filt_q = 0.0f;
+    p->dc_mid_err_pu_filt = 0.0f;  /* NPC midpoint EMAVG filter state         */
+    p->duty_0_pu          = 0.0f;
+    p->vc_r_prev          = 0.0f;  /* gPL lead-filter state -- avoid a spike  */
+    p->vc_y_prev          = 0.0f;  /* on enable from stale pre-disable values */
+    p->vc_b_prev          = 0.0f;
+    /* Snap to the current (already-live, SenseGrid runs unconditionally)
+     * grid voltage rather than zero -- unlike ibridge_filt_d/q (genuinely
+     * ~0 while disabled), grid voltage is present regardless of enabled
+     * state, so a zero reset would fake a "voltage ramping up from
+     * nothing" transient into the feedforward instead of avoiding one. */
+    p->filtered_vin_pos_d_V = p->vin_dq_V.d;
+    p->filtered_vin_pos_q_V = p->vin_dq_V.q;
     p->vdc_prev_V        = p->vdc_meas_V;  /* B1: prevent derivative spike    */
     p->dvdt_ff           = 0.0f;           /* B1: clear feedforward state      */
     p->input_phase_rev_count = 0;          /* D3: reset phase reversal counter */
@@ -1051,4 +1566,5 @@ void Rectifier_Disable(RectifierCtrl_t *p)
     p->id_pi.integrator = 0.0f;
     p->iq_pi.integrator = 0.0f;
     p->vdc_pi.integrator = 0.0f;
+    p->mid_pi.integrator = 0.0f;
 }

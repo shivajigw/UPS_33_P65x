@@ -32,11 +32,14 @@
  *                                      matching the module's own cadence)
  *   Q = √(S² − P²)                   (reactive power, VAR, aggregate)
  *
- * Frequency measurement for grid_freq_hz/output_freq_hz/bypass_freq_hz is
- * UNCHANGED (CPU1's SPLL / Meter_UpdateFreq()'s own zero-crossing detector)
- * -- deliberately not replaced with the sine analyzer's .acFreqAvg, which
- * only updates every 100 cycles (~2 s); those existing paths update every
- * cycle (~20 ms) and other code may depend on that responsiveness.
+ * grid_freq_hz (HMI/Modbus "Input Freq") sources from the mains sine
+ * analyzer's .acFreqAvg, matching ref's gridFreq_sensed_Hz = sine_mains_A.
+ * acFreqAvg exactly -- see the "Step E: Frequency tracking" comment below
+ * for why CPU1's raw per-tick SPLL frequency (the previous source) isn't
+ * what ref displays. output_freq_hz/bypass_freq_hz are unchanged (CPU1's
+ * SPLL when synced to the bus, or Meter_UpdateFreq()'s own zero-crossing
+ * detector otherwise) -- no equivalent ref mechanism was found for those
+ * two during this pass, so left alone pending separate review.
  ******************************************************************************/
 
 #include "../include/F28P65x_Device.h"
@@ -48,7 +51,20 @@
 #define METER_RATED_KVA             33.0f
 #define METER_MIN_FREQ_HZ           40.0f
 #define METER_MAX_FREQ_HZ           70.0f
-#define METER_TELEMETRY_RATE_HZ     10000.0f
+/* Meter_Sample10k() is driven once per CPU1 EPWM ISR (main_cpu2.c), whose
+ * actual rate is 2*Fsw in double-update mode -- 10500 Hz at the compiled
+ * default SW_FREQ_DEFAULT_HZ=5250, not 10000. The mismatch made every
+ * sine-analyzer frequency output (HMI/Modbus "Input/Output/Bypass Freq")
+ * read ~4.8% low (confirmed on the bench: 50.3 Hz actual read as 47.88 Hz,
+ * matching 50.3*(10000/10500)=47.9 almost exactly).
+ *
+ * This is now only the BOOT-TIME FALLBACK (Meter_Init(), before any real
+ * IPC telemetry has arrived) -- Meter_Sample10k() reconfigures every sine
+ * analyzer to cpu1->isr_rate_hz (PWM_GetIsrRateHz(), relayed live from
+ * CPU1) whenever it changes, so a runtime sw_freq_rect Modbus write
+ * changing Fsw stays correct instead of silently drifting back to this
+ * fixed value's assumption. */
+#define METER_TELEMETRY_RATE_HZ     10500.0f
 #define METER_ANALYZER_RATE_HZ      (METER_TELEMETRY_RATE_HZ / 3.0f)
 #define METER_PUBLISH_RATE_HZ       1000.0f
 /* Zero-crossing deadband (V) -- same purpose as ref's 0.05 pu threshold,
@@ -135,6 +151,41 @@ void Meter_Sample10k(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
 {
     static uint16_t s_phase = 0U;
     uint16_t i = s_phase;
+
+    /* Re-configure every sine analyzer's sample rate whenever CPU1's actual
+     * ISR rate (hence this function's real call rate, since it's driven
+     * once per that same ISR) changes -- e.g. a runtime sw_freq_rect
+     * Modbus write changing Fsw. METER_TELEMETRY_RATE_HZ is only the
+     * boot-time fallback (Meter_Init(), before any real IPC telemetry has
+     * arrived) -- isr_rate_hz==0 that early is what the >100 guard
+     * excludes. POWER_MEAS_SINE_ANALYZER_config() also recomputes
+     * nSamplesMin/Max/emaFilterMultiplier from the rate, so a bare
+     * sampleFreq write wouldn't be enough -- the full reconfigure call is
+     * needed, not just updating one field. */
+    {
+        static float s_last_isr_rate_hz = 0.0f;
+        float isr_rate_hz = (cpu1->isr_rate_hz > 100.0f) ?
+                            cpu1->isr_rate_hz : METER_TELEMETRY_RATE_HZ;
+        if(fabsf(isr_rate_hz - s_last_isr_rate_hz) > 1.0f)
+        {
+            float analyzer_rate_hz = isr_rate_hz / 3.0f;
+            uint16_t j;
+            for(j = 0U; j < 3U; j++)
+            {
+                POWER_MEAS_SINE_ANALYZER_config(&m->sa_vin[j], analyzer_rate_hz,
+                    METER_SA_THRESHOLD_V, METER_MAX_FREQ_HZ, METER_MIN_FREQ_HZ);
+                POWER_MEAS_SINE_ANALYZER_config(&m->sa_vout[j], analyzer_rate_hz,
+                    METER_SA_THRESHOLD_V, METER_MAX_FREQ_HZ, METER_MIN_FREQ_HZ);
+                POWER_MEAS_SINE_ANALYZER_config(&m->sa_vbypass[j], analyzer_rate_hz,
+                    METER_SA_THRESHOLD_V, METER_MAX_FREQ_HZ, METER_MIN_FREQ_HZ);
+                POWER_MEAS_SINE_ANALYZER_config(&m->sa_vinv[j], analyzer_rate_hz,
+                    METER_SA_THRESHOLD_V, METER_MAX_FREQ_HZ, METER_MIN_FREQ_HZ);
+                POWER_MEAS_SINE_ANALYZER_config(&m->sa_rect[j], analyzer_rate_hz,
+                    METER_SA_THRESHOLD_V, METER_MAX_FREQ_HZ, METER_MIN_FREQ_HZ);
+            }
+            s_last_isr_rate_hz = isr_rate_hz;
+        }
+    }
 
     /* -------------------------------------------------------------------
      * Step A: Feed this tick's instantaneous samples into each analyzer,
@@ -323,6 +374,7 @@ void Meter_Publish1ms(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
     m->vdc_neg_V   = cpu1->vdc_neg_V;
     m->vbatt_V     = cpu1->vbatt_V;
     m->ibatt_A     = cpu1->ibatt_A;
+    m->ibridge_bb_A = cpu1->ibridge_bb_A;
 
     if(m->vdc_pos_V < METER_MIN_VALID_DC_V) { m->vdc_pos_V = 0.0f; }
     if(m->vdc_neg_V < METER_MIN_VALID_DC_V) { m->vdc_neg_V = 0.0f; }
@@ -347,10 +399,33 @@ void Meter_Publish1ms(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
     }
 
     /* -------------------------------------------------------------------
-     * Step E: Frequency tracking -- unchanged (CPU1 SPLL / own zero-
-     * crossing detector), deliberately not replaced with the sine
-     * analyzers' .acFreqAvg (100-cycle/~2s cadence -- too slow for these
-     * fields' existing consumers). See file header.
+     * Step E: Frequency tracking.
+     *
+     * grid_freq_hz (HMI/Modbus "Input Freq") now sources from the mains
+     * sine analyzer's .acFreqAvg (m->sa_vin[0], R-phase), matching ref's
+     * actual mechanism exactly: UPS_Rect_P65x's isr.h sets
+     * gridFreq_sensed_Hz = sine_mains_A.acFreqAvg (sine_mains_A is that
+     * project's own POWER_MEAS_SINE_ANALYZER instance on A-phase mains),
+     * and sm_rec.c's ACTUAL_VALS.Input_Freq -- the SAME value shown on its
+     * HMI and used by its own check_frequency() abnormal-frequency trip --
+     * reads directly from gridFreq_sensed_Hz. Ref does not have a separate
+     * "fast" frequency path at all; the one slow (~100-cycle, ~1-2 s),
+     * zero-crossing-averaged value serves both display and that trip
+     * check.
+     *
+     * Previously relayed CPU1's g_rect.spll_freq_hz (the SPLL's raw, per-
+     * tick VCO frequency estimate) directly -- the stated reason ("other
+     * code may depend on that responsiveness") doesn't hold up: grep shows
+     * g_meter.grid_freq_hz/output_freq_hz/bypass_freq_hz have no consumer
+     * anywhere on CPU2 except the Modbus/HMI telemetry registers
+     * themselves (modbus_rtu.c, hmi_comm.c) -- nothing else reads them.
+     * CPU1's OWN internal grid_locked/input_ok frequency-window gating
+     * (rectifier_ctrl.c) reads g_rect.spll_freq_hz directly on CPU1 and is
+     * entirely unaffected by this -- that is a separate, legitimately-fast
+     * local gate, not what gets displayed here. The raw per-tick SPLL
+     * value is what was making the HMI's Input Freq reading visibly jump
+     * around tick to tick instead of holding a stable number the way
+     * ref's HMI does.
      * ------------------------------------------------------------------ */
     {
         uint16_t grid_valid = (m->vin_avg_rms_V > METER_MIN_VALID_FREQ_V_RMS) ? 1U : 0U;
@@ -363,14 +438,16 @@ void Meter_Publish1ms(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
         static float s_vbyp_prev = 0.0f;
         static uint16_t s_vbyp_since_cross_samples = 0U;
 
-        /* Do not expose an unlocked/out-of-range SPLL transient as a valid
-         * input frequency. Comparisons also reject NaN without relying on a
-         * target-library isfinite() implementation. */
+        /* Do not expose an invalid/out-of-range reading (including the
+         * analyzer's own self-zeroed acFreqAvg when AC is absent -- see
+         * power_meas_sine_analyzer.h) as a valid input frequency.
+         * Comparisons also reject NaN without relying on a target-library
+         * isfinite() implementation. */
         if((grid_valid != 0U) &&
-           (cpu1->grid_freq_hz >= METER_MIN_FREQ_HZ) &&
-           (cpu1->grid_freq_hz <= METER_MAX_FREQ_HZ))
+           (m->sa_vin[0].acFreqAvg >= METER_MIN_FREQ_HZ) &&
+           (m->sa_vin[0].acFreqAvg <= METER_MAX_FREQ_HZ))
         {
-            m->grid_freq_hz = cpu1->grid_freq_hz;
+            m->grid_freq_hz = m->sa_vin[0].acFreqAvg;
         }
         else
         {
@@ -407,4 +484,21 @@ void Meter_Publish1ms(MeteringData_t *m, const Cpu1ToCpu2_t *cpu1)
             s_vbyp_since_cross_samples = 0U;
         }
     }
+
+    /* Temperature MUX channels -- relayed from CPU1's g_fan.temp_C[]
+     * (fan_ctrl.c) via Cpu1ToCpu2Data.temp_c[]/temp_max_all_C/
+     * temp_max_all_ch (main_cpu1.c:PublishCpu1Telemetry()). Was never
+     * populated before -- Modbus temp_ch[16]/temp_max/temp_max_ch
+     * (modbus_rtu.c/hmi_comm.c) and protection_logic.c's own overtemp
+     * check (ProtLogic_Step()) read m->temp_c[]/temp_max_c unconditionally,
+     * so both silently always saw 0°C until now. */
+    {
+        uint16_t tch;
+        for(tch = 0U; tch < 16U; tch++)
+        {
+            m->temp_c[tch] = cpu1->temp_c[tch];
+        }
+    }
+    m->temp_max_c  = cpu1->temp_max_all_C;
+    m->temp_max_ch = cpu1->temp_max_all_ch;
 }
